@@ -48,7 +48,7 @@ sudo knx server --mode rootful
 sudo kubectl --kubeconfig /var/lib/konex/admin.kubeconfig get nodes
 ```
 
-Containers continue when the server stops. See what is supported for [Pods](docs/decisions/0012-node-agent.md) and [regular users](docs/decisions/0013-rootless-pods.md).
+`knx status` shows whether the server and its [add-ons](docs/monitoring.md) work, and `kubectl top` what Pods use. Containers continue when the server stops. See what is supported for [Pods](docs/decisions/0012-node-agent.md) and [regular users](docs/decisions/0013-rootless-pods.md).
 
 Create `~/.config/konex/config.json`, for example:
 
@@ -84,5 +84,6 @@ Precedence is flags > `KNX_*` environment > config file > profile defaults > bui
 - [Configuration reference](docs/configuration.md)
 - [Conformance results](docs/conformance.md)
 - [Running with systemd](docs/systemd.md)
+- [Status, metrics, and logs](docs/monitoring.md)
 - [Architecture decision records](docs/decisions/)
 - [Example configuration](config.example.json)

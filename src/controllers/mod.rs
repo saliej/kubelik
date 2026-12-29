@@ -28,7 +28,7 @@ mod volumes;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -52,6 +52,7 @@ use crate::api::{
 use crate::auth::Authority;
 use crate::config::AddonsConfig;
 use crate::datastore::{Revision, StoreError, Watch};
+use crate::telemetry::Telemetry;
 
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
@@ -78,6 +79,7 @@ pub struct Settings {
     /// `None` if add-ons cannot run here. They stay as they are.
     pub addons: Option<AddonsConfig>,
     pub autoscaling: Autoscaling,
+    pub telemetry: Arc<Telemetry>,
 }
 
 /// Collects when the next pass is necessary even if nothing changes.
@@ -194,8 +196,10 @@ pub fn reconcile(
             let message = format!("the controller for {name} panicked");
             Err(ApiError::internal(&io::Error::other(message)))
         });
-        if let Err(error) = outcome {
+        if let Err(mut error) = outcome {
             warn!("{name}: {}", error.message);
+            settings.telemetry.count_error(name);
+            error.message = format!("{name}: {}", error.message);
             result = Err(error);
         }
     }
@@ -204,23 +208,25 @@ pub fn reconcile(
 
 /// Run the controllers whenever something changes.
 pub async fn run(registry: Arc<Registry>, settings: Settings) {
+    let telemetry = settings.telemetry.clone();
     let mut revisions = registry.store().revisions();
     let mut position = *revisions.borrow_and_update();
     loop {
         let (worker, settings) = (registry.clone(), settings.clone());
         let work = move || reconcile(&worker, &settings, OffsetDateTime::now_utc());
+        let start = Instant::now();
         let result = tokio::task::spawn_blocking(work).await;
-        let wake = match result {
-            Ok(Ok(wake)) => wake,
-            Ok(Err(error)) => {
-                error!("controllers failed: {}", error.message);
-                Some(OffsetDateTime::now_utc() + RETRY)
-            }
-            Err(error) => {
-                error!("controllers failed: {error}");
-                Some(OffsetDateTime::now_utc() + RETRY)
-            }
+        telemetry.count_pass(start.elapsed());
+        let result = match result {
+            Ok(Ok(wake)) => Ok(wake),
+            Ok(Err(error)) => Err(error.message),
+            Err(error) => Err(error.to_string()),
         };
+        telemetry.report("controllers", result.clone().map(drop));
+        let wake = result.unwrap_or_else(|error| {
+            error!("controllers failed: {error}");
+            Some(OffsetDateTime::now_utc() + RETRY)
+        });
         let timer = async {
             let Some(wake) = wake else {
                 return std::future::pending().await;

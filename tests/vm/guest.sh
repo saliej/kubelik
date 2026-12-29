@@ -84,6 +84,65 @@ admin() {
     kubectl --kubeconfig "$data_dir/admin.kubeconfig" --request-timeout 60s "$@"
 }
 
+# status_is_ok COMMAND...: all parts of the server and all add-ons work without any other step.
+status_is_ok() {
+    for _ in $(seq 90); do
+        "$@" knx status >/dev/null 2>&1 && break
+        sleep 1
+    done
+    "$@" knx status
+}
+
+# changes_are_reported COMMAND...: the status names what a user changed in an add-on.
+changes_are_reported() {
+    local expected='  Deployment kube-system/coredns: spec.replicas'
+    admin --namespace kube-system scale deployment/coredns --replicas 2 || return 1
+    "$@" knx status | tee /tmp/status
+    admin --namespace kube-system scale deployment/coredns --replicas 1 &&
+        grep -qxF "$expected" /tmp/status && ! "$@" knx status | grep -F "$expected"
+}
+
+# usage_is_measured: the usage of nodes and containers is known, also to an autoscaler.
+usage_is_measured() {
+    local size
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: busy
+spec:
+  selector:
+    matchLabels:
+      app: busy
+  template:
+    metadata:
+      labels:
+        app: busy
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+          command: [sh, -c, "while :; do :; done"]
+          resources:
+            requests:
+              cpu: 10m
+            limits:
+              cpu: 50m
+MANIFEST
+    admin autoscale deployment busy --min 1 --max 2 --cpu 50% || return 1
+    for _ in $(seq 90); do
+        size=$(admin get deployment busy --output 'jsonpath={.spec.replicas}')
+        [ "$size" = 2 ] && break
+        sleep 1
+    done
+    admin describe hpa busy
+    admin top node && admin top pod --containers | tee /tmp/top
+    admin get --raw /metrics | grep '^container_cpu_usage_seconds_total.*pod="busy' &&
+        grep -Eq '^busy-.* main +[2-9][0-9]m +[0-9]+Mi' /tmp/top && [ "$size" = 2 ] &&
+        admin delete hpa/busy deployment/busy --timeout 30s
+}
+
 # pods_run: start a pod and a deployment with two replicas.
 pods_run() {
     admin wait --for=condition=Ready node --all --timeout 60s &&
@@ -1147,6 +1206,7 @@ echo "baseline: memory: $(memory)"
 start=$(date +%s.%N)
 check "pods run" pods_run
 echo "baseline: three pods: $(wait_until_ready "$start")"
+check "the status is ok after the installation" status_is_ok env KNX_MODE=rootful
 check "a pod answers at its address" pod_answers
 check "the host has no nftables" bash -c '! command -v nft'
 check "a pod answers at its host port" host_port_answers
@@ -1172,6 +1232,8 @@ check "removed firewall rules return" rules_return "$nft"
 check "Services lead to their Pods" services_lead_to_pods
 check "Pods find Services by name" names_resolve
 check "names resolve during an update of the DNS server" names_resolve_during_update
+check "the status shows changes of add-ons" changes_are_reported env KNX_MODE=rootful
+check "usage is measured and leads to more Pods" usage_is_measured
 check "Services follow the address of the host" address_changes
 check "Ingresses lead to Services" ingress_works 80
 check "NetworkPolicies protect Pods" policies_work
@@ -1256,6 +1318,7 @@ wait_until_ready 0 >/dev/null
 sleep 5
 echo "baseline: rootless memory: $(memory)"
 check "rootless pods run" pods_run
+check "the status is ok in rootless mode" status_is_ok as_tester
 check "a rootless pod answers at its host port" host_port_answers
 check "rootless pods share a host port at different addresses" host_port_is_shared
 check "memory limits work in rootless pods" \
@@ -1268,6 +1331,7 @@ check "files survive their rootless Pod" volumes_work
 check "volumes of rootless Pods can be copied" volume_can_be_copied
 check "Services lead to rootless pods" services_lead_to_pods
 check "rootless Pods find Services by name" names_resolve
+check "usage of rootless pods is measured" usage_is_measured
 check "Services of rootless pods follow the address of the host" address_changes
 check "Ingresses lead to Services of rootless pods" ingress_works 10080
 check "NetworkPolicies protect rootless Pods" policies_work

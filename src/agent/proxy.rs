@@ -32,6 +32,7 @@ use crate::api::{
 };
 use crate::controllers::{EventKind, changed_since, host_ports, record};
 use crate::files;
+use crate::telemetry::Telemetry;
 
 /// Other software can remove the rules, for example when it loads its own ones. Ports of the host can
 /// also become free.
@@ -574,6 +575,7 @@ pub(super) struct Proxy {
     runtime: Runtime,
     node_name: String,
     view: View,
+    telemetry: Arc<Telemetry>,
     address: watch::Receiver<IpAddr>,
     /// Receives sockets for the address of the API in the Service network. `None` if the server
     /// already listens there.
@@ -603,6 +605,7 @@ impl Proxy {
         let is_everywhere = settings.address.is_unspecified() && !rootless;
         Self {
             address: runtime.address.subscribe(),
+            telemetry: settings.telemetry.clone(),
             registry,
             runtime,
             node_name: settings.node_name.clone(),
@@ -630,10 +633,11 @@ impl Proxy {
         loop {
             let mut position = *revisions.borrow_and_update();
             let mut wake = Instant::now() + REFRESH;
-            match self.update().await {
+            let result = self.update().await.map_err(|error| error.to_string());
+            self.telemetry.report("network", result.clone());
+            match result {
                 Ok(()) => last_error.clear(),
                 Err(error) => {
-                    let error = error.to_string();
                     if error != last_error {
                         warn!("cannot update the network of services: {error}");
                         last_error = error;

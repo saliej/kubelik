@@ -8,6 +8,7 @@ pub mod agent;
 pub mod api;
 pub mod auth;
 pub mod cli;
+mod client;
 pub mod config;
 pub mod controllers;
 pub mod datastore;
@@ -15,6 +16,7 @@ mod files;
 pub mod kubeconfig;
 pub mod pki;
 pub mod server;
+pub mod telemetry;
 mod tree;
 pub mod usage;
 

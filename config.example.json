@@ -3,6 +3,7 @@
   "profile": "home",
   "mode": "rootless",
   "logLevel": "info",
+  "logFormat": "text",
   "api": {
     "bindAddress": "127.0.0.1",
     "port": 6443

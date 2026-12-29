@@ -57,6 +57,7 @@ pub use resource::{
 pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;
 pub(crate) use selector::{matches_labels, selector_of};
+pub(crate) use table::short_duration;
 pub use table::{RowObject, table};
 pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity, quantity_text};
 pub(crate) use workload::{share, with_claims};
@@ -1069,6 +1070,14 @@ fn set_identity(scope: &Scope, document: &mut Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The form in which a new object would be stored, apart from the values that the server assigns.
+pub(crate) fn complete(resource: &Resource, document: &Value) -> Result<Value, ApiError> {
+    check_fields(resource, document, None, FieldValidation::Ignore)?;
+    let mut document = document.clone();
+    (resource.set_defaults)(&mut document);
+    Ok(document)
+}
+
 /// Check the types of all fields, and handle unknown ones. Unknown fields that the object already
 /// had are accepted.
 fn check_fields(
@@ -1077,10 +1086,11 @@ fn check_fields(
     old: Option<&Value>,
     validation: FieldValidation,
 ) -> Result<Vec<String>, ApiError> {
+    let version = Resource::version(resource.group);
     let decode = |document: &Value| {
         (resource.decode)(document).map_err(|error| {
             ApiError::bad_request(format!(
-                "{} in version \"v1\" cannot be handled as a {}: {error}",
+                "{} in version {version:?} cannot be handled as a {}: {error}",
                 resource.kind, resource.kind
             ))
         })
@@ -1100,7 +1110,7 @@ fn check_fields(
         .collect();
     if validation == FieldValidation::Strict && !warnings.is_empty() {
         return Err(ApiError::bad_request(format!(
-            "{} in version \"v1\" cannot be handled as a {}: strict decoding error: {}",
+            "{} in version {version:?} cannot be handled as a {}: strict decoding error: {}",
             resource.kind,
             resource.kind,
             warnings.join(", ")

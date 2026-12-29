@@ -3,8 +3,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use konex::config::{
-    ApiConfig, ConfigError, ConfigOverrides, DatastoreConfig, EnvMap, LogLevel, Mode, Profile,
-    ResolvedConfig, Source, resolve_config,
+    ApiConfig, ConfigError, ConfigOverrides, DatastoreConfig, EnvMap, LogFormat, LogLevel, Mode,
+    Profile, ResolvedConfig, Source, resolve_config,
 };
 use tempfile::TempDir;
 
@@ -141,6 +141,7 @@ fn file_values_apply_and_report_file_sources() {
                 "mode": "rootful",
                 "dataDir": "{}",
                 "logLevel": "trace",
+                "logFormat": "json",
                 "api": {{ "bindAddress": "::1", "port": 8443 }},
                 "datastore": {{
                     "snapshotIntervalMinutes": 15,
@@ -157,6 +158,7 @@ fn file_values_apply_and_report_file_sources() {
     assert_eq!(resolved.effective.mode, Mode::Rootful);
     assert_eq!(resolved.effective.data_dir, data_dir);
     assert_eq!(resolved.effective.log_level, LogLevel::Trace);
+    assert_eq!(resolved.effective.log_format, LogFormat::Json);
     assert_eq!(
         resolved.effective.api.bind_address,
         "::1".parse::<IpAddr>().expect("valid IP literal")
@@ -171,6 +173,7 @@ fn file_values_apply_and_report_file_sources() {
         "mode",
         "dataDir",
         "logLevel",
+        "logFormat",
         "api.bindAddress",
         "api.port",
         "datastore.snapshotIntervalMinutes",
@@ -752,6 +755,7 @@ fn enum_fields_accept_only_strings() {
         ("profile", "dev"),
         ("mode", "rootful"),
         ("logLevel", "warn"),
+        ("logFormat", "json"),
     ] {
         for value in [format!(r#"{{"{name}":null}}"#), "null".to_owned()] {
             let contents = format!(r#"{{"{field}":{value}}}"#);

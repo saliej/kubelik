@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 pub use error::ConfigError;
 pub use model::{
-    AddonsConfig, ApiConfig, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogLevel, Mode,
-    Profile, ResolvedConfig, SCHEMA_VERSION, Source,
+    AddonsConfig, ApiConfig, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogFormat,
+    LogLevel, Mode, Profile, ResolvedConfig, SCHEMA_VERSION, Source,
 };
 pub use resolve::{process_environment, resolve_config, unknown_environment_keys};
 

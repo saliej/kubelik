@@ -91,6 +91,22 @@ impl FromStr for LogLevel {
     }
 }
 
+/// The form of log messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl FromStr for LogFormat {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        parse_value_enum(value)
+    }
+}
+
 /// Parse a case-sensitive enum name, listing the accepted names on failure.
 fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
     <T as ValueEnum>::from_str(value, false).map_err(|_| {
@@ -112,6 +128,7 @@ pub struct EffectiveConfig {
     pub mode: Mode,
     pub data_dir: PathBuf,
     pub log_level: LogLevel,
+    pub log_format: LogFormat,
     pub api: ApiConfig,
     pub datastore: DatastoreConfig,
     pub addons: AddonsConfig,
@@ -175,6 +192,7 @@ pub struct ConfigOverrides {
     pub mode: Option<Mode>,
     pub data_dir: Option<PathBuf>,
     pub log_level: Option<LogLevel>,
+    pub log_format: Option<LogFormat>,
     pub api_bind_address: Option<IpAddr>,
     pub api_port: Option<u16>,
     pub snapshot_interval_minutes: Option<u32>,
@@ -199,6 +217,8 @@ pub(crate) struct ConfigFile {
     pub(crate) data_dir: Option<PathBuf>,
     #[serde(deserialize_with = "some_name")]
     pub(crate) log_level: Option<LogLevel>,
+    #[serde(deserialize_with = "some_name")]
+    pub(crate) log_format: Option<LogFormat>,
     #[serde(deserialize_with = "some_object")]
     pub(crate) api: Option<ApiPatch>,
     #[serde(deserialize_with = "some_object")]

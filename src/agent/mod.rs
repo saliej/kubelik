@@ -43,12 +43,14 @@ use crate::api::{
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
 use crate::datastore::{Revision, StoreError};
+use crate::telemetry::Telemetry;
 use crate::usage::Meter;
 pub use access::{Access, Session, Streams};
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
 pub use logs::LogOptions;
 use namespace::Namespace;
+pub(crate) use node::STARTING;
 use payload::Payload;
 use proxy::Proxy;
 pub use reset::reset;
@@ -84,6 +86,7 @@ pub struct Settings {
     pub rootless: bool,
     /// Receives how much the containers use.
     pub meter: Arc<Meter>,
+    pub telemetry: Arc<Telemetry>,
 }
 
 /// What all workers share.

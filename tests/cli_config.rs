@@ -104,6 +104,7 @@ fn config_show_returns_effective_defaults_as_json() {
         "mode": "rootless",
         "dataDir": env.data_dir_string(),
         "logLevel": "info",
+        "logFormat": "text",
         "api": {
             "bindAddress": "127.0.0.1",
             "port": 6443
@@ -152,6 +153,7 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
         "mode": "rootless",
         "dataDir": data_dir.display().to_string(),
         "logLevel": "debug",
+        "logFormat": "text",
         "api": {
             "bindAddress": "127.0.0.1",
             "port": 7443
@@ -172,6 +174,7 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
             "mode": "profile",
             "dataDir": "file",
             "logLevel": "profile",
+            "logFormat": "builtin",
             "api.bindAddress": "builtin",
             "api.port": "file",
             "datastore.snapshotIntervalMinutes": "builtin",
@@ -195,6 +198,7 @@ fn config_show_honors_flag_env_file_precedence() {
             "profile": "dev",
             "mode": "rootless",
             "logLevel": "info",
+            "logFormat": "text",
             "api": { "bindAddress": "127.0.0.2", "port": 7000 },
             "datastore": { "snapshotIntervalMinutes": 15 }
         }"#,
@@ -234,6 +238,7 @@ fn config_show_honors_flag_env_file_precedence() {
         "mode": "rootful",
         "dataDir": data_dir.display().to_string(),
         "logLevel": "warn",
+        "logFormat": "text",
         "api": {
             "bindAddress": "127.0.0.9",
             "port": 7200
@@ -253,6 +258,7 @@ fn config_show_honors_flag_env_file_precedence() {
             "mode": "env",
             "dataDir": "flag",
             "logLevel": "flag",
+            "logFormat": "file",
             "api.bindAddress": "flag",
             "api.port": "flag",
             "datastore.snapshotIntervalMinutes": "file",
@@ -282,6 +288,7 @@ fn config_show_sources_without_config_reports_derived_and_builtin_origins() {
             "mode": "profile",
             "dataDir": "derived",
             "logLevel": "profile",
+            "logFormat": "builtin",
             "api.bindAddress": "builtin",
             "api.port": "builtin",
             "datastore.snapshotIntervalMinutes": "builtin",
@@ -626,4 +633,14 @@ fn config_validate_warns_about_unknown_knx_variables_without_failing() {
         "stderr: {stderr}"
     );
     assert!(!stderr.contains("secret-value"), "stderr: {stderr}");
+}
+
+#[test]
+fn status_needs_a_running_server() {
+    let env = TestEnv::new();
+    let output = env.run(&["status"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("--data-dir select another one"), "{error}");
+    assert!(output.stdout.is_empty());
 }

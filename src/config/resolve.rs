@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use super::error::ConfigError;
 use super::model::{
     AddonsConfig, ApiConfig, ConfigFile, ConfigOverrides, DatastoreConfig, EffectiveConfig,
-    LogLevel, Mode, Profile, ResolvedConfig, Source, deserialize_object,
+    LogFormat, LogLevel, Mode, Profile, ResolvedConfig, Source, deserialize_object,
 };
 use super::{
     CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_API_PORT,
@@ -32,6 +32,7 @@ const ENV_KEYS: &[&str] = &[
     "KNX_API_PORT",
     "KNX_CONFIG",
     "KNX_DATA_DIR",
+    "KNX_LOG_FORMAT",
     "KNX_LOG_LEVEL",
     "KNX_MODE",
     "KNX_PROFILE",
@@ -85,6 +86,7 @@ pub fn resolve_config(
         mode: file_mode,
         data_dir: file_data_dir,
         log_level: file_log_level,
+        log_format: file_log_format,
         api: file_api,
         datastore: file_datastore,
         addons: file_addons,
@@ -119,6 +121,13 @@ pub fn resolve_config(
         file_log_level,
         defaults.log_level,
         Source::Profile,
+    );
+    let (log_format, log_format_source) = select(
+        overrides.log_format,
+        parse_env::<LogFormat>(env, "KNX_LOG_FORMAT")?,
+        file_log_format,
+        LogFormat::Text,
+        Source::Builtin,
     );
     let (bind_address, bind_source) = select(
         overrides.api_bind_address,
@@ -209,6 +218,7 @@ pub fn resolve_config(
     sources.insert("mode".to_owned(), mode_source);
     sources.insert("dataDir".to_owned(), data_dir_source);
     sources.insert("logLevel".to_owned(), log_level_source);
+    sources.insert("logFormat".to_owned(), log_format_source);
     sources.insert("api.bindAddress".to_owned(), bind_source);
     sources.insert("api.port".to_owned(), port_source);
     sources.insert(
@@ -230,6 +240,7 @@ pub fn resolve_config(
         mode,
         data_dir,
         log_level,
+        log_format,
         api: ApiConfig { bind_address, port },
         datastore: DatastoreConfig {
             snapshot_interval_minutes,

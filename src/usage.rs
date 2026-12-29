@@ -74,6 +74,12 @@ impl Meter {
         *previous = Some((now, reading));
     }
 
+    /// The last reading.
+    pub(crate) fn reading(&self) -> Option<Reading> {
+        let previous = self.previous.lock().unwrap_or_else(PoisonError::into_inner);
+        previous.as_ref().map(|(_, reading)| reading.clone())
+    }
+
     /// The last measurement, unless it is too old.
     pub fn latest(&self, now: OffsetDateTime) -> Option<Arc<Measurement>> {
         let latest = self.latest.read().unwrap_or_else(PoisonError::into_inner);

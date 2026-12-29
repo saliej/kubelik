@@ -2,12 +2,14 @@
 
 mod http;
 mod links;
+mod metrics;
 mod notify;
 mod openapi;
 mod protobuf;
 mod proxy;
 mod resources;
 mod reviews;
+mod status;
 mod streams;
 mod tls;
 mod usage;
@@ -36,6 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch as watch_channel};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, rustls};
 use tracing::{debug, error, info, warn};
+use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -43,11 +46,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::api::{ApiError, Registry, is_dns_subdomain};
 use crate::auth::tokens::KeyError;
 use crate::auth::{Authority, Issuer};
-use crate::config::{EffectiveConfig, LogLevel, Mode};
+use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode};
 use crate::datastore::{self, Store, StoreError};
 use crate::pki::{self, PkiError};
+use crate::telemetry::Telemetry;
 use crate::usage::Meter;
 use crate::{agent, controllers, files, kubeconfig};
+pub(crate) use status::PATH as STATUS_PATH;
 
 /// How long a client may take for the TLS handshake or to send request headers.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -105,7 +110,8 @@ pub enum ServerError {
 
 /// Run the server until it receives SIGTERM or SIGINT.
 pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
-    init_logging(config.log_level);
+    let telemetry = Arc::new(Telemetry::default());
+    init_logging(config.log_level, config.log_format);
     check_user(config.mode)?;
     let node_name = node_name()?;
 
@@ -156,15 +162,17 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         let cleaning = tokio::spawn(clean_regularly(registry.clone()));
         let stopping = watch_channel::Sender::new(false);
         let meter = Arc::new(Meter::default());
-        let settings = agent_settings(config, node_name, meter.clone());
+        let settings = agent_settings(config, node_name, meter.clone(), telemetry.clone());
+        // They run in Pods.
+        let addons = settings.is_some().then_some(config.addons);
         let controllers = tokio::spawn(controllers::run(
             registry.clone(),
             controllers::Settings {
                 authority: authority.clone(),
                 api_port: config.api.port,
-                // They run in Pods.
-                addons: settings.is_some().then_some(config.addons),
+                addons,
                 autoscaling: controllers::Autoscaling::new(meter.clone()),
+                telemetry: telemetry.clone(),
             },
         ));
         let access = settings.as_ref().map(agent::Access::new);
@@ -195,6 +203,8 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             stopping: stopping.subscribe(),
             access,
             meter,
+            telemetry,
+            addons,
         });
         serve(listeners, tls, router, &mut signals, &stopping, halt).await;
         cleaning.abort();
@@ -216,7 +226,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
 /// do not belong to Konex and are therefore still there, and the directory of the volumes if they
 /// should stay.
 pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathBuf>, ServerError> {
-    init_logging(config.log_level);
+    init_logging(config.log_level, config.log_format);
     check_user(config.mode)?;
     let data_dir = &config.data_dir;
     if !data_dir.exists() {
@@ -229,7 +239,7 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
     }
     // The server must not run in the meantime.
     let lock = datastore::lock(&database)?;
-    if let Some(settings) = agent_settings(config, String::new(), Arc::default()) {
+    if let Some(settings) = agent_settings(config, String::new(), Arc::default(), Arc::default()) {
         tokio::runtime::Runtime::new()
             .map_err(ServerError::Runtime)?
             .block_on(agent::reset(&settings, delete_volumes))
@@ -270,6 +280,7 @@ fn agent_settings(
     config: &EffectiveConfig,
     node_name: String,
     meter: Arc<Meter>,
+    telemetry: Arc<Telemetry>,
 ) -> Option<agent::Settings> {
     let Some(payload) = agent::payload::embedded() else {
         warn!("pods do not run: this build does not contain a container runtime");
@@ -290,6 +301,7 @@ fn agent_settings(
         payload,
         rootless,
         meter,
+        telemetry,
     })
 }
 
@@ -487,7 +499,7 @@ impl Signals {
 }
 
 /// Log to stderr. Libraries only report warnings, because their details drown everything else.
-fn init_logging(level: LogLevel) {
+fn init_logging(level: LogLevel, format: LogFormat) {
     let level = match level {
         LogLevel::Error => LevelFilter::ERROR,
         LogLevel::Warn => LevelFilter::WARN,
@@ -498,6 +510,10 @@ fn init_logging(level: LogLevel) {
     let output = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
         .with_ansi(io::stderr().is_terminal());
+    let output = match format {
+        LogFormat::Text => output.boxed(),
+        LogFormat::Json => output.json().flatten_event(true).boxed(),
+    };
     // Fails only if logging is already set up, which is fine.
     let _ = tracing_subscriber::registry()
         .with(output)

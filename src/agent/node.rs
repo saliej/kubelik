@@ -60,8 +60,11 @@ pub(super) fn register(registry: &Registry, name: &str) -> Result<(), ApiError> 
         }
         Err(error) => return Err(error),
     }
-    set_ready(registry, name, Err("the container runtime is starting"))
+    set_ready(registry, name, Err(STARTING))
 }
+
+/// Why the node is not ready at first.
+pub(crate) const STARTING: &str = "the container runtime is starting";
 
 /// Set the `Ready` condition. The error is the reason why the node is not ready.
 pub(super) fn set_ready(

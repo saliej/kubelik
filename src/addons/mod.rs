@@ -3,6 +3,8 @@
 //! Each add-on is a list of objects. Konex creates those that are missing, and replaces them if a new
 //! version of Konex has other ones. Until then, users can change them.
 
+mod status;
+
 use serde_json::Value;
 
 use crate::api::document::{at, is_deleting, name, text};
@@ -11,6 +13,7 @@ use crate::api::{
 };
 use crate::config::AddonsConfig;
 use crate::controllers::{EventKind, record_once, short_hash};
+pub(crate) use status::{AddonStatus, State, status};
 
 const MANAGED_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGER: &str = "konex";

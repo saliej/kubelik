@@ -85,6 +85,7 @@ impl Cluster {
                 api_port: 6443,
                 addons: None,
                 autoscaling: Autoscaling::new(meter.clone()),
+                telemetry: Arc::default(),
             },
             meter,
             now: OffsetDateTime::now_utc(),

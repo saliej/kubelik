@@ -1,6 +1,7 @@
 //! HTTP endpoints of the Kubernetes API.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER};
@@ -14,13 +15,15 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
-use super::{openapi, resources};
+use super::{metrics, openapi, resources, status};
 use crate::agent::Access;
-use crate::api::{ApiError, Registry, Resource, Review, USAGE_GROUP};
-use crate::auth::access::{Action, Authorizer, impersonate};
+use crate::api::{ApiError, RESOURCES, REVIEWS, Registry, Resource, Review, USAGE_GROUP};
+use crate::auth::access::{Action, Authorizer, Target, impersonate};
 use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
+use crate::config::AddonsConfig;
 use crate::datastore::ResourceKey;
+use crate::telemetry::{RequestKind, Telemetry};
 use crate::usage::Meter;
 use crate::{KUBERNETES_VERSION, VERSION, architecture};
 
@@ -39,6 +42,9 @@ pub(super) struct AppState {
     /// Missing if this server does not run Pods.
     pub(super) access: Option<Access>,
     pub(super) meter: Arc<Meter>,
+    pub(super) telemetry: Arc<Telemetry>,
+    /// `None` if add-ons cannot run here.
+    pub(super) addons: Option<AddonsConfig>,
 }
 
 pub(super) fn router(state: AppState) -> Router {
@@ -47,6 +53,8 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/healthz", get(ready))
         .route("/readyz", get(ready))
         .route("/version", get(version))
+        .route("/metrics", get(metrics::respond))
+        .route(status::PATH, get(status::respond))
         .route("/.well-known/openid-configuration", get(issuer))
         .route(KEYS_PATH, get(keys))
         .route("/api", get(core_versions))
@@ -76,13 +84,23 @@ async fn authorize(
 ) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let (kind, start) = (kind_of(&method, request.uri()), Instant::now());
+    let telemetry = state.telemetry.clone();
+    let count = |response: &Response| {
+        // These last as long as the client wants.
+        let is_long = kind.verb == "WATCH" || LONG.contains(&kind.subresource);
+        let duration = (!is_long).then(|| start.elapsed());
+        telemetry.count_request(kind.clone(), response.status().as_u16(), duration);
+    };
     // A client certificate takes precedence over a token.
     let mut identity = match bearer_token(&request) {
         Some(token) if identity.is_anonymous() => match identify(&state, token).await {
             Ok(Some(identity)) => Arc::new(identity),
             Ok(None) => {
                 debug!(%method, path, "invalid token");
-                return unauthorized();
+                let response = unauthorized();
+                count(&response);
+                return response;
             }
             Err(error) => return error.into_response(),
         },
@@ -103,6 +121,7 @@ async fn authorize(
         }
         Err(error) => error.into_response(),
     };
+    count(&response);
     debug!(
         user = identity.user,
         %method,
@@ -111,6 +130,58 @@ async fn authorize(
         "request"
     );
     response
+}
+
+/// Subresources whose requests can take any time.
+const LONG: [&str; 5] = ["attach", "exec", "log", "portforward", "proxy"];
+const SUBRESOURCES: [&str; 6] = [
+    "binding",
+    "ephemeralcontainers",
+    "eviction",
+    "scale",
+    "status",
+    "token",
+];
+
+/// Sort a request into one of a limited number of kinds, whatever clients send.
+fn kind_of(method: &Method, uri: &Uri) -> RequestKind {
+    let action = resources::action(method, uri);
+    let verb = match action.verb.as_str() {
+        "create" | "post" => "POST",
+        "delete" => "DELETE",
+        "deletecollection" => "DELETECOLLECTION",
+        "get" => "GET",
+        "list" => "LIST",
+        "patch" => "PATCH",
+        "put" | "update" => "PUT",
+        "watch" => "WATCH",
+        _ => "OTHER",
+    };
+    let mut kind = RequestKind {
+        verb,
+        group: "",
+        resource: "",
+        subresource: "",
+    };
+    if let Target::Resource {
+        group, resource, ..
+    } = &action.target
+    {
+        let (plural, subresource) = resource.split_once('/').unwrap_or((resource, ""));
+        let mut groups = Resource::groups().into_iter();
+        kind.group = groups.find(|name| name == group).unwrap_or_default();
+        kind.resource = RESOURCES
+            .iter()
+            .map(|resource| resource.plural)
+            .chain(REVIEWS.iter().map(|review| review.plural))
+            .find(|name| *name == plural)
+            .unwrap_or_default();
+        if !subresource.is_empty() {
+            let mut known = LONG.into_iter().chain(SUBRESOURCES);
+            kind.subresource = known.find(|name| *name == subresource).unwrap_or("other");
+        }
+    }
+    kind
 }
 
 fn unauthorized() -> Response {

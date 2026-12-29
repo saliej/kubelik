@@ -8,13 +8,15 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use thiserror::Error;
+use time::OffsetDateTime;
 
 use crate::VERSION;
 use crate::agent::VOLUMES;
 use crate::agent::namespace::{self, Internal};
+use crate::client::{self, ClientError};
 use crate::config::{
-    ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, ResolvedConfig, Source,
-    process_environment, resolve_config, unknown_environment_keys,
+    ConfigError, ConfigOverrides, EffectiveConfig, LogFormat, LogLevel, Mode, Profile,
+    ResolvedConfig, Source, process_environment, resolve_config, unknown_environment_keys,
 };
 use crate::server::{self, ServerError};
 
@@ -38,6 +40,14 @@ enum Command {
     Version,
     /// Run the Konex server
     Server,
+    /// Show whether the server and its add-ons work
+    ///
+    /// The exit code is 0 only if everything works.
+    Status {
+        /// Print the status as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete all containers, images, and data of Konex on this machine
     Reset {
         /// Confirm the deletion, which cannot be undone
@@ -90,6 +100,10 @@ struct GlobalOverrides {
     #[arg(long, global = true, value_enum)]
     log_level: Option<LogLevel>,
 
+    /// Form of log messages: text or json
+    #[arg(long, global = true, value_enum)]
+    log_format: Option<LogFormat>,
+
     /// API server bind address
     #[arg(long, global = true, value_name = "ADDRESS")]
     api_bind: Option<IpAddr>,
@@ -131,6 +145,7 @@ impl From<GlobalOverrides> for ConfigOverrides {
             mode: value.mode,
             data_dir: value.data_dir,
             log_level: value.log_level,
+            log_format: value.log_format,
             api_bind_address: value.api_bind,
             api_port: value.api_port,
             snapshot_interval_minutes: value.snapshot_interval,
@@ -158,6 +173,8 @@ enum CliError {
     NotConfirmed(PathBuf),
     #[error(transparent)]
     Server(#[from] ServerError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
 }
 
 #[derive(Serialize)]
@@ -184,7 +201,7 @@ where
     };
 
     match execute(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "error: {error}");
             ExitCode::from(1)
@@ -192,7 +209,7 @@ where
     }
 }
 
-fn execute(cli: Cli) -> Result<(), CliError> {
+fn execute(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
         Command::Version => {
             write_stdout(format!("knx {VERSION}\n").as_bytes())?;
@@ -200,6 +217,18 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Server => {
             let resolved = resolve(cli.overrides)?;
             server::run(&resolved.effective)?;
+        }
+        Command::Status { json } => {
+            let status = client::status(&resolve(cli.overrides)?.effective)?;
+            if json {
+                write_json(&status)?;
+            } else {
+                let text = client::describe(&status, OffsetDateTime::now_utc());
+                write_stdout(text.as_bytes())?;
+            }
+            if !client::is_ok(&status) {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Command::Reset {
             yes,
@@ -245,7 +274,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Resolve the configuration, warning about variables that have no effect.

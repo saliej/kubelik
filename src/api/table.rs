@@ -964,7 +964,7 @@ fn age(timestamp: &str, now: OffsetDateTime) -> String {
 }
 
 /// Format a duration like kubectl: precise when short, rounded down when long.
-fn short_duration(seconds: i64) -> String {
+pub(crate) fn short_duration(seconds: i64) -> String {
     let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86400);
     let with_rest = |value: i64, unit: &str, rest: i64, rest_unit: &str| match rest {
         0 => format!("{value}{unit}"),

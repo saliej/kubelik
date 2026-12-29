@@ -186,6 +186,15 @@ impl Store {
         }
     }
 
+    /// The size of the database on disk, in bytes.
+    pub(crate) fn size(&self) -> Result<u64, StoreError> {
+        let path = &self.inner.path;
+        let size = fs::metadata(path).map_err(StoreError::io(path))?.len();
+        // This file only exists while the database is open.
+        let log = fs::metadata(with_suffix(path, "-wal"));
+        Ok(size + log.map_or(0, |log| log.len()))
+    }
+
     /// Latest committed revision. Zero means that nothing was ever written.
     pub fn revision(&self) -> Revision {
         *guard(&self.inner.head)

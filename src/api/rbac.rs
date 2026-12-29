@@ -210,6 +210,18 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             ])]),
         ),
         role(
+            "system:monitoring",
+            json!([paths(&[
+                "/healthz",
+                "/healthz/*",
+                "/livez",
+                "/livez/*",
+                "/metrics",
+                "/readyz",
+                "/readyz/*",
+            ])]),
+        ),
+        role(
             "system:service-account-issuer-discovery",
             json!([paths(&[
                 "/.well-known/openid-configuration",
@@ -393,6 +405,7 @@ pub(super) fn cluster_role_bindings() -> Vec<Value> {
         ("cluster-admin", &["system:masters"][..]),
         ("system:basic-user", &[authenticated]),
         ("system:discovery", &[authenticated]),
+        ("system:monitoring", &["system:monitoring"]),
         (
             "system:public-info-viewer",
             &[authenticated, "system:unauthenticated"],

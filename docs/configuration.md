@@ -44,6 +44,7 @@ Formatting and type errors are always errors. Setting values supplied by the fil
   "mode": "rootless",
   "dataDir": "/home/alice/.local/share/konex",
   "logLevel": "info",
+  "logFormat": "text",
   "api": {
     "bindAddress": "127.0.0.1",
     "port": 6443
@@ -82,6 +83,7 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | `mode` | string | profile default | `rootless`, `rootful`. | `KNX_MODE` | `--mode` |
 | `dataDir` | string | derived | Absolute UTF-8 path, not `/`, and no `..` components. | `KNX_DATA_DIR` | `--data-dir` |
 | `logLevel` | string | profile default | `error`, `warn`, `info`, `debug`, `trace`. | `KNX_LOG_LEVEL` | `--log-level` |
+| `logFormat` | string | `text` | `text`, `json`. See [logs](monitoring.md#logs). | `KNX_LOG_FORMAT` | `--log-format` |
 | `api.bindAddress` | string | `127.0.0.1` | IPv4 or IPv6 literal. | `KNX_API_BIND` | `--api-bind` |
 | `api.port` | integer | `6443` | 1–65535. | `KNX_API_PORT` | `--api-port` |
 | `datastore.snapshotIntervalMinutes` | integer | `60` | At least 1. | `KNX_SNAPSHOT_INTERVAL_MINUTES` | `--snapshot-interval` |
@@ -109,7 +111,7 @@ The resulting state directory is validated as an absolute path that is not the f
 - Snapshot interval and retention must be at least 1.
 - `api.bindAddress` must parse as an IPv4 or IPv6 address.
 - `dataDir` must be valid UTF-8, absolute, not `/`, and free of `..` components.
-- Enum fields are case-sensitive in JSON: use `dev`, `home`, `edge`, `rootless`, `rootful`, `error`, `warn`, `info`, `debug`, `trace`.
+- Enum fields are case-sensitive in JSON: use `dev`, `home`, `edge`, `rootless`, `rootful`, `error`, `warn`, `info`, `debug`, `trace`, `text`, `json`.
 - When used, `KNX_DATA_DIR` must not be empty.
 - Unrecognized `KNX_*` variables are ignored with a warning on stderr; the output and exit code do not change.
 - Semantic problems are collected and reported together, one per line.
@@ -138,6 +140,7 @@ Prints a wrapper object:
     "mode": "profile",
     "dataDir": "derived",
     "logLevel": "profile",
+    "logFormat": "builtin",
     "api.bindAddress": "builtin",
     "api.port": "flag",
     "datastore.snapshotIntervalMinutes": "builtin",

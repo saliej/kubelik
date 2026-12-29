@@ -1348,3 +1348,73 @@ fn workloads_have_a_scale() {
     let current = server.get(Some("admin"), &format!("{sets}/web")).json();
     assert_eq!(current["spec"]["replicas"], 2);
 }
+
+#[test]
+fn the_server_describes_its_state() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let ask = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_knx"));
+        command.env_clear().arg("status").args(arguments);
+        command.arg("--data-dir").arg(setup.data_dir());
+        command.output().expect("run knx status")
+    };
+    // The controllers need a moment for their first pass.
+    let start = Instant::now();
+    let mut output = ask(&["--json"]);
+    while !output.status.success() && start.elapsed() < LIMIT {
+        std::thread::sleep(Duration::from_millis(50));
+        output = ask(&["--json"]);
+    }
+    let status: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(status["state"], "ok", "{status}");
+    assert_eq!(status["components"][1]["name"], "controllers");
+    // This build has no container runtime.
+    assert_eq!(status["components"][2]["state"], "disabled");
+    assert_eq!(status["addons"][0]["state"], "disabled");
+    let text = String::from_utf8(ask(&[]).stdout).expect("text");
+    assert!(text.contains("\ndatastore     ok "), "{text}");
+
+    // Others must not learn how the cluster is doing.
+    for path in ["/konex/v1/status", "/metrics"] {
+        assert_eq!(server.get(None, path).status, 401, "{path}");
+    }
+    server.get(Some("admin"), PODS);
+    server.get(Some("admin"), "/api/v1/namespaces/default/pods/web/other");
+    let metrics = server.get(Some("admin"), "/metrics").body;
+    let pods = "group=\"\",version=\"v1\",resource=\"pods\"";
+    for line in [
+        "konex_component_healthy{component=\"controllers\"} 1".to_owned(),
+        format!("apiserver_request_total{{verb=\"LIST\",{pods},subresource=\"\",code=\"200\"}} 1"),
+        format!(
+            "apiserver_request_total{{verb=\"GET\",{pods},subresource=\"other\",code=\"404\"}} 1"
+        ),
+    ] {
+        assert!(
+            metrics.lines().any(|other| other == line),
+            "{line}\n{metrics}"
+        );
+    }
+
+    drop(server);
+    let output = ask(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("does not run"), "{error}");
+}
+
+#[test]
+fn log_messages_can_be_json() {
+    let setup = Setup::new();
+    // A server that cannot start still logs before.
+    let taken = TcpListener::bind((setup.address.as_str(), PORT)).expect("bind");
+    let (code, log) = setup.fail(&["--log-format", "json"]);
+    drop(taken);
+    assert_eq!(code, Some(1));
+    let line = log.lines().next().expect("a message");
+    let message: Value = serde_json::from_str(line).expect("JSON");
+    assert_eq!(message["level"], "INFO");
+    assert_eq!(message["target"], "konex::server");
+    let text = message["message"].as_str().expect("message");
+    assert!(text.starts_with("issued certificates"), "{text}");
+}
