@@ -1,0 +1,31 @@
+name: VM tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/cache@v4
+        with:
+          path: target/vm/images
+          key: vm-image-${{ hashFiles('tests/vm/run.sh') }}
+      - name: Allow access to KVM
+        run: sudo chmod 0666 /dev/kvm
+      - run: scripts/build-release.sh amd64
+      - run: tests/vm/run.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: vm-console-log
+          path: target/vm/console.log
