@@ -3,9 +3,14 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+const FILES: [&str; 2] = [
+    include_str!("../../proto/kubernetes.txt"),
+    include_str!("../../proto/konex.txt"),
+];
+
 /// The fields of all messages by name.
 static MESSAGES: LazyLock<HashMap<&str, Vec<Field>>> = LazyLock::new(|| {
-    let lines = include_str!("../../proto/kubernetes.txt").lines();
+    let lines = FILES.into_iter().flat_map(str::lines);
     lines
         .filter_map(|line| {
             let mut words = line.split(' ');
@@ -145,7 +150,7 @@ mod tests {
             "time",
             "microtime",
         ];
-        for line in include_str!("../../proto/kubernetes.txt").lines() {
+        for line in FILES.into_iter().flat_map(str::lines) {
             let (name, fields) = line.split_once(' ').unwrap_or((line, ""));
             assert_eq!(MESSAGES[name].len(), fields.split_whitespace().count());
         }

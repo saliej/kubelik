@@ -1,6 +1,7 @@
 //! The node agent, which runs Pods with containerd.
 
 mod access;
+mod charts;
 mod containerd;
 mod credentials;
 mod cri;
@@ -46,6 +47,7 @@ use crate::datastore::{Revision, StoreError};
 use crate::telemetry::Telemetry;
 use crate::usage::Meter;
 pub use access::{Access, Session, Streams};
+use charts::Helm;
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
 pub use logs::LogOptions;
@@ -304,7 +306,14 @@ async fn work(
             }
         });
     }
+    let helm = Helm {
+        registry: Arc::new(node.registry.for_manager("helm-controller")),
+        program: runtime.program("helm"),
+        directory: runtime.data.join("helm"),
+        kubeconfig: settings.data_dir.join("admin.kubeconfig"),
+    };
     tokio::select! {
+        result = charts::run(helm) => result,
         result = storage::provide(node.clone()) => result,
         result = storage::measure(node.clone()) => result,
         result = manage(node, name, containers) => result,

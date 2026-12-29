@@ -42,7 +42,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - PersistentVolumes, and a provisioner for local directories (ADR 0031, [storage](storage.md)).
 - Usage of nodes and Pods for `kubectl top` (ADR 0032), and HorizontalPodAutoscalers (ADR 0033).
 - [Status, metrics, and logs](monitoring.md) of the server and its add-ons (ADR 0034).
-- Server-side apply with the owners of fields (ADR 0035).
+- Server-side apply with the owners of fields (ADR 0035), and [Helm charts](helm.md) (ADR 0036).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, Helm, metrics, security, and lifecycle commands.
@@ -260,13 +260,14 @@ disk-usage accounting is visible in status. All of this is met.
 
 ### Phase 5 — Add-ons, Helm, metrics
 
-- Embedded add-on charts; Helm controller; managed labels, ownership visibility, drift reporting.
+- Done: managed labels and drift reporting. Add-ons are lists of objects and not charts (ADR 0028).
+- Done: [HelmCharts](helm.md), which Konex installs with the included Helm (ADR 0036).
 - Done: `kubectl top`, without the metrics-server (ADR 0032).
 - Done: HorizontalPodAutoscalers for CPU and memory (ADR 0033).
 - Done: [`knx status`](monitoring.md) with the state of components and add-ons, and changes of their
   objects; `/metrics`, combined events, and structured logs (ADR 0034).
 - Done: server-side apply, which Helm 4 needs (ADR 0035).
-- Report on whether Helm rendering stays a bundled CLI or moves to a Rust implementation.
+- Decided: Helm stays a bundled program, because no Rust implementation covers its templates (ADR 0036).
 
 **Exit criteria:** A fresh install provides DNS, ingress, metrics, and storage with no manual steps;
 `knx status` reports health and add-on drift.
@@ -416,7 +417,6 @@ host-dependent discovery) are disallowed.
 
 - v1 API feature subset beyond the Phase 1 subset in ADR 0004.
 - Multi-node support: v0.1 or a later minor?
-- Helm rendering: bundled Helm CLI versus a Rust chart renderer.
 - Bundle a `kubectl` binary or rely on the user's upstream `kubectl`?
 - License (Apache-2.0 proposed; decide before first public release).
 - Support for armv7 and other architectures.

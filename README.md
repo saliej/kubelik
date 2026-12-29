@@ -85,5 +85,6 @@ Precedence is flags > `KNX_*` environment > config file > profile defaults > bui
 - [Conformance results](docs/conformance.md)
 - [Running with systemd](docs/systemd.md)
 - [Status, metrics, and logs](docs/monitoring.md)
+- [Helm charts](docs/helm.md)
 - [Architecture decision records](docs/decisions/)
 - [Example configuration](config.example.json)

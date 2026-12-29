@@ -102,6 +102,69 @@ changes_are_reported() {
         grep -qxF "$expected" /tmp/status && ! "$@" knx status | grep -F "$expected"
 }
 
+# charts_work: Helm installs, changes, and removes what a HelmChart describes.
+charts_work() {
+    local directory server result=1
+    directory=$(mktemp -d)
+    mkdir -p "$directory/demo/templates"
+    cat >"$directory/demo/Chart.yaml" <<'CHART'
+apiVersion: v2
+name: demo
+version: 1.2.3
+appVersion: "4.5"
+CHART
+    cat >"$directory/demo/templates/all.yaml" <<'CHART'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+data:
+  message: {{ .Values.message | quote }}
+CHART
+    tar --create --gzip --directory "$directory" --file "$directory/demo.tgz" demo
+    python3 -m http.server --bind 127.0.0.1 --directory "$directory" 8099 >/dev/null 2>&1 &
+    server=$!
+    chart_is_managed && result=0
+    kill "$server"
+    rm -r "$directory"
+    return "$result"
+}
+
+# chart_says TEXT: wait until the chart created a ConfigMap with this text.
+chart_says() {
+    for _ in $(seq 60); do
+        if [ "$(admin get configmap demo --namespace charts -o 'jsonpath={.data.message}' 2>/dev/null)" = "$1" ]; then
+            admin wait helmchart demo --for condition=Ready --timeout 30s
+            return
+        fi
+        sleep 0.5
+    done
+    admin get helmcharts -o wide
+    return 1
+}
+
+chart_is_managed() {
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: helm.konex.dev/v1
+kind: HelmChart
+metadata:
+  name: demo
+spec:
+  chart: http://127.0.0.1:8099/demo.tgz
+  targetNamespace: charts
+  createNamespace: true
+  values:
+    message: one
+MANIFEST
+    chart_says one || return 1
+    [[ $(admin get helmchart demo --no-headers) == *1.2.3*charts*True* ]] || return 1
+    admin patch helmchart demo --type merge --patch '{"spec": {"values": {"message": "two"}}}' || return 1
+    chart_says two || return 1
+    admin delete helmchart demo --timeout 60s || return 1
+    ! admin get configmap demo --namespace charts 2>/dev/null || return 1
+    admin delete namespace charts --timeout 60s
+}
+
 # usage_is_measured: the usage of nodes and containers is known, also to an autoscaler.
 usage_is_measured() {
     local size
@@ -1234,6 +1297,7 @@ check "Pods find Services by name" names_resolve
 check "names resolve during an update of the DNS server" names_resolve_during_update
 check "the status shows changes of add-ons" changes_are_reported env KNX_MODE=rootful
 check "usage is measured and leads to more Pods" usage_is_measured
+check "charts are installed" charts_work
 check "Services follow the address of the host" address_changes
 check "Ingresses lead to Services" ingress_works 80
 check "NetworkPolicies protect Pods" policies_work
@@ -1332,6 +1396,7 @@ check "volumes of rootless Pods can be copied" volume_can_be_copied
 check "Services lead to rootless pods" services_lead_to_pods
 check "rootless Pods find Services by name" names_resolve
 check "usage of rootless pods is measured" usage_is_measured
+check "charts are installed in rootless mode" charts_work
 check "Services of rootless pods follow the address of the host" address_changes
 check "Ingresses lead to Services of rootless pods" ingress_works 10080
 check "NetworkPolicies protect rootless Pods" policies_work

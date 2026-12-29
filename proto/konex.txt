@@ -1,0 +1,3 @@
+helm.HelmChart 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:helm.HelmChartSpec 3:status:pointer:one:helm.HelmChartStatus
+helm.HelmChartSpec 1:chart:always:one:string 2:repository:pointer:one:string 3:version:pointer:one:string 4:targetNamespace:pointer:one:string 5:createNamespace:pointer:one:bool 6:values:pointer:one:raw 7:timeoutSeconds:pointer:one:int
+helm.HelmChartStatus 1:observedGeneration:pointer:one:int 2:revision:pointer:one:int 3:chartVersion:pointer:one:string 4:appVersion:pointer:one:string 5:conditions:omitempty:list:meta.Condition:by=type

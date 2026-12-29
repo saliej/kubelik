@@ -169,6 +169,17 @@ pub fn table(
             ("Replicas", "string", 0),
             ("Age", "string", 0),
         ],
+        "HelmChart" => &[
+            ("Name", "string", 0),
+            ("Chart", "string", 0),
+            ("Version", "string", 0),
+            ("Target", "string", 0),
+            ("Revision", "string", 0),
+            ("Ready", "string", 0),
+            ("Age", "string", 0),
+            ("App Version", "string", 1),
+            ("Message", "string", 1),
+        ],
         "PodDisruptionBudget" => &[
             ("Name", "string", 0),
             ("Min Available", "string", 0),
@@ -360,6 +371,23 @@ pub fn table(
                             .as_i64()
                             .unwrap_or(0),
                         age,
+                    ])
+                }
+                "HelmChart" => {
+                    let status = &object["status"];
+                    let mut conditions = items(&status["conditions"]).iter();
+                    let ready = conditions.find(|condition| condition["type"] == "Ready");
+                    let ready = ready.unwrap_or(&Value::Null);
+                    json!([
+                        name(object),
+                        text(object, &["spec", "chart"]),
+                        text(status, &["chartVersion"]),
+                        text(object, &["spec", "targetNamespace"]),
+                        status["revision"].as_i64().map(|number| number.to_string()),
+                        text(ready, &["status"]),
+                        age,
+                        text(status, &["appVersion"]),
+                        text(ready, &["message"]),
                     ])
                 }
                 "PodDisruptionBudget" => {

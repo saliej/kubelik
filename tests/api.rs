@@ -2753,3 +2753,53 @@ fn many_writers_share_an_entry() {
     assert_eq!(owned.len(), 10);
     assert!(owned.contains_key("ancient-changes Update"));
 }
+
+#[test]
+fn helm_charts_are_checked() {
+    let fixture = Fixture::new();
+    let scope = scope("helmcharts", Some("default"));
+    let chart = json!({
+        "apiVersion": "helm.konex.dev/v1",
+        "kind": "HelmChart",
+        "metadata": {"name": "web"},
+        "spec": {
+            "chart": "web",
+            "repository": "https://charts.example.com",
+            "values": {"replicas": 2, "any": {"thing": [1, null]}},
+        },
+    });
+    let mut created = fixture.create(&scope, chart.clone());
+    let spec = &created["spec"];
+    assert_eq!(spec["targetNamespace"], "default");
+    assert_eq!(spec["timeoutSeconds"], 300);
+    assert_eq!(spec["values"], chart["spec"]["values"]);
+    let row = table(
+        scope.resource,
+        std::slice::from_ref(&created),
+        Value::Null,
+        RowObject::Nothing,
+    );
+    assert_eq!(row["rows"][0]["cells"][1], "web");
+
+    created["spec"]["targetNamespace"] = "other".into();
+    let error = fixture.update(&scope, Part::Main, &created);
+    assert_eq!(error.expect_err("immutable").code, 422);
+    let mut wrong = chart;
+    wrong["metadata"]["name"] = "a".repeat(54).into();
+    wrong["spec"]["unknown"] = 1.into();
+    assert_eq!(
+        fixture
+            .try_create(&scope, wrong.clone())
+            .expect_err("field")
+            .code,
+        400
+    );
+    wrong["spec"]
+        .as_object_mut()
+        .expect("spec")
+        .remove("unknown");
+    assert_eq!(
+        fixture.try_create(&scope, wrong).expect_err("name").code,
+        422
+    );
+}

@@ -20,6 +20,7 @@ libnftnl=1.3.2
 libmnl=1.0.5
 jansson=2.15.1
 slirp4netns=1.3.8
+helm=4.3.3
 # The version in the upstream binaries of slirp4netns.
 libslirp=4.9.8
 github=https://github.com
@@ -91,7 +92,7 @@ nft_key=$(cat scripts/build-nft.sh scripts/zig.sh "$stage"/sources/* | sha256sum
 # build ARCH: create the archive for one architecture.
 build() {
     local arch=$1
-    local containerd_sha256 runc_sha256 cni_sha256 slirp_sha256 machine pause_digest containerd_archive cni_archive tree component archive
+    local containerd_sha256 runc_sha256 cni_sha256 slirp_sha256 helm_sha256 machine pause_digest containerd_archive cni_archive tree component archive
     case $arch in
         amd64)
             machine=x86_64
@@ -100,6 +101,7 @@ build() {
             pause_digest=sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
             slirp_sha256=ceb1be636223078d3f7bac59ac65dc316b4d8b04291ba2781553c52b8199309a
             cni_sha256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
+            helm_sha256=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
             ;;
         arm64)
             machine=aarch64
@@ -108,6 +110,7 @@ build() {
             pause_digest=sha256:e9c466420bcaeede00f46ecfa0ca8cd854c549f2f13330e2723173d88f2de70f
             slirp_sha256=10e7e8e39dd0a88b6d867b3167a98b5fb84209ba5262ad4e33ba49a389ae8d05
             cni_sha256=4f25d7f136be368746185fba6557d799cf3e1890f7556d450744ea20d300d68c
+            helm_sha256=4df87b2eb63600185b960efb3eb16524e4cc50a0165555943639fae4ca462637
             ;;
         *)
             echo "error: unsupported architecture '$arch' (expected amd64 or arm64)" >&2
@@ -125,6 +128,8 @@ build() {
 
     fetch "slirp4netns-$slirp4netns-$arch" "$slirp_sha256" \
         "$github/rootless-containers/slirp4netns/releases/download/v$slirp4netns/slirp4netns-$machine"
+    fetch "helm-$helm-$arch.tar.gz" "$helm_sha256" \
+        "https://get.helm.sh/helm-v$helm-linux-$arch.tar.gz"
 
     # Only the programs that Konex uses, which keeps the binary small.
     tree=$stage/$arch
@@ -137,6 +142,9 @@ build() {
         bin/containerd bin/containerd-shim-runc-v2 bin/ctr
     tar --extract --gzip --file "$downloads/$cni_archive" --directory "$tree/bin" \
         ./host-local ./loopback ./portmap ./ptp
+    tar --extract --gzip --file "$downloads/helm-$helm-$arch.tar.gz" --directory "$tree/bin" \
+        --strip-components=1 "linux-$arch/helm" "linux-$arch/LICENSE"
+    mv "$tree/bin/LICENSE" "$tree/licenses/helm-$helm-LICENSE"
     cp "$downloads/runc-$runc-$arch" "$tree/bin/runc"
     cp "$downloads/slirp4netns-$slirp4netns-$arch" "$tree/bin/slirp4netns"
     for component in "containerd-$containerd" "runc-$runc" "cni-plugins-$cni"; do

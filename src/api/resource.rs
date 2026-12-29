@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 
 use super::error::Cause;
 use super::{
-    autoscaling, batch, configuration, disruption, event, lease, limits, namespace, networking,
-    node, pod, priority, quota, rbac, runtime_class, service, storage, workload,
+    autoscaling, batch, configuration, disruption, event, helm, lease, limits, namespace,
+    networking, node, pod, priority, quota, rbac, runtime_class, service, storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -572,6 +572,20 @@ pub static HORIZONTAL_POD_AUTOSCALERS: Resource = Resource {
     ..BASE
 };
 
+pub static HELM_CHARTS: Resource = Resource {
+    group: helm::GROUP,
+    kind: "HelmChart",
+    plural: "helmcharts",
+    singular: "helmchart",
+    decode: decode::<helm::HelmChart>,
+    prepare: helm::prepare,
+    set_defaults: helm::set_defaults,
+    validate: helm::validate,
+    validate_update: helm::validate_update,
+    has_generation: true,
+    ..BASE
+};
+
 pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
     group: "policy",
     kind: "PodDisruptionBudget",
@@ -692,7 +706,7 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 43] = [
+pub static RESOURCES: [&Resource; 44] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -718,6 +732,7 @@ pub static RESOURCES: [&Resource; 43] = [
     &JOBS,
     &LEASES,
     &ENDPOINT_SLICES,
+    &HELM_CHARTS,
     &INGRESSES,
     &INGRESS_CLASSES,
     &NETWORK_POLICIES,

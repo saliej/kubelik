@@ -7,6 +7,8 @@ which `https://proxy.golang.org/k8s.io/api/@v/v0.37.4.zip` contains. Every line 
 name, and for each field `number:name:presence:container:type`, or
 `number:name:presence:container:type:merge`.
 
+`konex.txt` has the same form, and describes the types of Konex itself.
+
 - Presence: `pointer` fields can be zero, `omitempty` fields have no value then, and the fields of
   `inline` messages belong to the message around them.
 - Container: `one`, `list`, `map`, or `mapitems` for a map of lists.
