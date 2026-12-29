@@ -104,8 +104,8 @@ absent from discovery and return `404`.
 - Konex starts one minor behind upstream, with about ten months of upstream support left.
 - Storing JSON documents preserves unknown fields but requires care in every typed write path.
 - Defaulting and validation become visible work that Phase 1 estimates must include.
-- The crate declares no minimum Rust version. The declared `rust-version` of 1.85 must be
-  tested in CI when the dependency is added, and raised if necessary.
+- The crate declares no minimum Rust version. It is built with the Rust version pinned for the
+  project.
 - Full conformance cannot pass in Phase 1. Only tests covering the subset are run, and the
   excluded areas are published.
 
