@@ -1033,7 +1033,7 @@ impl Worker {
         }
         containerd::remove_cgroups(&cgroups, self.node.systemd).await;
         let directory = self.directory();
-        files::unmount_memory(&directory)?;
+        files::unmount_own(&directory)?;
         Ok(files::remove_tree(&directory)?)
     }
 }

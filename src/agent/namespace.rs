@@ -33,7 +33,7 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
-use super::Error;
+use super::{Error, sub_path};
 use crate::files;
 
 pub(super) const SCOPE: &str = "konex-pods.scope";
@@ -94,6 +94,14 @@ pub enum Internal {
         size: u64,
         group: Option<u32>,
     },
+    /// Mount a part of a volume in the namespaces of a process
+    SubPath {
+        process: i32,
+        volume: PathBuf,
+        target: PathBuf,
+        #[arg(allow_hyphen_values = true)]
+        path: PathBuf,
+    },
 }
 
 /// Run a step. The process must not have other threads.
@@ -126,7 +134,7 @@ pub fn run(step: Internal) -> io::Result<()> {
             for cgroup in cgroups {
                 ignore_missing(fs::remove_dir(Path::new(CGROUPS).join(cgroup)))?;
             }
-            files::unmount_memory(&directory)?;
+            files::unmount_own(&directory)?;
             files::remove_tree(&directory)
         }
         Internal::Give {
@@ -153,6 +161,15 @@ pub fn run(step: Internal) -> io::Result<()> {
         } => {
             enter(process)?;
             share_memory(&directory, size, group)
+        }
+        Internal::SubPath {
+            process,
+            volume,
+            target,
+            path,
+        } => {
+            enter(process)?;
+            sub_path::bind(&volume, &path, &target)
         }
     }
 }
@@ -361,6 +378,14 @@ impl Namespace {
                 .arg(directory)
                 .arg(size.to_string())
                 .args(group.map(|group| group.to_string()));
+        })
+    }
+
+    /// Like [`sub_path::bind`], but visible for the containers.
+    pub(super) fn bind(&self, volume: &Path, path: &Path, target: &Path) -> io::Result<()> {
+        self.step(|command, process| {
+            command.args(["sub-path", process]);
+            command.args([volume, target, path]);
         })
     }
 

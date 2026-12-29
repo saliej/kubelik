@@ -12,11 +12,13 @@ use serde_json::Value;
 use super::cri::v1::{self, NamespaceMode, Protocol};
 use super::cri::{CONTAINER_NAME, POD_NAME, POD_NAMESPACE, POD_UID};
 use super::namespace::{self, Namespace, Port};
+use super::sub_path;
 use super::volumes::{self, Objects};
 use crate::api::configuration::entries;
 use crate::api::document::{at, items, name, text};
-use crate::api::{CONFIG_MAPS, SECRETS, quantity};
+use crate::api::{CONFIG_MAPS, SECRETS, check_sub_path, quantity};
 use crate::auth::Issuer;
+use crate::files::SUB_PATHS;
 
 /// Paths that show information about the host.
 const MASKED_PATHS: [&str; 11] = [
@@ -355,7 +357,7 @@ pub(super) fn container(
                 value: value.clone(),
             })
             .collect(),
-        mounts: mounts(context, container)?,
+        mounts: mounts(context, container, &variables)?,
         labels: labels(pod, Some(container_name)),
         log_path: log_path(container_name, attempt),
         stdin: container["stdin"] == true,
@@ -587,6 +589,15 @@ pub(super) fn resource_field(
 /// Replace `$(NAME)` with the value of a variable. `$$` stands for a dollar sign, and unknown names
 /// stay as they are.
 fn expand(input: &str, variables: &[(String, Vec<u8>)]) -> Vec<u8> {
+    expand_and_check(input, variables).0
+}
+
+/// Like [`expand`], but also returns an unknown name if there is one.
+fn expand_and_check<'a>(
+    input: &'a str,
+    variables: &[(String, Vec<u8>)],
+) -> (Vec<u8>, Option<&'a str>) {
+    let mut missing = None;
     let mut output = Vec::new();
     let mut rest = input;
     while let Some(position) = rest.find('$') {
@@ -600,7 +611,10 @@ fn expand(input: &str, variables: &[(String, Vec<u8>)]) -> Vec<u8> {
         {
             match variables.iter().find(|(key, _)| key == name) {
                 Some((_, value)) => output.extend_from_slice(value),
-                None => output.extend_from_slice(format!("$({name})").as_bytes()),
+                None => {
+                    missing = Some(name);
+                    output.extend_from_slice(format!("$({name})").as_bytes());
+                }
             }
             rest = after;
         } else {
@@ -608,14 +622,19 @@ fn expand(input: &str, variables: &[(String, Vec<u8>)]) -> Vec<u8> {
         }
     }
     output.extend_from_slice(rest.as_bytes());
-    output
+    (output, missing)
 }
 
 pub(super) fn volume_directory(context: &Context, name: &str) -> PathBuf {
     context.directory.join("volumes").join(name)
 }
 
-fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String> {
+/// Get the mounts of a container that is about to start.
+fn mounts(
+    context: &Context,
+    container: &Value,
+    variables: &[(String, Vec<u8>)],
+) -> Result<Vec<v1::Mount>, String> {
     let name = text(container, &["name"]);
     let mount = |container_path: &str, host_path: PathBuf| v1::Mount {
         container_path: container_path.to_owned(),
@@ -623,7 +642,7 @@ fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String
         ..Default::default()
     };
     let mut mounts = Vec::new();
-    for entry in items(&container["volumeMounts"]) {
+    for (index, entry) in items(&container["volumeMounts"]).iter().enumerate() {
         let volume = items(at(context.pod, &["spec", "volumes"]))
             .iter()
             .find(|volume| volume["name"] == entry["name"])
@@ -632,17 +651,20 @@ fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String
             Some(path) => PathBuf::from(path),
             None => volume_directory(context, text(entry, &["name"])),
         };
-        let sub_path = text(entry, &["subPath"]);
+        let sub_path = part_of_volume(entry, variables)?;
         let is_generated = volumes::is_generated(volume);
-        if !text(entry, &["subPathExpr"]).is_empty() {
-            return Err("volume mounts with subPathExpr are not supported yet".into());
-        }
-        if !sub_path.is_empty() {
-            if !is_generated {
-                // A container could replace a part of the path with a link to files of the host.
-                return Err("subPath is only supported for ConfigMaps and similar volumes".into());
+        if is_generated && !sub_path.is_empty() {
+            path = inside(&path, &sub_path)?;
+        } else if !sub_path.is_empty() {
+            let directory = context.directory.join(SUB_PATHS).join(name);
+            let target = directory.join(index.to_string());
+            let part = Path::new(&sub_path);
+            match context.namespace {
+                Some(namespace) => namespace.bind(&path, part, &target),
+                None => sub_path::bind(&path, part, &target),
             }
-            path = inside(&path, sub_path)?;
+            .map_err(|error| format!("subPath {sub_path:?}: {error}"))?;
+            path = target;
         }
         if path.as_os_str().is_empty() {
             path = PathBuf::from("/");
@@ -673,7 +695,24 @@ fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String
     Ok(mounts)
 }
 
-/// Find a file or directory in a volume. The result does not change when the volume is updated.
+/// The part of the volume that a container gets. Empty if it gets everything.
+fn part_of_volume(mount: &Value, variables: &[(String, Vec<u8>)]) -> Result<String, String> {
+    let expression = text(mount, &["subPathExpr"]);
+    if expression.is_empty() {
+        return Ok(text(mount, &["subPath"]).to_owned());
+    }
+    let (path, missing) = expand_and_check(expression, variables);
+    if let Some(name) = missing {
+        return Err(format!("subPathExpr {expression:?}: no variable {name}"));
+    }
+    let path = String::from_utf8(path).map_err(|error| error.to_string())?;
+    match check_sub_path(&path) {
+        Ok(()) => Ok(path),
+        Err(detail) => Err(format!("subPathExpr {expression:?}: {path:?} {detail}")),
+    }
+}
+
+/// Find a file or directory in a generated volume. The result does not change when the volume is updated.
 fn inside(volume: &Path, sub_path: &str) -> Result<PathBuf, String> {
     let resolve = |path: &Path| {
         fs::canonicalize(path).map_err(|error| format!("subPath {sub_path:?}: {error}"))
@@ -1039,6 +1078,19 @@ mod tests {
         document["spec"]["hostNetwork"] = true.into();
         let config = sandbox(&context(&document, Path::new("/pods/1")), 0);
         assert!(config.hostname.is_empty() && config.port_mappings.is_empty());
+    }
+
+    #[test]
+    fn sub_paths_can_contain_variables() {
+        let variables = [
+            ("POD".to_owned(), b"web".to_vec()),
+            ("ROOT".to_owned(), b"/etc".to_vec()),
+        ];
+        let sub_path =
+            |expression: &str| part_of_volume(&json!({"subPathExpr": expression}), &variables);
+        assert_eq!(sub_path("a/$(POD)").as_deref(), Ok("a/web"));
+        assert!(sub_path("$(OTHER)").is_err());
+        assert!(sub_path("$(ROOT)").is_err());
     }
 
     #[test]

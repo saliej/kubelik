@@ -245,7 +245,9 @@ fn invalid_objects_are_rejected_with_the_fields() {
             pod["spec"]["containers"][0] = json!({
                 "name": "main",
                 "ports": [{"containerPort": 70000}],
-                "volumeMounts": [{"name": "missing", "mountPath": "/data"}],
+                "volumeMounts": [
+                    {"name": "missing", "mountPath": "/data", "subPath": "../a", "subPathExpr": "b"},
+                ],
                 "resources": {"requests": {"cpu": "2"}, "limits": {"cpu": "1500m"}},
             });
         },
@@ -254,6 +256,8 @@ fn invalid_objects_are_rejected_with_the_fields() {
             "spec.containers[0].image",
             "spec.containers[0].ports[0].containerPort",
             "spec.containers[0].volumeMounts[0].name",
+            "spec.containers[0].volumeMounts[0].subPath",
+            "spec.containers[0].volumeMounts[0].subPathExpr",
             "spec.containers[0].resources.requests[cpu]",
         ],
     );

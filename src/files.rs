@@ -1,6 +1,6 @@
 //! Durable file operations.
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -10,6 +10,8 @@ use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
 /// Marks the file systems that Konex mounts for volumes, so that it only unmounts its own.
 const MEMORY: &str = "konex-volume";
+/// Contains the mounted parts of volumes in the directory of a Pod.
+pub(crate) const SUB_PATHS: &str = "sub_paths";
 
 /// Replace `path` with `contents`. After a crash, the file has either its old or its new contents.
 pub(crate) fn write_atomically(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
@@ -67,7 +69,7 @@ pub(crate) fn remove_tree(directory: &Path) -> io::Result<()> {
 /// whether it is new.
 pub(crate) fn mount_memory(directory: &Path, size: u64) -> io::Result<bool> {
     let directory = fs::canonicalize(directory)?;
-    if memory_below(&directory)?.contains(&directory) {
+    if own_mounts(&directory)?.contains(&directory) {
         return Ok(false);
     }
     let options = CString::new(format!("size={size}"))?;
@@ -76,22 +78,31 @@ pub(crate) fn mount_memory(directory: &Path, size: u64) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Undo [`mount_memory`] for a directory and all directories below, if they exist.
-pub(crate) fn unmount_memory(directory: &Path) -> io::Result<()> {
+/// Unmount what Konex has mounted for Pods at or below a directory, if that exists.
+pub(crate) fn unmount_own(directory: &Path) -> io::Result<()> {
     let directory = match fs::canonicalize(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    for point in memory_below(&directory)? {
+    for point in own_mounts(&directory)? {
         unmount(point, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW)?;
     }
     Ok(())
 }
 
-fn memory_below(directory: &Path) -> io::Result<Vec<PathBuf>> {
+fn own_mounts(directory: &Path) -> io::Result<Vec<PathBuf>> {
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let mounts = mounts_below(&mounts, directory).filter(|(_, source)| *source == MEMORY);
-    Ok(mounts.map(|(point, _)| point).collect())
+    let mounts = mounts_below(&mounts, directory);
+    let own = mounts.filter(|(point, source)| *source == MEMORY || is_sub_path(point, directory));
+    Ok(own.map(|(point, _)| point).collect())
+}
+
+/// Whether something is mounted for a part of a volume. The contents of volumes do not count.
+fn is_sub_path(point: &Path, directory: &Path) -> bool {
+    let point = point.strip_prefix(directory).unwrap_or(point);
+    let mut parts = point.iter().filter_map(OsStr::to_str);
+    let first = parts.find(|part| [SUB_PATHS, "volumes"].contains(part));
+    first == Some(SUB_PATHS)
 }
 
 /// Find the mount points at or below a directory, and what is mounted there, in the format of
@@ -125,6 +136,14 @@ mod tests {
         assert_eq!(find("/data/my pods"), Some(expected));
         assert_eq!(find("/data/my"), None);
         assert_eq!(find("/data/my pods/a/b"), None);
+    }
+
+    #[test]
+    fn parts_of_volumes_are_recognized() {
+        let is_sub_path = |point: &str| is_sub_path(Path::new(point), Path::new("/volumes/data"));
+        assert!(is_sub_path("/volumes/data/pods/1/sub_paths/main/0"));
+        assert!(!is_sub_path("/volumes/data/pods/1/volumes/a/sub_paths/b"));
+        assert!(!is_sub_path("/volumes/data/pods/1/b"));
     }
 
     #[test]

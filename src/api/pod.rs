@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use super::configuration::check_key;
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
-use super::validation::{at_least_one, not_negative, one_of, quantity, unique_names};
+use super::validation::{
+    at_least_one, check_sub_path, not_negative, one_of, quantity, unique_names,
+};
 
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
 
@@ -426,6 +428,23 @@ fn validate_container(
                 reason: "FieldValueNotFound",
                 message: format!("Not found: {name:?}"),
             });
+        }
+        for key in ["subPath", "subPathExpr"] {
+            if let Err(detail) = check_sub_path(text(mount, &[key])) {
+                causes.push(Cause::invalid(
+                    format!("{field}.{key}"),
+                    &mount[key],
+                    detail,
+                ));
+            }
+        }
+        if ["subPath", "subPathExpr"]
+            .iter()
+            .all(|key| !text(mount, &[key]).is_empty())
+        {
+            let detail = "subPathExpr and subPath are mutually exclusive";
+            let field = format!("{field}.subPathExpr");
+            causes.push(Cause::invalid(field, &mount["subPathExpr"], detail));
         }
         let path = text(mount, &["mountPath"]);
         if path.is_empty() {

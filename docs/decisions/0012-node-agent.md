@@ -43,7 +43,7 @@ large program with many features that a personal machine does not need. Konex su
 - An image that is already on the node can be used by Pods without credentials for its registry,
   unless they use the pull policy `Always`.
 - Containers do not start if they use volumes other than `emptyDir`, `hostPath`, and those in
-  [ADR 0014](0014-configmaps-and-secrets.md), which also describes the limits of `subPath`.
+  [ADR 0014](0014-configmaps-and-secrets.md), which also describes `subPath`.
 - Pods use the DNS servers of the host. There is no cluster DNS.
 - Unused images are not removed.
 - The Pod network cannot be configured. Firewall rules of the host can block it: Docker, for example,

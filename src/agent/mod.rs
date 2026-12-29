@@ -12,6 +12,7 @@ mod probes;
 mod reset;
 mod spec;
 mod state;
+mod sub_path;
 mod volumes;
 mod worker;
 

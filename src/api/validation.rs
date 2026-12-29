@@ -193,6 +193,17 @@ pub(super) fn unique_names<'a>(
     }
 }
 
+/// Explain why a path cannot refer to a part of a volume.
+pub(crate) fn check_sub_path(path: &str) -> Result<(), &'static str> {
+    if path.starts_with('/') {
+        Err("must be a relative path")
+    } else if path.split('/').any(|part| part == "..") {
+        Err("must not contain '..'")
+    } else {
+        Ok(())
+    }
+}
+
 /// Parse a Kubernetes quantity such as `100m`, `1.5Gi` or `1e3`.
 pub(crate) fn quantity(value: &Value) -> Option<f64> {
     if let Some(number) = value.as_f64() {
@@ -232,7 +243,7 @@ pub(crate) fn quantity(value: &Value) -> Option<f64> {
 mod tests {
     use serde_json::json;
 
-    use super::{is_dns_label, is_dns_subdomain, is_qualified_name, quantity};
+    use super::{check_sub_path, is_dns_label, is_dns_subdomain, is_qualified_name, quantity};
 
     #[test]
     fn names_follow_the_dns_rules() {
@@ -280,6 +291,14 @@ mod tests {
             (json!("Gi"), None),
         ] {
             assert_eq!(quantity(&value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn sub_paths_must_be_relative() {
+        assert_eq!(check_sub_path("a/b..c"), Ok(()));
+        for path in ["/a", "a/../b", ".."] {
+            assert!(check_sub_path(path).is_err(), "{path}");
         }
     }
 }

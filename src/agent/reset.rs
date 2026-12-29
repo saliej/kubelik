@@ -12,7 +12,7 @@ use super::containerd::{BRIDGE, Runtime, remove_cgroups};
 use super::cri::{Client, POD_UID};
 use super::namespace::SCOPE;
 use super::{Error, Settings, spec};
-use crate::files::{remove_tree, unmount_memory};
+use crate::files::{remove_tree, unmount_own};
 
 /// Directories that other software can use as well. They are only removed if they are empty.
 const SHARED: [&str; 7] = [
@@ -38,7 +38,7 @@ pub async fn reset(settings: &Settings) -> Result<(), Error> {
             run("systemctl", &["--user", "--quiet", "stop", SCOPE])?;
         } else {
             remove_network(&runtime)?;
-            unmount_memory(&data)?;
+            unmount_own(&data)?;
             remove_tree(&data)?;
             remove_slices();
             for directory in SHARED {

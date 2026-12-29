@@ -19,8 +19,11 @@ Upstream caches these objects in the kubelet and updates files with a delay of u
   read these volumes. Files of deleted objects stay until the Pod ends.
 - **Sources.** `configMap`, `secret`, `downwardAPI`, and `projected` volumes with these sources.
 - **Resource fields** of a container without a limit contain the resources of the node, as in upstream.
-- **`subPath`** works for these volumes only. Containers cannot write to them, and thus cannot replace
-  a part of the path with a link to files of the host. As in upstream, such files are not updated.
+- **`subPath`** and `subPathExpr` work for all volumes. In volumes that containers can write to, they
+  could replace a part of the path with a link to files of the host. There, the kernel resolves the
+  path within the volume (`openat2`), and the agent mounts the result in a directory of the Pod that
+  containers cannot reach. As in upstream, files of ConfigMaps and similar volumes that are mounted
+  this way are not updated, and missing directories are created.
 
 ## Limitations
 
@@ -31,4 +34,3 @@ Upstream caches these objects in the kubelet and updates files with a delay of u
   This works instead: `kubectl create secret generic NAME --from-literal=KEY=VALUE
   --dry-run=client -o yaml | kubectl apply -f -`. Note that `apply` also stores the values in an
   annotation of the object, as with upstream Kubernetes.
-- `serviceAccountToken` sources, `subPathExpr`, and `subPath` in other volumes are not supported.

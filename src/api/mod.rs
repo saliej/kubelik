@@ -39,7 +39,7 @@ pub use resource::{
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
 pub use table::{RowObject, table};
-pub(crate) use validation::{is_dns_subdomain, quantity};
+pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity};
 pub(crate) use workload::{share, with_claims};
 
 use crate::datastore::{Object, ResourceKey, Revision, Selector, Store, StoreError, Watch};
