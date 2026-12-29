@@ -19,6 +19,9 @@ nftables=1.1.7
 libnftnl=1.3.2
 libmnl=1.0.5
 jansson=2.15.1
+slirp4netns=1.3.8
+# The version in the upstream binaries of slirp4netns.
+libslirp=4.9.8
 github=https://github.com
 netfilter=https://www.netfilter.org/pub
 raw=https://raw.githubusercontent.com
@@ -68,6 +71,13 @@ fetch "${nft_sources[2]}" 274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca298d
 fetch "${nft_sources[3]}" f9aa4b3ec8496fee69db94f06f3d76fd4a26b012ee9bf1e917078c2cd2841881 \
     "$github/akheron/jansson/releases/download/v$jansson/${nft_sources[3]}"
 
+fetch "slirp4netns-$slirp4netns.tar.gz" \
+    f08d0ba25c93778b851fa846f9a452216dae094f5137b64dd5ab36c809f703d5 \
+    "$github/rootless-containers/slirp4netns/archive/refs/tags/v$slirp4netns.tar.gz"
+fetch "libslirp-v$libslirp.tar.gz" \
+    8e6419aba575d9b35a188ae3c1f2c4ba5140469100823561122bd890e5b94bae \
+    "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$libslirp/libslirp-v$libslirp.tar.gz"
+
 stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-payload.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
@@ -81,18 +91,22 @@ nft_key=$(cat scripts/build-nft.sh scripts/zig.sh "$stage"/sources/* | sha256sum
 # build ARCH: create the archive for one architecture.
 build() {
     local arch=$1
-    local containerd_sha256 runc_sha256 cni_sha256 pause_digest containerd_archive cni_archive tree component archive
+    local containerd_sha256 runc_sha256 cni_sha256 slirp_sha256 machine pause_digest containerd_archive cni_archive tree component archive
     case $arch in
         amd64)
+            machine=x86_64
             containerd_sha256=5524fcfb7c16530df6f1301a721dad58755c1bde9101a636bfa2faaab4ecc7cc
             runc_sha256=6365b6142b042ad76e8bee7e9d2e55713f6ff67e7a764590257fc70b1a63fac8
             pause_digest=sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
+            slirp_sha256=ceb1be636223078d3f7bac59ac65dc316b4d8b04291ba2781553c52b8199309a
             cni_sha256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
             ;;
         arm64)
+            machine=aarch64
             containerd_sha256=be896bc722befedcc2bf825680611aebc9ba4624830652965cc391b4b3fb2f9e
             runc_sha256=ee5749fa3e7478e8579c4c74db8d83f1a3636ce89f9527a83b573b468ab6eca5
             pause_digest=sha256:e9c466420bcaeede00f46ecfa0ca8cd854c549f2f13330e2723173d88f2de70f
+            slirp_sha256=10e7e8e39dd0a88b6d867b3167a98b5fb84209ba5262ad4e33ba49a389ae8d05
             cni_sha256=4f25d7f136be368746185fba6557d799cf3e1890f7556d450744ea20d300d68c
             ;;
         *)
@@ -109,6 +123,9 @@ build() {
     fetch "$cni_archive" "$cni_sha256" \
         "$github/containernetworking/plugins/releases/download/v$cni/$cni_archive"
 
+    fetch "slirp4netns-$slirp4netns-$arch" "$slirp_sha256" \
+        "$github/rootless-containers/slirp4netns/releases/download/v$slirp4netns/slirp4netns-$machine"
+
     # Only the programs that Konex uses, which keeps the binary small.
     tree=$stage/$arch
     mkdir -p "$tree/bin" "$tree/images" "$tree/licenses"
@@ -121,6 +138,7 @@ build() {
     tar --extract --gzip --file "$downloads/$cni_archive" --directory "$tree/bin" \
         ./bridge ./host-local ./loopback ./portmap
     cp "$downloads/runc-$runc-$arch" "$tree/bin/runc"
+    cp "$downloads/slirp4netns-$slirp4netns-$arch" "$tree/bin/slirp4netns"
     for component in "containerd-$containerd" "runc-$runc" "cni-plugins-$cni"; do
         cp "$downloads/$component-LICENSE" "$tree/licenses/"
         if [ -f "$downloads/$component-NOTICE" ]; then
@@ -135,7 +153,7 @@ build() {
         mv "$downloads/nft-$nft_key-$arch.part" "$downloads/nft-$nft_key-$arch"
     fi
     cp "$downloads/nft-$nft_key-$arch" "$tree/bin/nft"
-    for component in nftables libnftnl libmnl jansson; do
+    for component in nftables libnftnl libmnl jansson slirp4netns libslirp; do
         cp "$stage/$component-LICENSE" "$tree/licenses/$component-LICENSE"
     done
     chmod 0755 "$tree"/bin/*
@@ -150,20 +168,23 @@ build() {
     echo "$(cat "$archive.sha256")  $(basename "$archive")"
 }
 
-for file in "${nft_sources[@]}"; do
+for file in "${nft_sources[@]}" "slirp4netns-$slirp4netns.tar.gz" "libslirp-v$libslirp.tar.gz"; do
     # The license has another name in some of the archives.
     component=${file%%-*}
     directory=${file%.tar.*}
     license=COPYING
     if [ "$component" = jansson ]; then
         license=LICENSE
+    elif [ "$component" = libslirp ]; then
+        license=COPYRIGHT
     fi
     tar --extract --to-stdout --file "$downloads/$file" "$directory/$license" \
         >"$stage/$component-LICENSE"
 done
 
-# Everything that is necessary to build nft again.
-cp scripts/build-nft.sh scripts/zig.sh "$stage/sources/"
+# The source of programs whose license requires it, and the scripts that build nft.
+cp scripts/build-nft.sh scripts/zig.sh "$downloads/slirp4netns-$slirp4netns.tar.gz" \
+    "$downloads/libslirp-v$libslirp.tar.gz" "$stage/sources/"
 tar --create --directory "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mode=a=rX,u+w \
     --mtime=@0 --file "$payload/sources.tar" sources
 

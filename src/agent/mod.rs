@@ -2,6 +2,7 @@
 
 mod containerd;
 mod cri;
+pub mod namespace;
 mod node;
 pub mod payload;
 mod spec;
@@ -11,7 +12,7 @@ mod worker;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use crate::api::{ApiError, Filter, PODS, Registry, Scope};
 use crate::controllers::changed_since;
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
+use namespace::Namespace;
 use payload::Payload;
 use worker::{Identity, Worker};
 
@@ -41,6 +43,8 @@ pub struct Settings {
     /// Files that must not survive a reboot.
     pub state_dir: PathBuf,
     pub payload: Payload<'static>,
+    /// Run containers in namespaces of a regular user.
+    pub rootless: bool,
 }
 
 /// What all workers share.
@@ -51,6 +55,7 @@ struct Node {
     /// Contains a directory for each Pod.
     pods: PathBuf,
     systemd: bool,
+    namespace: Option<Namespace>,
 }
 
 /// Wait until the server stops.
@@ -76,6 +81,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings, stopping: watch::R
             Ok(runtime) => runtime,
             Err(error) => {
                 error!("the agent cannot run pods: {error}");
+                report_failure(&registry, &settings, &error).await;
                 return;
             }
         };
@@ -84,12 +90,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings, stopping: watch::R
         loop {
             let Err(error) = work(registry.clone(), &settings, &runtime).await;
             error!("the agent has to start again: {error}");
-            let (registry, name) = (registry.clone(), settings.node_name.clone());
-            let message = error.to_string();
-            let update = move || node::set_ready(&registry, &name, Err(&message));
-            if let Err(error) = blocking(update).await {
-                error!("cannot update the node: {error}");
-            }
+            report_failure(&registry, &settings, &error).await;
             sleep(RETRY).await;
         }
     };
@@ -102,18 +103,40 @@ pub async fn run(registry: Arc<Registry>, settings: Settings, stopping: watch::R
     }
 }
 
+async fn report_failure(registry: &Arc<Registry>, settings: &Settings, error: &Error) {
+    let (registry, name) = (registry.clone(), settings.node_name.clone());
+    let message = error.to_string();
+    let update = move || node::set_ready(&registry, &name, Err(&message));
+    if let Err(error) = blocking(update).await {
+        error!("cannot update the node: {error}");
+    }
+}
+
 /// Create the node and the files that containerd needs.
 async fn prepare(registry: &Arc<Registry>, settings: &Settings) -> Result<Runtime, Error> {
     let (registry, name) = (registry.clone(), settings.node_name.clone());
     blocking(move || node::register(&registry, &name)).await?;
     let (payload, parent) = (settings.payload, settings.data_dir.join("runtime"));
     let programs = tokio::task::spawn_blocking(move || payload.extract(&parent)).await??;
+    let data = settings.data_dir.join("agent");
+    let namespace = settings.rootless.then(|| Namespace {
+        state: settings.state_dir.clone(),
+        data: data.clone(),
+        slirp: programs.join("bin/slirp4netns"),
+    });
     let runtime = Runtime {
         programs,
-        data: settings.data_dir.join("agent"),
+        data,
         state: settings.state_dir.clone(),
+        namespace,
     };
     runtime.configure()?;
+    if let Some(namespace) = &runtime.namespace {
+        // Connections to the host leave the namespace, and therefore need no rules.
+        namespace.ensure().await?;
+    } else if let Err(error) = runtime.configure_firewall() {
+        warn!("cannot configure the firewall: {error}");
+    }
     Ok(runtime)
 }
 
@@ -142,7 +165,8 @@ async fn work(
         client: client.clone(),
         address,
         pods: runtime.data.join("pods"),
-        systemd: containerd::uses_systemd(),
+        systemd: runtime.uses_systemd(),
+        namespace: runtime.namespace.clone(),
     });
     let (events, containers) = mpsc::channel(100);
     // Dropping the set ends the tasks.
@@ -287,7 +311,12 @@ async fn list(node: &Node, name: &str) -> Result<Vec<serde_json::Value>, Error> 
     .await
 }
 
-/// The directory for files that must not survive a reboot.
-pub fn state_dir() -> PathBuf {
-    Path::new("/run/konex").to_owned()
+/// The directory for files that must not survive a reboot. `None` if a regular user has none.
+pub fn state_dir(rootless: bool) -> Option<PathBuf> {
+    let parent = if rootless {
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?
+    } else {
+        PathBuf::from("/run")
+    };
+    parent.is_absolute().then(|| parent.join("konex"))
 }

@@ -6,7 +6,7 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 
 The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
 
-**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, and other objects. As root, release builds also run Pods with the bundled containerd. Rootless Pods, Services, cluster DNS, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, and other objects. Release builds also run Pods with the bundled containerd, as root or as a regular user. Services, cluster DNS, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
 
 ## Build and test
 
@@ -37,14 +37,14 @@ knx server
 kubectl --kubeconfig ~/.local/share/konex/admin.kubeconfig get namespaces
 ```
 
-A release build that runs as root has a node, which runs Pods:
+Release builds have a node that runs Pods. A regular user needs `newuidmap`, which is part of the package `uidmap` or `shadow`. If the node is not ready, `kubectl describe node` shows the reason. As root:
 
 ```sh
 sudo knx server --mode rootful
 sudo kubectl --kubeconfig /var/lib/konex/admin.kubeconfig get nodes
 ```
 
-Pods and their containers continue when the server stops. See [what is supported](docs/decisions/0012-node-agent.md).
+Containers continue when the server stops. See what is supported for [Pods](docs/decisions/0012-node-agent.md) and [regular users](docs/decisions/0013-rootless-pods.md).
 
 Create `~/.config/konex/config.json`, for example:
 

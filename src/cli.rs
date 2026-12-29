@@ -10,6 +10,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::VERSION;
+use crate::agent::namespace::{self, Internal};
 use crate::config::{
     ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, ResolvedConfig, Source,
     process_environment, resolve_config, unknown_environment_keys,
@@ -36,6 +37,8 @@ enum Command {
     Version,
     /// Run the Konex server
     Server,
+    #[command(subcommand, hide = true)]
+    Internal(Internal),
     /// Inspect or validate configuration
     Config {
         #[command(subcommand)]
@@ -163,6 +166,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             let resolved = resolve(cli.overrides)?;
             server::run(&resolved.effective)?;
         }
+        Command::Internal(step) => namespace::run(step)?,
         Command::Config { command } => {
             let resolved = resolve(cli.overrides)?;
             match command {

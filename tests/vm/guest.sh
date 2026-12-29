@@ -75,15 +75,18 @@ MANIFEST
         ! "$@" "${kubectl[@]}" get namespace demo
 }
 
-# rootful_kubectl ARGUMENTS...: use the rootful server as its administrator.
-rootful_kubectl() {
-    kubectl --kubeconfig /var/lib/konex/admin.kubeconfig --request-timeout 60s "$@"
+# The state directory of the server that the functions below use.
+data_dir=/var/lib/konex
+
+# admin ARGUMENTS...: use the server as its administrator.
+admin() {
+    kubectl --kubeconfig "$data_dir/admin.kubeconfig" --request-timeout 60s "$@"
 }
 
 # pods_run: start a pod and a deployment with two replicas.
 pods_run() {
-    rootful_kubectl wait --for=condition=Ready node --all --timeout 60s &&
-        rootful_kubectl apply -f - <<'MANIFEST' &&
+    admin wait --for=condition=Ready node --all --timeout 60s &&
+        admin apply -f - <<'MANIFEST' &&
 apiVersion: v1
 kind: Pod
 metadata:
@@ -124,10 +127,10 @@ spec:
           image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
           command: [sleep, "3600"]
 MANIFEST
-        rootful_kubectl wait --for=condition=Ready pod/web --timeout 60s &&
-        rootful_kubectl rollout status deployment/two --timeout 60s && return
-    rootful_kubectl describe pods
-    tail -n 20 /var/lib/konex/agent/containerd.log
+        admin wait --for=condition=Ready pod/web --timeout 60s &&
+        admin rollout status deployment/two --timeout 60s && return
+    admin describe pods
+    tail -n 20 "$data_dir/agent/containerd.log"
     return 1
 }
 
@@ -139,37 +142,63 @@ fetch() {
 
 pod_answers() {
     local address page
-    address=$(rootful_kubectl get pod web --output 'jsonpath={.status.podIP}') || return 1
+    address=$(admin get pod web --output 'jsonpath={.status.podIP}') || return 1
     page=$(fetch "$address" 80) || return 1
     grep -q hello <<<"$page"
 }
 
 host_port_answers() {
     local address page
-    address=$(rootful_kubectl get pod web --output 'jsonpath={.status.hostIP}') || return 1
+    address=$(admin get pod web --output 'jsonpath={.status.hostIP}') || return 1
     echo "host address: $address"
     page=$(fetch "$address" 8080) || return 1
     grep -q hello <<<"$page"
 }
 
+# pod_succeeds NAME COMMAND: run a shell command in a pod.
+pod_succeeds() {
+    admin apply -f - <<MANIFEST || return 1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+spec:
+  restartPolicy: Never
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sh, -c, "($2) >/dev/termination-log 2>&1"]
+      env:
+        - name: HOST
+          valueFrom:
+            fieldRef:
+              fieldPath: status.hostIP
+MANIFEST
+    if ! admin wait --for='jsonpath={.status.phase}=Succeeded' "pod/$1" --timeout 30s; then
+        admin get pod "$1" --output 'jsonpath={.status}'
+        return 1
+    fi
+    admin delete pod "$1" --timeout 30s
+}
+
 containers() {
-    rootful_kubectl get pods --output \
+    admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
 }
 
 # same_containers EXPECTED: check that the same containers are still ready.
 same_containers() {
     local current
-    rootful_kubectl wait --for=condition=Ready node --all --timeout 60s || return 1
+    admin wait --for=condition=Ready node --all --timeout 60s || return 1
     current=$(containers) || return 1
     printf 'before:\n%s\nnow:\n%s\n' "$1" "$current"
     [ -n "$1" ] && [ "$1" = "$current" ] &&
-        rootful_kubectl wait --for=condition=Ready pod --all --timeout 5s
+        admin wait --for=condition=Ready pod --all --timeout 5s
 }
 
 pods_are_deleted() {
-    rootful_kubectl delete deployment/two pod/web --timeout 60s &&
-        rootful_kubectl wait --for=delete pod --all --timeout 60s
+    admin delete deployment/two pod/web --timeout 60s &&
+        admin wait --for=delete pod --all --timeout 60s
 }
 
 # nothing_remains: look for what deleted pods can leave behind.
@@ -178,9 +207,9 @@ nothing_remains() {
     found=$(
         pgrep -a containerd-shim
         grep -E 'konex.*(shm|rootfs)|cni-' /proc/mounts
-        find /var/lib/konex/agent/pods -mindepth 1
-        find /run/konex/addresses -name '10.*'
-        find /sys/fs/cgroup/kubepods.slice -name '*pod*-pod*' -type d
+        find "$data_dir/agent/pods" -mindepth 1
+        find /run/konex/addresses /run/user/*/konex/addresses -name '10.*' 2>/dev/null
+        find /sys/fs/cgroup -regex '.*/\(kubepods.*-\)?pod[0-9a-f][^/]*' -type d
     )
     printf '%s\n' "$found"
     [ -z "$found" ]
@@ -216,6 +245,7 @@ check "pods run" pods_run
 check "a pod answers at its address" pod_answers
 check "the host has no nftables" bash -c '! command -v nft'
 check "a pod answers at its host port" host_port_answers
+check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 running=$(containers)
 check "system unit restarts" systemctl restart konex.service
 check "kubectl can use the restarted server" api_works /var/lib/konex env
@@ -252,6 +282,39 @@ check "pods can be managed in the rootless server" \
     pods_work /home/tester/.local/share/konex as_tester
 check "user unit stops" as_tester systemctl --user stop konex.service
 check "the port is closed" port_is_closed
+
+echo "# rootless with uidmap"
+data_dir=/home/tester/.local/share/konex
+node_explains_problem() {
+    as_tester systemctl --user start konex.service
+    for _ in $(seq 50); do
+        admin describe node | grep 'newuidmap is not installed' && return
+        sleep 0.1
+    done
+    admin describe node
+    return 1
+}
+check "the node explains why it cannot run pods" node_explains_problem
+check "uidmap can be installed" dpkg --install "$seed"/*.deb
+as_tester mkdir -p "$data_dir/images"
+install -o tester -m 0644 "$seed/busybox.tar" "$data_dir/images/"
+check "user unit restarts" as_tester systemctl --user restart konex.service
+check "rootless pods run" pods_run
+check "a rootless pod answers at its host port" host_port_answers
+check "a rootless pod can connect to the host" \
+    pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
+running=$(containers)
+check "user unit restarts with pods" as_tester systemctl --user restart konex.service
+check "rootless containers continue after a restart" same_containers "$running"
+check "a rootless pod still answers at its host port" host_port_answers
+check "rootless pods can be deleted" pods_are_deleted
+check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
+check "deleted rootless pods leave nothing behind" nothing_remains
+check "user unit stops" as_tester systemctl --user stop konex.service
+if [ "$failures" -gt 0 ]; then
+    journalctl -o cat _UID="$(id -u tester)" | tail -n 40
+    ls -la "$data_dir/agent"
+fi
 
 if [ "$failures" -eq 0 ]; then
     echo "RESULT: pass"

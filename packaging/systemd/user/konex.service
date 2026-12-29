@@ -12,8 +12,6 @@ ExecStartPre=/usr/local/bin/knx config validate
 ExecStart=/usr/local/bin/knx server
 Restart=on-failure
 RestartSec=5s
-# Konex manages the cgroups of its containers.
-Delegate=yes
 TasksMax=infinity
 
 [Install]

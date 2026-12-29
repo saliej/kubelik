@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
 use super::cri::Client;
+use super::namespace::Namespace;
 use super::stopped;
 use crate::files;
 
@@ -35,6 +37,8 @@ pub(super) struct Runtime {
     pub(super) data: PathBuf,
     /// Sockets, mounts, and address assignments, which do not survive a reboot.
     pub(super) state: PathBuf,
+    /// Set if a regular user runs the containers.
+    pub(super) namespace: Option<Namespace>,
 }
 
 impl Runtime {
@@ -47,12 +51,20 @@ impl Runtime {
     }
 
     fn command(&self, name: &str) -> Command {
-        let mut command = Command::new(self.program(name));
+        self.prepare(Command::new(self.program(name)))
+    }
+
+    fn prepare(&self, mut command: Command) -> Command {
         let path = std::env::var("PATH").unwrap_or_default();
         // containerd looks for its shim and runc here, and network plugins for nft.
         let path = format!("{}:{path}", self.programs.join("bin").display());
         command.env("PATH", path).stdin(Stdio::null());
         command
+    }
+
+    /// Whether systemd manages the control groups of containers.
+    pub(super) fn uses_systemd(&self) -> bool {
+        self.namespace.is_none() && Path::new("/run/systemd/system").is_dir()
     }
 
     /// Write the configuration of containerd and of the Pod network.
@@ -71,11 +83,48 @@ impl Runtime {
             network.as_bytes(),
             0o600,
         )?;
-        let config = self.config(uses_systemd());
+        let config = self.config(self.uses_systemd());
         files::write_atomically(&self.data.join("config.toml"), config.as_bytes(), 0o600)
     }
 
+    /// Let Pods reach each other through ports of the host. They share a bridge, so that replies would
+    /// otherwise go directly to the client, which does not expect them from there.
+    pub(super) fn configure_firewall(&self) -> io::Result<()> {
+        // The first lines remove the rules of an earlier start.
+        let rules = format!(
+            "add table ip konex
+delete table ip konex
+table ip konex {{
+    chain postrouting {{
+        type nat hook postrouting priority srcnat
+        ip saddr {POD_NETWORK} ip daddr {POD_NETWORK} ct status dnat masquerade
+    }}
+}}
+"
+        );
+        let file = self.state.join("rules.nft");
+        fs::write(&file, rules)?;
+        let output = std::process::Command::new(self.program("nft"))
+            .arg("-f")
+            .arg(&file)
+            .stdin(Stdio::null())
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::other(format!("nft: {}", message.trim())))
+    }
+
     fn config(&self, systemd: bool) -> String {
+        // These need privileges on the host.
+        let restrictions = if self.namespace.is_some() {
+            "[plugins.\"io.containerd.cri.v1.runtime\"]\n\
+             disable_apparmor = true\n\
+             restrict_oom_score_adj = true\n"
+        } else {
+            ""
+        };
         // JSON strings are valid TOML strings.
         let path = |path: PathBuf| json!(path.display().to_string());
         format!(
@@ -89,6 +138,7 @@ address = {socket}
 [plugins."io.containerd.cri.v1.images".pinned_images]
 sandbox = "{PAUSE_IMAGE}"
 
+{restrictions}
 [plugins."io.containerd.cri.v1.runtime".cni]
 bin_dirs = [{programs}]
 conf_dir = {networks}
@@ -120,6 +170,11 @@ disable = true
     pub(super) async fn supervise(self, mut stopping: watch::Receiver<bool>) {
         loop {
             self.stop_leftovers().await;
+            if let Some(namespace) = &self.namespace
+                && let Err(error) = namespace.ensure().await
+            {
+                error!("{error}");
+            }
             match self.spawn() {
                 Ok(mut child) => {
                     tokio::select! {
@@ -144,7 +199,14 @@ disable = true
 
     fn spawn(&self) -> io::Result<Child> {
         let log = fs::File::create(self.data.join("containerd.log"))?;
-        self.command("containerd")
+        let program = self.program("containerd");
+        let mut command = match &self.namespace {
+            Some(namespace) => namespace.command(&program)?,
+            None => std::process::Command::new(program),
+        };
+        // Ctrl+C in a terminal is only meant for the server.
+        command.process_group(0);
+        self.prepare(command.into())
             .arg("--config")
             .arg(self.data.join("config.toml"))
             .arg("--log-level")
@@ -250,11 +312,6 @@ fn processes(directory: &Path, name: &str) -> Vec<Pid> {
             (program.starts_with(directory) && file == name).then(|| Pid::from_raw(process))?
         })
         .collect()
-}
-
-/// Whether systemd manages the control groups of this host.
-pub(super) fn uses_systemd() -> bool {
-    Path::new("/run/systemd/system").is_dir()
 }
 
 /// Remove the control groups of a Pod. containerd only removes those of the containers.

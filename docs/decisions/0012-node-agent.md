@@ -22,9 +22,11 @@ large program with many features that a personal machine does not need. Konex su
   covers missed events.
 - **Restarts** follow the restart policy as upstream: the first one is immediate, then there is a
   delay of 10 seconds that doubles up to 5 minutes. Init containers and sidecars are supported.
+- **Regular users.** See [ADR 0013](0013-rootless-pods.md).
 - **Control groups.** With systemd, Pods get slices below `kubepods.slice`, otherwise directories.
 - **Network.** Pods are connected to the bridge `knx0` with addresses from 10.42.0.0/24. Outgoing
-  connections use the address of the host.
+  connections use the address of the host. The nftables table `konex` lets Pods reach each other
+  through host ports.
 - **Images.** containerd downloads images. The agent also imports the archives (`*.tar`) in
   `$dataDir/images/` when it starts, for machines without a network.
 - **Security.** Containers use the default seccomp profile of containerd unless the Pod says otherwise.
@@ -32,7 +34,7 @@ large program with many features that a personal machine does not need. Konex su
 
 ## Limitations
 
-- Only rootful mode runs Pods, and only with a binary that contains the runtime.
+- Pods need a binary that contains the runtime. Development builds only provide the API.
 - Probes, lifecycle hooks, image pull secrets, and `activeDeadlineSeconds` are ignored. The Pod gets
   a warning event with the reason `Unsupported`.
 - Containers do not start if they use ConfigMaps, Secrets, `subPath`, or volumes other than

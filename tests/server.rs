@@ -384,7 +384,8 @@ fn signals_stop_the_server_cleanly_and_state_survives() {
         let (code, log) = server.wait();
         assert_eq!(code, Some(0), "{log}");
         assert!(log.contains("stopped"), "{log}");
-        let is_expected = |line: &&str| line.contains("pods do not run yet in rootless mode");
+        let is_expected =
+            |line: &&str| line.contains("this build does not contain a container runtime");
         let mut warnings = log.lines().filter(|line| line.contains("WARN"));
         assert!(warnings.all(|line| is_expected(&line)), "{log}");
 

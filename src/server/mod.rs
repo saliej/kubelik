@@ -145,20 +145,22 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
 
 /// Decide whether this server can run Pods.
 fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::Settings> {
-    if config.mode != Mode::Rootful {
-        warn!("pods do not run yet in rootless mode; only the API is available");
-        return None;
-    }
     let Some(payload) = agent::payload::embedded() else {
         warn!("pods do not run: this build does not contain a container runtime");
+        return None;
+    };
+    let rootless = config.mode == Mode::Rootless;
+    let Some(state_dir) = agent::state_dir(rootless) else {
+        warn!("pods do not run: XDG_RUNTIME_DIR is not set, which needs a login session");
         return None;
     };
     Some(agent::Settings {
         node_name,
         address: config.api.bind_address,
         data_dir: config.data_dir.clone(),
-        state_dir: agent::state_dir(),
+        state_dir,
         payload,
+        rootless,
     })
 }
 

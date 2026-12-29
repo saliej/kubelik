@@ -17,7 +17,7 @@ use super::cri::v1::{self, ContainerState};
 use super::cri::{Container, Observed};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
-use super::{Error, Node, blocking, containerd};
+use super::{Error, Node, blocking, containerd, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Scope};
 use crate::controllers::{EventKind, record};
@@ -146,14 +146,18 @@ impl Worker {
         self.node.pods.join(&self.identity.uid)
     }
 
-    fn context<'a>(&self, pod: &'a Value, address: &str) -> Context<'a> {
+    fn context<'a>(&'a self, pod: &'a Value, address: &str) -> Context<'a> {
         Context {
             pod,
             directory: self.directory(),
             host_address: self.node.address.to_string(),
             pod_address: address.to_owned(),
             systemd: self.node.systemd,
-            resolver: spec::host_resolver(),
+            resolver: match &self.node.namespace {
+                Some(_) => format!("nameserver {}\n", namespace::RESOLVER),
+                None => spec::host_resolver(),
+            },
+            namespace: self.node.namespace.as_ref(),
         }
     }
 
@@ -263,10 +267,36 @@ impl Worker {
             .unwrap_or(0);
         let context = self.context(pod, "");
         fs::create_dir_all(context.directory.join("logs"))?;
+        let mut config = spec::sandbox(&context, attempt);
+        if let Some(namespace) = &self.node.namespace {
+            let ports = spec::take_host_ports(&mut config);
+            if !ports.is_empty() {
+                fs::write(self.ports_file(), serde_json::to_vec(&ports)?)?;
+                namespace.open_ports(&ports).await?;
+            }
+        }
         client
-            .run_sandbox(spec::sandbox(&context, attempt))
+            .run_sandbox(config)
             .await
             .map_err(|status| status.message().to_owned())?;
+        Ok(())
+    }
+
+    /// The ports of the host that were opened for the Pod.
+    fn ports_file(&self) -> PathBuf {
+        self.directory().join("ports.json")
+    }
+
+    /// Close the ports of the host. This works without the Pod, which can be deleted already.
+    async fn close_ports(&self) -> Result<(), Error> {
+        if let Some(namespace) = &self.node.namespace
+            && let Ok(contents) = fs::read(self.ports_file())
+        {
+            // The file can be incomplete after a crash. The ports were not open yet in this case.
+            let ports: Vec<_> = serde_json::from_slice(&contents).unwrap_or_default();
+            namespace.close_ports(&ports).await?;
+            fs::remove_file(self.ports_file())?;
+        }
         Ok(())
     }
 
@@ -546,6 +576,7 @@ impl Worker {
                 .unwrap_or(30)
         });
         self.stop_containers(pod, grace).await?;
+        self.close_ports().await?;
         for sandbox in self.node.client.sandboxes(Some(&self.identity.uid)).await? {
             if sandbox.state() == v1::PodSandboxState::SandboxReady {
                 self.node.client.stop_sandbox(&sandbox.id).await?;
@@ -646,11 +677,17 @@ impl Worker {
 
     /// Remove everything that belongs to the Pod.
     async fn clean_up(&self) -> Result<(), Error> {
+        self.close_ports().await?;
         for sandbox in self.node.client.sandboxes(Some(&self.identity.uid)).await? {
             self.node.client.stop_sandbox(&sandbox.id).await?;
             self.node.client.remove_sandbox(&sandbox.id).await?;
         }
         let cgroups = spec::cgroups(&self.identity.uid, self.node.systemd);
+        if let Some(namespace) = self.node.namespace.clone() {
+            let directory = self.directory();
+            let remove = move || namespace.remove(&directory, &cgroups);
+            return Ok(tokio::task::spawn_blocking(remove).await??);
+        }
         containerd::remove_cgroups(&cgroups, self.node.systemd).await;
         match fs::remove_dir_all(self.directory()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),

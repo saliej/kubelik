@@ -2,8 +2,8 @@
 
 These tests boot a clean Debian 13 VM with systemd and check a release archive in it, both as
 root and as a regular user. They run the server as a systemd service and use it through `kubectl`.
-As root, they also run Pods. They take about 30 seconds after the first run, which downloads a 330 MB
-image, `kubectl`, and a container image.
+They also run Pods. They take about 30 seconds after the first run, which downloads a 330 MB
+image, `kubectl`, a container image, and the package `uidmap`.
 
 ```sh
 scripts/build-release.sh amd64

@@ -27,6 +27,13 @@ busybox="busybox-1.36.1-1.tar"
 busybox_image=e2e-test-images/busybox:1.36.1-1
 busybox_digest=sha256:caec39cad3b12c26600baf6e67ba811ac15d28a9288d0ccdfffb4b318992c3bb
 
+# Rootless pods need these packages, which are not in the image.
+debian_url=https://snapshot.debian.org/archive/debian/20261217T000000Z/pool/main/s/shadow
+uidmap=uidmap_4.17.4-2_amd64.deb
+uidmap_sha256=a017182d42a32ca241cd830a59153488e1f65ae6e31a760014575878044a9d2d
+libsubid=libsubid5_4.17.4-2_amd64.deb
+libsubid_sha256=4d4faef8143c117a055a9041a7e99f8ba014c420a9b6e2fef5c693482581a204
+
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
 if [ ! -f "$archive" ]; then
@@ -45,12 +52,16 @@ download() {
 }
 download "$image" "$image_url"
 download "$kubectl" "$kubectl_url"
+download "$uidmap" "$debian_url/$uidmap"
+download "$libsubid" "$debian_url/$libsubid"
 if [ ! -f "$work/images/$busybox" ]; then
     echo "Downloading $busybox"
     scripts/fetch-image.sh "$busybox_image" "$busybox_digest" "$work/images/$busybox.part"
     mv "$work/images/$busybox.part" "$work/images/$busybox"
 fi
 echo "$kubectl_sha256  $work/images/$kubectl" | sha256sum --check --quiet
+echo "$uidmap_sha256  $work/images/$uidmap" | sha256sum --check --quiet
+echo "$libsubid_sha256  $work/images/$libsubid" | sha256sum --check --quiet
 echo "$image_sha512  $work/images/$image" | sha512sum --check --quiet
 
 run=$(mktemp -d "$work/run.XXXXXX")
@@ -62,6 +73,7 @@ mkdir "$seed"
 cp "$archive" "$seed/knx.tar.gz"
 cp "$work/images/$kubectl" "$seed/kubectl"
 cp "$work/images/$busybox" "$seed/busybox.tar"
+cp "$work/images/$uidmap" "$work/images/$libsubid" "$seed/"
 cp tests/vm/guest.sh "$seed/guest.sh"
 cp packaging/systemd/system/konex.service "$seed/system.service"
 cp packaging/systemd/user/konex.service "$seed/user.service"

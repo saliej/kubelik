@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::cri::v1::{self, NamespaceMode, Protocol};
 use super::cri::{CONTAINER_NAME, POD_NAME, POD_NAMESPACE, POD_UID};
+use super::namespace::{self, Namespace, Port};
 use crate::api::document::{at, items, name, text};
 use crate::api::quantity;
 
@@ -47,6 +47,7 @@ pub(super) struct Context<'a> {
     pub(super) systemd: bool,
     /// The contents of `resolv.conf` on the host.
     pub(super) resolver: String,
+    pub(super) namespace: Option<&'a Namespace>,
 }
 
 pub(super) fn uid(pod: &Value) -> &str {
@@ -55,6 +56,27 @@ pub(super) fn uid(pod: &Value) -> &str {
 
 pub(super) fn uses_host_network(pod: &Value) -> bool {
     at(pod, &["spec", "hostNetwork"]) == true
+}
+
+/// Get the ports of the host that a sandbox uses. In the namespace of a regular user, requests
+/// arrive at another address than on the host, so that it must not be a condition there.
+pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
+    let mappings = config.port_mappings.iter_mut();
+    mappings
+        .filter(|mapping| mapping.host_port > 0)
+        .map(|mapping| Port {
+            protocol: match mapping.protocol() {
+                Protocol::Tcp => "tcp".to_owned(),
+                Protocol::Udp => "udp".to_owned(),
+                Protocol::Sctp => "sctp".to_owned(),
+            },
+            address: match std::mem::take(&mut mapping.host_ip) {
+                address if address.is_empty() => "0.0.0.0".to_owned(),
+                address => address,
+            },
+            number: mapping.host_port,
+        })
+        .collect()
 }
 
 /// Features that the agent ignores. Users have to know about them.
@@ -651,9 +673,10 @@ fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
         fs::create_dir(&path)?;
         let group = at(context.pod, &["spec", "securityContext", "fsGroup"]).as_i64();
         let group = group.and_then(|group| u32::try_from(group).ok());
-        chown(&path, None, group)?;
-        let mode = if group.is_some() { 0o2777 } else { 0o777 };
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        match (context.namespace, group) {
+            (Some(namespace), Some(group)) => namespace.share(&path, group)?,
+            _ => namespace::share(&path, group)?,
+        }
     }
     Ok(())
 }
@@ -734,6 +757,7 @@ mod tests {
             pod_address: "10.42.0.7".to_owned(),
             systemd: true,
             resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
+            namespace: None,
         }
     }
 
@@ -866,6 +890,15 @@ mod tests {
         let config = sandbox(&context(&document, Path::new("/pods/1")), 0);
         assert_eq!(config.hostname, "web");
         assert_eq!(config.port_mappings.len(), 1);
+        let mut namespaced = config.clone();
+        namespaced.port_mappings[0].host_ip = "127.0.0.1".to_owned();
+        let port = Port {
+            protocol: "tcp".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            number: 8080,
+        };
+        assert_eq!(take_host_ports(&mut namespaced), [port]);
+        assert_eq!(namespaced.port_mappings, config.port_mappings);
         let dns = config.dns_config.expect("dns");
         assert_eq!(dns.servers, ["1.1.1.1", "9.9.9.9"]);
         assert_eq!(
