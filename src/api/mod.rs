@@ -29,7 +29,7 @@ mod validation;
 mod workload;
 
 use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -155,6 +155,11 @@ const NO_GUARD: Guard = &|_, _| Ok(());
 /// Reads and writes API objects.
 pub struct Registry {
     store: Store,
+    locks: Arc<Locks>,
+}
+
+#[derive(Default)]
+struct Locks {
     /// Creating an object in a namespace takes a read lock, and removing a namespace takes the
     /// write lock. This prevents objects without a namespace.
     namespaces: RwLock<()>,
@@ -169,9 +174,7 @@ impl Registry {
     pub fn new(store: Store) -> Result<Self, ApiError> {
         let registry = Self {
             store,
-            namespaces: RwLock::new(()),
-            services: Mutex::new(()),
-            quotas: Mutex::new(()),
+            locks: Arc::default(),
         };
         let scope = Scope {
             resource: &NAMESPACES,
@@ -199,6 +202,14 @@ impl Registry {
             registry.finish_namespace(name(&namespace))?;
         }
         Ok(registry)
+    }
+
+    /// The same registry for requests that are checked and answered, but change nothing.
+    pub fn dry_run(&self) -> Self {
+        Self {
+            store: self.store.dry_run(),
+            locks: self.locks.clone(),
+        }
     }
 
     /// Create the default roles and bindings, and add what is missing in existing ones, unless the
@@ -336,6 +347,7 @@ impl Registry {
 
         // Held until the object is stored, so that the namespace cannot disappear in between.
         let _guard = self
+            .locks
             .namespaces
             .read()
             .unwrap_or_else(PoisonError::into_inner);
@@ -645,6 +657,7 @@ impl Registry {
         }
 
         let _guard = self
+            .locks
             .namespaces
             .write()
             .unwrap_or_else(PoisonError::into_inner);
@@ -838,7 +851,11 @@ impl Registry {
         if !scope.resource.namespaced || scope.resource.kind == EVENTS.kind {
             return Ok(None);
         }
-        let guard = self.quotas.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self
+            .locks
+            .quotas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let quotas = Scope {
             resource: &RESOURCE_QUOTAS,
             namespace: scope.namespace.clone(),
@@ -848,7 +865,12 @@ impl Registry {
     }
 
     fn lock_services(&self, resource: &Resource) -> Option<MutexGuard<'_, ()>> {
-        let guard = || self.services.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = || {
+            self.locks
+                .services
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         (resource.kind == SERVICES.kind).then(guard)
     }
 
@@ -896,13 +918,15 @@ impl Registry {
     }
 }
 
-/// Add the revision, which is not part of the stored document.
+/// Add the revision, which is not part of the stored document. New objects of a dry run have none.
 pub(crate) fn to_document(object: Object) -> Value {
     with_revision(object.value, object.revision)
 }
 
 pub(crate) fn with_revision(mut document: Value, revision: Revision) -> Value {
-    set_metadata(&mut document, "resourceVersion", revision.to_string());
+    if revision != 0 {
+        set_metadata(&mut document, "resourceVersion", revision.to_string());
+    }
     document
 }
 

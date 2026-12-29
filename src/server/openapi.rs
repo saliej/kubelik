@@ -112,6 +112,10 @@ fn operation(group: &str, kind: &str, action: &str) -> Value {
             "name": "fieldValidation",
             "in": "query",
             "schema": {"type": "string", "enum": ["Ignore", "Warn", "Strict"]},
+        }, {
+            "name": "dryRun",
+            "in": "query",
+            "schema": {"type": "string", "enum": ["All"]},
         }],
         "responses": {"200": {"description": "OK"}},
     })

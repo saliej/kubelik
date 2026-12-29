@@ -32,6 +32,8 @@ describes how requests are handled.
   all namespaces, as in upstream.
 - **Watches.** With a selector, an object that starts or stops matching appears as added or deleted.
   The event log contains the previous document for this purpose (ADR 0006).
+- **Dry run.** The request runs completely, including all checks, but the datastore rolls the
+  transaction back. The answer has the old `resourceVersion`, or none for new objects.
 - **JSON patches** are supported in addition to the patch types in ADR 0004, because
   `kubectl rollout undo` uses them.
 - **Events** are removed one hour after they last happened, as in upstream Kubernetes. This is
@@ -47,8 +49,6 @@ These were tried with kubectl 1.37.4 and do not work yet. Each fails with a clea
 
 - `kubectl create namespace` and similar commands that build an object themselves, because they send
   Protobuf. `kubectl apply` and `kubectl create -f` work.
-- `kubectl diff` and `--dry-run=server`: a dry run is refused, because ignoring the option would
-  change the cluster.
 - `kubectl apply --server-side`.
 - `kubectl explain`, because there are no schemas.
 - `kubectl scale`, because there is no `scale` subresource. Changing `spec.replicas` works.

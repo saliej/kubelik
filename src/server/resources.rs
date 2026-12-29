@@ -17,7 +17,7 @@ use super::http::{AppState, blocking};
 use super::{protobuf, proxy, reviews, streams, watch};
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
-    Propagation, Resource, RowObject, ScaleChange, Scope, Written, table,
+    Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -138,7 +138,7 @@ pub(super) fn action(method: &Method, uri: &Uri) -> Action {
 }
 
 async fn handle_objects(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Extension(identity): Extension<Arc<Identity>>,
     uri: Uri,
     Query(parameters): Query<Parameters>,
@@ -157,9 +157,9 @@ async fn handle_objects(
         };
         ApiError::new(code, reason, error.body_text())
     })?;
-    // Executing such a request would do exactly what the client wants to avoid.
-    if parameters.contains_key("dryRun") {
-        return Err(ApiError::bad_request("dry run is not supported yet"));
+    if let Some(value) = parameters.get("dryRun") {
+        check_dry_run(value)?;
+        state.registry = Arc::new(state.registry.dry_run());
     }
 
     let Target {
@@ -185,9 +185,11 @@ async fn handle_objects(
                 return Err(ApiError::method_not_allowed());
             }
             let eviction = parse(&headers, &body, "Eviction")?;
-            let options = parse_delete_options(&parameters, &eviction["deleteOptions"])?;
+            let options = &eviction["deleteOptions"];
+            let registry = registry_for(state.registry, options)?;
+            let options = parse_delete_options(&parameters, options)?;
             let name = name.unwrap_or_default();
-            blocking(move || state.registry.evict(&scope, &name, &options)).await?;
+            blocking(move || registry.evict(&scope, &name, &options)).await?;
             return Ok((StatusCode::CREATED, Json(success(None))).into_response());
         }
         Some("token") if scope.resource.kind == "ServiceAccount" => {
@@ -239,7 +241,9 @@ async fn handle_objects(
                     && scope.resource.can_delete_all() =>
             {
                 let resource = scope.resource;
-                let options = delete_options(&parameters, &headers, &body)?;
+                let options = delete_options(&headers, &body)?;
+                let registry = registry_for(registry, &options)?;
+                let options = parse_delete_options(&parameters, &options)?;
                 let filter = filter(resource, &parameters)?;
                 let (items, revision) =
                     blocking(move || registry.delete_all(&scope, &filter, &options)).await?;
@@ -301,8 +305,10 @@ async fn handle_objects(
             Ok(written_response(StatusCode::OK, resource, format, written))
         }
         Method::DELETE if part == Part::Main => {
-            let options = delete_options(&parameters, &headers, &body)?;
-            let deleted = blocking(move || state.registry.delete(&scope, &name, &options)).await?;
+            let options = delete_options(&headers, &body)?;
+            let registry = registry_for(registry, &options)?;
+            let options = parse_delete_options(&parameters, &options)?;
+            let deleted = blocking(move || registry.delete(&scope, &name, &options)).await?;
             Ok(Json(match deleted {
                 Deleted::Terminating(document) => represent(resource, format, document),
                 Deleted::Removed(document) => success(Some(json!({
@@ -572,30 +578,40 @@ fn field_validation(parameters: &Parameters) -> Result<FieldValidation, ApiError
     }
 }
 
-/// Options can be in the query or in the body. The body takes precedence.
-fn delete_options(
-    parameters: &Parameters,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<DeleteOptions, ApiError> {
-    let options = if body.is_empty() {
-        Value::Null
-    } else {
-        parse_json(headers, body)?
-    };
-    parse_delete_options(parameters, &options)
+fn check_dry_run(value: &str) -> Result<(), ApiError> {
+    if value == "All" {
+        return Ok(());
+    }
+    let message = format!("dryRun {value:?} is not supported; the only possible value is \"All\"");
+    Err(ApiError::bad_request(message))
 }
 
+/// Get the registry for a request with a body that can ask for a dry run.
+fn registry_for(registry: Arc<Registry>, options: &Value) -> Result<Arc<Registry>, ApiError> {
+    let values = options["dryRun"].as_array().map_or(&[][..], Vec::as_slice);
+    for value in values {
+        check_dry_run(value.as_str().unwrap_or_default())?;
+    }
+    if values.is_empty() {
+        return Ok(registry);
+    }
+    Ok(Arc::new(registry.dry_run()))
+}
+
+/// The options of a deletion, which are optional.
+fn delete_options(headers: &HeaderMap, body: &[u8]) -> Result<Value, ApiError> {
+    if body.is_empty() {
+        Ok(Value::Null)
+    } else {
+        parse_json(headers, body)
+    }
+}
+
+/// Options can be in the query or in the body. The body takes precedence.
 fn parse_delete_options(
     parameters: &Parameters,
     options: &Value,
 ) -> Result<DeleteOptions, ApiError> {
-    if options["dryRun"]
-        .as_array()
-        .is_some_and(|list| !list.is_empty())
-    {
-        return Err(ApiError::bad_request("dry run is not supported yet"));
-    }
     let grace_period_seconds = match (
         &options["gracePeriodSeconds"],
         parameters.get("gracePeriodSeconds"),

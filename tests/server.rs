@@ -589,7 +589,7 @@ fn unsupported_requests_are_refused_clearly() {
         ("POST", "/api/v1/pods", JSON, &body, 405),
         ("DELETE", "/api/v1/pods", "", "", 405),
         ("DELETE", "/api/v1/namespaces", "", "", 405),
-        ("POST", &format!("{PODS}?dryRun=All"), JSON, &body, 400),
+        ("POST", &format!("{PODS}?dryRun=Some"), JSON, &body, 400),
         (
             "POST",
             &format!("{PODS}?fieldValidation=Maybe"),
@@ -616,6 +616,59 @@ fn unsupported_requests_are_refused_clearly() {
         assert_eq!(response.json()["kind"], "Status");
     }
     assert_eq!(server.get(Some("admin"), PODS).json()["items"], json!([]));
+}
+
+#[test]
+fn dry_runs_answer_without_changes() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let path = format!("{PODS}/web");
+    let dry = format!("{path}?dryRun=All");
+    let created = server.create(&format!("{PODS}?dryRun=All"), &pod("web"));
+    assert_eq!(created.status, 201);
+    let created = created.json();
+    assert!(created["metadata"]["uid"].is_string());
+    assert!(created["metadata"]["resourceVersion"].is_null());
+    assert_eq!(server.get(Some("admin"), &path).status, 404);
+
+    server.create(PODS, &pod("web"));
+    let conflict = server.create(&format!("{PODS}?dryRun=All"), &pod("web"));
+    assert_eq!(conflict.status, 409);
+    let before = server.get(Some("admin"), &path).json();
+    let merge = "Content-Type: application/merge-patch+json\r\n";
+    let patch = r#"{"metadata": {"labels": {"a": "b"}}}"#;
+    let patched = server
+        .send(Some("admin"), "PATCH", &dry, merge, patch)
+        .json();
+    assert_eq!(patched["metadata"]["labels"]["a"], "b");
+    // Otherwise `kubectl diff` would show it.
+    assert_eq!(
+        patched["metadata"]["resourceVersion"],
+        before["metadata"]["resourceVersion"]
+    );
+    let options = r#"{"kind": "DeleteOptions", "apiVersion": "v1", "dryRun": ["All"]}"#;
+    let eviction =
+        r#"{"kind": "Eviction", "apiVersion": "policy/v1", "deleteOptions": {"dryRun": ["All"]}}"#;
+    for (method, path, body, status) in [
+        ("DELETE", dry.as_str(), "", 200),
+        ("DELETE", &path, options, 200),
+        ("DELETE", PODS, options, 200),
+        ("DELETE", "/api/v1/namespaces/default?dryRun=All", "", 403),
+        ("POST", &format!("{path}/eviction"), eviction, 201),
+    ] {
+        let response = server.send(Some("admin"), method, path, JSON, body);
+        assert_eq!(response.status, status, "{method} {path}");
+    }
+    let namespace = json!({"metadata": {"name": "team"}});
+    server.create("/api/v1/namespaces", &namespace);
+    let team = "/api/v1/namespaces/team";
+    let deleted = server.request(Some("admin"), "DELETE", &format!("{team}?dryRun=All"));
+    assert_eq!(deleted.json()["status"]["phase"], "Terminating");
+    assert_eq!(
+        server.get(Some("admin"), team).json()["status"]["phase"],
+        "Active"
+    );
+    assert_eq!(server.get(Some("admin"), &path).json(), before);
 }
 
 #[test]

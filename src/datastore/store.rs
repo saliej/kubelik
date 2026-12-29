@@ -124,6 +124,8 @@ pub struct ObjectList {
 #[derive(Clone)]
 pub struct Store {
     pub(super) inner: Arc<Inner>,
+    /// Whether changes are only tried.
+    dry_run: bool,
 }
 
 pub(super) struct Inner {
@@ -171,7 +173,17 @@ impl Store {
                 revisions: watch::Sender::new(head),
                 _lock: lock,
             }),
+            dry_run: false,
         })
+    }
+
+    /// The same datastore for changes that are checked, but not stored. Objects keep the revision
+    /// that they have, which is zero for new ones.
+    pub fn dry_run(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            dry_run: true,
+        }
     }
 
     /// Latest committed revision. Zero means that nothing was ever written.
@@ -206,7 +218,7 @@ impl Store {
             record(transaction, EventType::Added, key, revision, &value, None)?;
             Ok(Object {
                 key: key.clone(),
-                revision,
+                revision: if self.dry_run { 0 } else { revision },
                 value,
             })
         })
@@ -247,7 +259,7 @@ impl Store {
             )?;
             Ok(Object {
                 key: key.clone(),
-                revision,
+                revision: if self.dry_run { expected } else { revision },
                 value,
             })
         })
@@ -277,6 +289,9 @@ impl Store {
                 &object.value,
                 Some(&object.value),
             )?;
+            if self.dry_run {
+                return Ok(object);
+            }
             Ok(Object { revision, ..object })
         })
     }
@@ -362,6 +377,10 @@ impl Store {
             .prepare_cached("UPDATE state SET revision = revision + 1 RETURNING revision")?
             .query_row([], |row| row.get(0))?;
         let result = change(&transaction, revision)?;
+        if self.dry_run {
+            transaction.rollback()?;
+            return Ok(result);
+        }
         transaction.commit()?;
 
         // Updated while the connection is still locked, so the head never moves backwards.
