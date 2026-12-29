@@ -1,0 +1,165 @@
+# Konex Configuration Reference
+
+Konex configuration is **JSON**. YAML is not supported. The current schema version is **1**.
+
+> **Current status:** `knx config show` and `knx config validate` resolve, validate, and print the configuration. Runtime components that consume these settings (API server, datastore snapshots, agent) land in later phases.
+
+## Discovery
+
+Konex loads at most one configuration file, chosen in this order:
+
+1. `--config PATH`
+2. `KNX_CONFIG`
+3. `$XDG_CONFIG_HOME/konex/config.json` (default: `$HOME/.config/konex/config.json`)
+
+Rules:
+
+- An explicitly selected path (flag or environment) must exist and be readable. Failure is an error and never falls back to another file.
+- If `XDG_CONFIG_HOME` is set and non-empty, it is authoritative and must be absolute. Konex does not fall back to `$HOME/.config` when no file exists there.
+- If `XDG_CONFIG_HOME` is unset or empty, `HOME` is used (it must be non-empty and absolute). Without either, no user config is searched.
+- There is no implicit `/etc/konex/config.json` lookup. System and rootful services should pass `--config /etc/konex/config.json` (or set `KNX_CONFIG`) so host configuration is only used when explicitly selected.
+- If no file is selected or found, built-in defaults apply.
+
+## Precedence
+
+Settings are resolved in this order, highest first:
+
+1. CLI flags
+2. `KNX_*` environment variables
+3. the configuration file
+4. defaults from the selected profile
+5. built-in defaults
+
+`dataDir` is derived from the effective mode when no source sets it (see below).
+
+Formatting and type errors are always errors. Setting values supplied by the file or environment are parsed as their declared type even when a higher-precedence layer overrides them, and CLI/environment values that cannot be parsed are rejected. Semantic constraints (port range, positive snapshot counts, safe `dataDir`) are validated on the effective configuration after precedence is applied.
+
+## Schema
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "home",
+  "mode": "rootless",
+  "dataDir": "/home/alice/.local/share/konex",
+  "logLevel": "info",
+  "api": {
+    "bindAddress": "127.0.0.1",
+    "port": 6443
+  },
+  "datastore": {
+    "snapshotIntervalMinutes": 60,
+    "snapshotRetention": 24
+  }
+}
+```
+
+Every field is optional. Unknown fields are rejected at the top level and inside `api` and `datastore`. Duplicate keys are rejected. An empty object (`{}`) is valid.
+
+### Profiles
+
+| Profile | `mode` default | `logLevel` default |
+| --- | --- | --- |
+| `dev` | `rootless` | `debug` |
+| `home` (default) | `rootless` | `info` |
+| `edge` | `rootful` | `info` |
+
+Profiles only supply defaults. A `mode` or `logLevel` set by the file, environment, or a flag overrides the profile value.
+
+### Fields
+
+| JSON key | Type | Default | Constraints and notes | Environment | CLI flag |
+| --- | --- | --- | --- | --- | --- |
+| `schemaVersion` | integer | `1` | Must be `1`. | — | — |
+| `profile` | string | `home` | `dev`, `home`, `edge`. | `KNX_PROFILE` | `--profile` |
+| `mode` | string | profile default | `rootless`, `rootful`. | `KNX_MODE` | `--mode` |
+| `dataDir` | string | derived | Absolute path, not `/`, and no `..` components. | `KNX_DATA_DIR` | `--data-dir` |
+| `logLevel` | string | profile default | `error`, `warn`, `info`, `debug`, `trace`. | `KNX_LOG_LEVEL` | `--log-level` |
+| `api.bindAddress` | string | `127.0.0.1` | IPv4 or IPv6 literal. | `KNX_API_BIND` | `--api-bind` |
+| `api.port` | integer | `6443` | 1–65535. | `KNX_API_PORT` | `--api-port` |
+| `datastore.snapshotIntervalMinutes` | integer | `60` | At least 1. | `KNX_SNAPSHOT_INTERVAL_MINUTES` | `--snapshot-interval` |
+| `datastore.snapshotRetention` | integer | `24` | At least 1. | `KNX_SNAPSHOT_RETENTION` | `--snapshot-retention` |
+
+### `dataDir` resolution
+
+When no source sets `dataDir`:
+
+- `mode: rootful` → `/var/lib/konex`
+- `mode: rootless` → `$XDG_DATA_HOME/konex` if `XDG_DATA_HOME` is set and non-empty; otherwise `$HOME/.local/share/konex`
+- If `mode: rootless` and neither `XDG_DATA_HOME` nor `HOME` is usable, configuration resolution fails.
+- A non-empty `XDG_DATA_HOME` or `HOME` used for derivation must be absolute. Empty values are treated as unset.
+
+The resulting state directory is validated as an absolute path that is not the filesystem root and contains no `..` components. `knx config` commands do not create or probe the directory; runtime commands will enforce ownership and permissions.
+
+### Validation summary
+
+- `schemaVersion` must equal `1`.
+- `api.port` must be at least 1 (at most 65535 by type).
+- Snapshot interval and retention must be at least 1.
+- `api.bindAddress` must parse as an IPv4 or IPv6 address.
+- `dataDir` must be absolute, not `/`, and free of `..` components.
+- Enum fields are case-sensitive in JSON: use `dev`, `home`, `edge`, `rootless`, `rootful`, `error`, `warn`, `info`, `debug`, `trace`.
+- Semantic problems are collected and reported together, one per line.
+
+## Inspecting configuration
+
+```sh
+knx config show
+```
+
+Prints the effective configuration as JSON. This output is itself a valid configuration file.
+
+```sh
+knx config show --sources
+```
+
+Prints a wrapper object:
+
+```json
+{
+  "config": { "...effective configuration..." },
+  "configFile": "/home/alice/.config/konex/config.json",
+  "sources": {
+    "schemaVersion": "file",
+    "profile": "file",
+    "mode": "profile",
+    "dataDir": "derived",
+    "logLevel": "profile",
+    "api.bindAddress": "builtin",
+    "api.port": "flag",
+    "datastore.snapshotIntervalMinutes": "builtin",
+    "datastore.snapshotRetention": "builtin"
+  }
+}
+```
+
+`configFile` is `null` when no configuration file was loaded. Source values are:
+
+| Source | Meaning |
+| --- | --- |
+| `flag` | CLI flag |
+| `env` | `KNX_*` environment variable |
+| `file` | Configuration file |
+| `profile` | Selected profile defaults |
+| `builtin` | Built-in default (including the default profile choice) |
+| `derived` | Computed from other settings (currently `dataDir`) |
+
+```sh
+knx config validate
+```
+
+Validates the effective configuration and prints `configuration is valid` on success.
+
+Exit codes: `0` success, `1` configuration error, `2` command-line usage error.
+
+## Paths
+
+| Purpose | Path |
+| --- | --- |
+| User config | `$XDG_CONFIG_HOME/konex/config.json` (default `$HOME/.config/konex/config.json`) |
+| System config convention (explicit) | `/etc/konex/config.json` |
+| Rootless state (`dataDir`) | `$XDG_DATA_HOME/konex` (default `$HOME/.local/share/konex`) |
+| Rootful state (`dataDir`) | `/var/lib/konex` |
+| Datastore snapshots (planned) | `$dataDir/snapshots` |
+
+The environment prefix is `KNX_`; project directories keep the name `konex`.

@@ -1,218 +1,296 @@
 # Konex Implementation Plan
 
-**Status:** Planning · **Version:** 0.1 · **Date:** 2026-12-29
+**Status:** Phase 0 — foundation in progress · **Version:** 0.2 · **Date:** 2026-12-29
 
-Konex (stylized "Konex"), named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container — is a lightweight, single-binary Kubernetes distribution for a personal machine. It aims to be fast, robust, and performant while covering most major K3s features, and to fix the operational pain points K3s users commonly report.
+Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
-The CLI binary is `konex`.
+The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
+
+**Implemented so far (Phase 0):**
+
+- Rust package `konex` with binary `knx` (edition 2024).
+- JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
+- `knx version`, `knx config show [--sources]`, and `knx config validate`.
+- 13 configuration resolution tests and 15 CLI tests; CI workflow (format, clippy, tests).
+- Documentation: configuration reference, ADRs, example configuration.
+
+**Not yet implemented:** API server, datastore, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
+
+> **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden. The schedule must be re-baselined after Phase 1.
 
 ## 1. Goals and non-goals
 
 ### Goals
 
-- One static binary (`konex`) that bundles the control plane, node agent, runtime payload, networking, DNS, ingress, storage provisioner, and system add-ons.
-- Kubernetes-compatible API: `kubectl`, Helm charts, operators, and CRDs work unmodified.
+- One static Rust binary (`knx`) that bundles the control plane, node agent, networking, DNS, ingress, storage provisioner, and system add-ons, with the runtime payload (containerd, runc, CNI plugins) embedded and extracted on first start.
+- Kubernetes-compatible API for the supported feature set: upstream `kubectl`, Helm charts, operators, and CRDs work.
 - Single-node operation as the primary, first-class mode; multi-node remains a possible extension behind the same API.
 - Fast and lean: low idle memory, quick startup, small install footprint, offline-capable.
 - Operationally safe: durable embedded datastore, atomic upgrades with rollback, automatic certificate renewal, clean reset/uninstall, integrated diagnostics, and disk/image lifecycle management.
 - Rootless-first, systemd cgroup v2, Linux amd64 and arm64.
+- Predictable configuration: JSON, profiles, `KNX_*` environment variables, flags, documented precedence, and validation failures that explain themselves.
 
 ### Non-goals (v1)
 
 - High-availability control plane and embedded etcd (the datastore interface stays pluggable).
 - Cloud-provider integrations and a cloud controller manager.
 - Windows nodes; macOS/Windows host support (a Linux VM containment path may be revisited later).
-- CSI/CNI plugin authoring; eBPF dataplane (nftables is the v1 dataplane).
-- Bundled monitoring/logging stacks (a lightweight metrics surface only; the rest is opt-in add-ons).
+- eBPF dataplane (nftables is the v1 dataplane); CNI/CSI plugin authoring.
+- Bundled monitoring/logging stacks (a lightweight metrics surface and optional add-ons only).
+- The full Kubernetes API surface; unsupported APIs and features are documented explicitly.
 - Multi-tenant isolation beyond standard Kubernetes RBAC, Pod Security, secrets encryption at rest, and optional audit logging.
 
 ## 2. Key design decisions
 
-- **D1 — Reuse upstream Kubernetes components.** Embed and wrap the upstream API server, scheduler, controller manager, and kubelet rather than reimplementing them; K3s follows the same approach. The core Kubernetes semantics, `kubectl` compatibility, and CRD/webhook behavior come from upstream, and Konex stays a thin integration layer plus differentiators (storage, lifecycle, UX). Reimplementing core Kubernetes is the largest correctness and schedule risk and would undermine compatibility promises.
-- **D2 — Embedded SQLite datastore.** The default datastore is SQLite in WAL mode behind Kubernetes' storage/KV interface via a kine-style adapter. Use a pure-Go SQLite driver (`modernc.org/sqlite`) for cgo-free static builds; benchmark write throughput and concurrency in Phase 1 and fall back to a statically linked cgo SQLite build if needed. Keep the interface open to an etcd adapter for future HA.
-- **D3 — containerd as the runtime.** Integrate through CRI. Bundle containerd, runc, and CNI plugins in the binary payload (extracted on first start) so a fresh install needs no host dependencies beyond the kernel and systemd. Support rootless containerd.
-- **D4 — Networking defaults.** Embedded CNI configuration, nftables-based service proxy, CoreDNS, Traefik ingress, and a ServiceLB implementation. NetworkPolicy support depends on the chosen CNI and is decided in Phase 3. eBPF is deferred.
-- **D5 — Single binary, multiple entry points.** `konex server`, `konex agent`, and internal components run under one supervisor as supervised subprocesses/goroutines. Embedding containerd/runc binaries keeps "one artifact" while preserving process isolation between crash domains.
-- **D6 — Configuration and precedence.** `konex.yaml`, built-in profiles (`dev`, `home`, `edge`), environment variables with the `KONEX_*` prefix, and flags. Precedence: explicit flags > environment > config file > profile defaults. Configuration is validated fail-fast; `konex config show` prints the effective configuration and the source of each value.
-- **D7 — Compatibility baseline.** Pin the latest stable upstream Kubernetes release at project start (recorded in an ADR), track the previous minor (N-1), and run the upstream Kubernetes conformance suite on single-node configurations. Document unsupported APIs and features explicitly.
-- **D8 — Packaging and trust.** Release artifacts: static binaries for linux/amd64 and linux/arm64, an installer that records checksums, an optional systemd unit, and a container image for CI/dev. No unverified `curl | sh` default. Tokens and private keys are stored `0600`.
-- **D9 — Ownership visibility.** Everything Konex manages is labeled `app.kubernetes.io/managed-by=konex`. System add-ons are visible as managed, and user edits that would be reverted appear as drift in `konex status` instead of being silently overwritten.
+- **D1 — Rust-native core with Kubernetes-compatible API.** All Konex-owned code is Rust on tokio. Resource schemas come from `k8s-openapi` (pinned baseline) rather than hand-modeled; Konex implements discovery, REST/watch semantics, storage, admission invocation, scheduling, controllers, and the kubelet-like agent. No upstream Go Kubernetes control-plane binaries are embedded. Runtime dependencies remain bundled external programs: containerd, runc, CNI plugins, and (if a Rust renderer is not viable) the Helm CLI. Rationale: one language and toolchain, control over footprint and lifecycle, as required by ADR 0001. Consequence: larger scope, so v1 compatibility is conformance-tested and documented.
+- **D2 — Embedded SQLite datastore.** SQLite (bundled with `rusqlite`) in WAL mode behind a Konex resource storage layer with resource versions, watch fan-out, verified snapshots, and automatic restore. An etcd adapter remains a future option for HA. Snapshot settings are already part of the JSON schema (`snapshotIntervalMinutes`, `snapshotRetention`) pending Phase 1.
+- **D3 — containerd runtime via CRI.** Integrate through a Rust gRPC client (tonic). Bundle containerd, runc, and CNI plugins in the payload so a fresh install needs no host dependencies beyond the kernel and systemd. Support rootless containerd.
+- **D4 — Networking defaults.** CNI configuration managed by the agent, nftables-based service proxy, CoreDNS, Traefik ingress, and a ServiceLB implementation. NetworkPolicy support depends on the chosen CNI and is decided in Phase 3. eBPF is deferred.
+- **D5 — Single binary, supervised components.** `knx server` and `knx agent` run under one supervisor; components are tokio tasks or child processes, and containerd/runc are child processes. State lives under `dataDir`. The `knx` CLI owns bootstrap and lifecycle commands.
+- **D6 — JSON configuration with explicit provenance.** Config files are JSON (`schemaVersion` 1), selected through `--config`, `KNX_CONFIG`, or `$XDG_CONFIG_HOME/konex/config.json`; no implicit `/etc` lookup. Precedence: flags > `KNX_*` environment > file > profile defaults > built-in defaults. Semantic validation applies to the effective configuration; structural/type errors are always rejected. `knx config show --sources` reports the origin of every value. Details in [configuration.md](configuration.md) and ADR 0003.
+- **D7 — Compatibility baseline.** Pin the latest stable upstream Kubernetes release at Phase 1 start (recorded in an ADR), track the previous minor (N-1), and run the Kubernetes conformance suite on single-node configurations. Prioritize the APIs needed for the v1 feature set; publish gaps.
+- **D8 — Packaging and trust.** Release artifacts are static Rust binaries for linux/amd64 and linux/arm64, with a checksummed/signed installer and an optional systemd unit. No unverified `curl | sh` default. Tokens and private keys are stored `0600`.
+- **D9 — Ownership visibility.** Everything Konex manages is labeled `app.kubernetes.io/managed-by=konex`. System add-ons are visible as managed, and user edits that would be reverted appear as drift in `knx status` rather than being silently overwritten.
 
-## 3. Repository layout (target)
+## 3. Repository layout
+
+Current layout:
 
 ```text
 konex/
-├── cmd/konex/              # main binary and subcommands
-├── pkg/
-│   ├── api/                # API server integration, authn/authz, TLS
-│   ├── datastore/          # SQLite/KV adapter, snapshots, integrity, restore
-│   ├── scheduler/          # upstream scheduler integration
-│   ├── controllers/        # upstream controller subset + bootstrap/system controllers
-│   ├── agent/              # kubelet integration, CRI, volumes, probes, eviction
-│   ├── net/                # CNI, service proxy, DNS, ingress, ServiceLB
-│   ├── storage/            # local-path provisioner
-│   ├── addons/             # embedded charts/manifests, Helm controller, drift
-│   ├── lifecycle/          # install, upgrade, rollback, backup, restore, reset, certs
-│   ├── diagnostics/        # status, doctor, debug bundle
-│   ├── config/             # schema, profiles, validation, precedence
-│   ├── runtime/            # containerd payload extraction and management
-│   └── version/
-├── embed/                  # embedded charts, manifests, runtime payload
-├── docs/                   # this plan, ADRs, runbooks, compatibility notes
-├── tests/                  # e2e, conformance, chaos, performance
-└── scripts/                # build, install, release
+├── Cargo.toml
+├── Cargo.lock
+├── config.example.json
+├── src/
+│   ├── bin/knx.rs              # knx entry point
+│   ├── cli.rs                  # CLI parsing and config commands
+│   ├── config/
+│   │   ├── mod.rs              # public configuration API and constants
+│   │   ├── error.rs            # ConfigError
+│   │   ├── model.rs            # schema, enums, effective config, overrides
+│   │   └── resolve.rs          # discovery, precedence, validation
+│   └── lib.rs
+├── tests/
+│   ├── cli_config.rs           # compiled-binary CLI behavior
+│   └── config_resolution.rs    # resolution contract tests
+├── docs/
+│   ├── implementation-plan.md
+│   ├── configuration.md
+│   └── decisions/
+│       ├── 0001-implement-in-rust.md
+│       ├── 0002-cli-name-knx.md
+│       └── 0003-json-configuration.md
+└── .github/workflows/ci.yml
 ```
 
-Exact package boundaries will follow the upstream integration points and may shift during Phase 1; this tree communicates intent.
+Planned modules under `src/` as phases land: `api/`, `datastore/`, `scheduler/`,
+`controllers/`, `agent/`, `net/`, `storage/`, `addons/`, `lifecycle/`, `diagnostics/`.
+The crate can be split into a Cargo workspace (`crates/*`) when build times or boundaries
+justify it.
 
 ## 4. Component plan
 
-| Component | Approach | Notes |
+| Component | Rust approach | Notes |
 | --- | --- | --- |
-| API server | Embed upstream, trimmed | SQLite storage backend; mTLS component certs + bootstrap tokens; RBAC. |
-| Datastore | Build adapter + lifecycle | WAL, integrity check, verified snapshots, auto-restore, backup/restore CLI. |
-| Scheduler | Embed upstream subset | Resource fit, affinity/anti-affinity, taints/tolerations, priorities; explain pending reasons. |
-| Controller manager | Embed upstream subset | Node lifecycle, Deployment/ReplicaSet, Jobs/CronJobs, Endpoints/Slices, ServiceAccounts, ConfigMaps/Secrets, namespaces, quotas; plus Konex bootstrap controllers. |
-| Agent (kubelet) | Embed upstream kubelet | CRI via containerd, pod sandbox lifecycle, probes, resource limits, volume mounts, eviction, graceful shutdown. |
+| API server | Build (tokio + axum/hyper; `k8s-openapi` types) | Discovery, REST, watch, resource versions, strategic merge/server-side apply subset; TLS via rustls; mTLS component certs + bootstrap tokens; RBAC. |
+| Datastore | Build (`rusqlite`, WAL) | Resource storage layer with revisioning and watch fan-out, verified snapshots, auto-restore, backup/restore CLI. |
+| Scheduler | Build | Resource fit, affinity/anti-affinity, taints/tolerations, priorities; explain pending reasons. |
+| Controller manager | Build | Deployments/ReplicaSets, StatefulSets, DaemonSets, Jobs/CronJobs, Endpoints/Slices, ServiceAccounts, ConfigMaps/Secrets, namespaces, quotas; plus Konex bootstrap/upgrade controllers. |
+| Agent | Build kubelet-like agent | Pod sandbox lifecycle via CRI, probes, resource limits, volume mounts, eviction, graceful shutdown/drain. |
 | Runtime | Bundle containerd, runc, CNI plugins | Extract on first start; rootless mode; registry/mirror configuration. |
-| CNI | Embedded configuration + plugin | Choice recorded in ADR; pod-to-pod and pod-to-service connectivity. |
-| Service proxy | Build/configure nftables dataplane | ClusterIP, NodePort, LoadBalancer; EndpointSlice. |
-| DNS | CoreDNS as managed add-on | Ready-gated startup; headless services; NodeLocal DNS cache optional. |
-| Ingress | Traefik as managed add-on | Ingress/IngressClass; Gateway API out of scope for v1. |
-| ServiceLB | Build/adapt | Bind LoadBalancer IPs on the host (LAN/loopback). |
+| CNI | Managed configuration, invoke plugins | Pod-to-pod and pod-to-service connectivity; policy decision in Phase 3. |
+| Service proxy | Build (nftables) | ClusterIP, NodePort, LoadBalancer, EndpointSlices. |
+| DNS | CoreDNS managed add-on | Ready-gated startup; headless services. |
+| Ingress | Traefik managed add-on | Ingress/IngressClass; Gateway API out of scope for v1. |
+| ServiceLB | Build | Bind LoadBalancer IPs on the host (LAN/loopback). |
 | Storage | Local-path provisioner | Default StorageClass, PV/PVC lifecycle, reclaim policies; document node-local backup limits. |
-| Helm/add-ons | Build controller + embedded charts | Managed labels, ownership visibility, drift reporting. |
-| Metrics | metrics-server add-on | `kubectl top` and basic HPA. |
+| Helm/add-ons | Build controller + embedded charts | Helm rendering via bundled Helm CLI if a native renderer is not viable (ADR in Phase 5); managed labels, ownership visibility, drift reporting. |
+| Metrics | metrics-server managed add-on | `kubectl top` and basic HPA. |
 | Observability surface | Build | `/healthz`, `/readyz`, `/metrics`, structured logs, event aggregation, debug bundle. |
-| Security | Build/integrate | Bootstrap CA, cert auto-renew, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
-| CLI | Build | `server`, `agent`, `status`, `doctor`, `backup`, `restore`, `reset`, `upgrade`, `rollback`, `registry add`, `config show/validate`, `cert rotate`. |
-| Compatibility | Upstream | CRDs, admission/conversion webhooks, operators. |
+| Security | Build/integrate | Bootstrap CA, certificate auto-renewal, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
+| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`. Planned: `server`, `agent`, `status`, `doctor`, `backup`, `restore`, `reset`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
+| Compatibility | Upstream | `k8s-openapi` types, conformance harness, Helm, CRDs, admission/conversion webhooks. |
 
 ## 5. Phased roadmap
 
-Durations are indicative for one full-time engineer; phases 5–8 can partially overlap. Estimates will be revised after Phase 1.
+Durations are indicative targets for one full-time engineer and must be re-baselined after
+Phase 1, when the real cost of the Rust-native API server and agent is known.
 
-### Phase 0 — Foundations (1–2 weeks)
+### Phase 0 — Foundations (in progress)
 
-- Initialize Go module and pin toolchain; select and pin the upstream Kubernetes baseline and dependencies.
-- CI: build, unit tests, lint/vet, vulnerability scan, static binaries for amd64/arm64.
-- Dev harness: Linux VM images (rootless and rootful) with QEMU/cloud-init and a smoke test.
-- Write ADRs: upstream reuse, SQLite driver, CNI choice, packaging/signing.
+- Done: Rust package, `knx` binary, JSON configuration with profiles/precedence/validation/source
+  tracking, test suites, CI workflow, configuration reference, ADRs, example config.
+- Remaining: Linux VM harness (rootless and rootful), Kubernetes API/`k8s-openapi` baseline ADR,
+  packaging and signed-release spike, systemd unit skeleton.
 
-**Exit criteria:** CI produces a static `konex` binary that reports its version; VM harness boots and is reachable; ADRs merged.
+**Exit criteria:** CI runs format/clippy/tests; VM harness boots; API baseline is pinned; a static
+release binary reports its version from a clean VM.
 
-### Phase 1 — Vertical slice: run a Pod (3–5 weeks)
+### Phase 1 — Vertical slice: run a Pod (6–10 weeks)
 
-- Bootstrap: generate CA, component certs, kubeconfig, and 0600 token files. State directories: `/var/lib/konex` (root) and `~/.local/share/konex` (rootless).
-- API server + SQLite datastore + scheduler + minimal controller manager + agent + containerd integration.
-- `konex server` readiness; `kubectl get nodes/pods`; create and delete a bare Pod and a Deployment.
-- Install/uninstall scripts and systemd unit. Rootless spike and automatic cgroup-driver detection.
+- Bootstrap: generate CA, component certs, kubeconfig, and 0600 token files. State directories:
+  rootless `$XDG_DATA_HOME/konex` (or `$HOME/.local/share/konex`), rootful `/var/lib/konex`.
+- SQLite resource store with resource versions, watch fan-out, WAL integrity check, snapshot and
+  restore primitives (these are used by later phases).
+- API server subset: discovery, Nodes, Namespaces, Pods; kubeconfig authentication.
+- Minimal scheduler and pod controller; agent with containerd CRI (create/start/stop sandbox).
+- `knx server` and `knx agent`; install/uninstall scripts and systemd unit.
 - Record baseline startup time and idle memory.
-- Build the durable-datastore foundation early: WAL, integrity check on startup, and the snapshot/restore primitives (used by later phases).
+- VM harness covering rootless and rootful installs.
 
-**Exit criteria:** On a clean VM: install → `kubectl apply` a 2-replica Deployment → both replicas Running → uninstall. Baselines recorded.
+**Exit criteria:** From a clean VM: install → `knx config validate` → start → `kubectl apply` a
+bare Pod and a 2-replica Deployment → Running → delete → uninstall. Baselines recorded.
 
-### Phase 2 — Core workloads (3–5 weeks)
+### Phase 2 — Core workloads (4–7 weeks)
 
-- Services/Endpoints/EndpointSlices (objects; dataplane lands in Phase 3), ConfigMaps and Secrets (env and volumes), probes, resource requests/limits, restart policy/backoff, Jobs/CronJobs, StatefulSets, namespaces, ServiceAccounts, basic RBAC, priority classes.
-- Scheduling subset: resource fit, node affinity, taints/tolerations, priorities; pod pending reasons surfaced.
-- Events and status explanations; graceful node drain/shutdown.
-- Testing harness for realistic manifest sets.
+- Services/Endpoints/EndpointSlices objects (dataplane in Phase 3), ConfigMaps and Secrets (env and
+  volumes), probes, resource requests/limits, restart policies, Jobs/CronJobs, StatefulSets,
+  DaemonSets, namespaces, ServiceAccounts, basic RBAC, priority classes.
+- Scheduling subset: resource fit, node affinity, taints/tolerations, priorities; pending reasons.
+- Events, status explanations, graceful node drain/shutdown.
+- Running realistic manifest sets in integration tests.
 
-**Exit criteria:** A web Deployment, a Postgres StatefulSet, and a CronJob run; integration tests pass; the Kubernetes conformance subset result is tracked.
+**Exit criteria:** A web Deployment, a Postgres StatefulSet, and a CronJob run; conformance subset
+results are tracked.
 
-### Phase 3 — Networking (3–4 weeks)
+### Phase 3 — Networking (4–6 weeks)
 
 - CNI integration; pod-to-pod and pod-to-service connectivity.
 - CoreDNS as a managed add-on with ready gating; nftables service proxy; ServiceLB; Traefik ingress.
-- Decide on NetworkPolicy scope for v1 and implement/test if included.
-- Network resilience tests (pod restarts, DNS restarts, node-local routing changes).
+- Decide NetworkPolicy scope for v1 and implement/test if included.
+- Network resilience tests (pod restarts, DNS restarts, routing changes).
 
-**Exit criteria:** A workload is reachable from the host and LAN via NodePort, LoadBalancer, and Ingress; DNS resolution works; network e2e suite passes in CI.
+**Exit criteria:** A workload is reachable from the host and LAN via NodePort, LoadBalancer, and
+Ingress; DNS resolution works; network e2e suite passes in CI.
 
 ### Phase 4 — Storage (2–3 weeks)
 
-- Local-path provisioner and default StorageClass; PV/PVC binding and reclaim policies; StatefulSet persistence across pod restarts.
+- Local-path provisioner and default StorageClass; PV/PVC binding and reclaim policies;
+  StatefulSet persistence across pod restarts.
 - Document local-volume backup semantics; add an optional volume snapshot/backup hook if feasible.
 
-**Exit criteria:** Postgres data survives pod deletion and recreation; volume lifecycle tests pass; disk-usage accounting is visible in status.
+**Exit criteria:** Postgres data survives pod deletion and recreation; volume lifecycle tests pass;
+disk-usage accounting is visible in status.
 
-### Phase 5 — Add-ons, Helm, metrics (3–4 weeks)
+### Phase 5 — Add-ons, Helm, metrics (4–6 weeks)
 
 - Embedded add-on charts; Helm controller; managed labels, ownership visibility, drift reporting.
 - metrics-server and `kubectl top`; basic HPA.
-- `konex status` with component and add-on health; `/metrics`, event aggregation, structured logs.
+- `knx status` with component and add-on health; `/metrics`, event aggregation, structured logs.
+- Report on whether Helm rendering stays a bundled CLI or moves to a Rust implementation.
 
-**Exit criteria:** A fresh install provides DNS, ingress, metrics, and storage with no manual steps; `konex status` reports health and add-on drift.
+**Exit criteria:** A fresh install provides DNS, ingress, metrics, and storage with no manual steps;
+`knx status` reports health and add-on drift.
 
 ### Phase 6 — Operational safety (4–6 weeks)
 
-- Self-healing datastore: verified rolling snapshots, integrity check on boot, automatic restore with quarantine, `konex backup` and `konex restore`.
+- Self-healing datastore: verified rolling snapshots (using the configured interval/retention),
+  integrity check on boot, automatic restore with quarantine, `knx backup` and `knx restore`.
 - Automatic certificate renewal and expiry warnings surfaced in health output.
-- `konex doctor` (certs, cgroup driver, disk, CNI/DNS, ServiceLB, port conflicts, recent warning events) and `konex debug` bundle.
-- `konex reset`; uninstall `--verify` checking nftables/iptables rules, CNI configs, containerd state, mounts, systemd units, and directories for residue.
-- Disk/image lifecycle: image GC, container log rotation/caps, ephemeral-storage accounting, eviction thresholds.
+- `knx doctor` (certs, cgroup driver, disk, CNI/DNS, ServiceLB, port conflicts, recent warning
+  events) and `knx debug` bundle.
+- `knx reset`; uninstall `--verify` checking nftables rules, CNI configs, containerd state, mounts,
+  systemd units, and directories for residue.
+- Disk/image lifecycle: image GC, container log rotation/caps, ephemeral-storage accounting,
+  eviction thresholds.
 - Secure defaults: 0600 tokens, optional token rotation, checksum-verified installs.
 
-**Exit criteria:** Fault injection passes — kill -9 during a datastore write, corrupted database auto-restore, disk full triggers eviction, certificate renewal does not disrupt workloads, uninstall verify reports zero residue.
+**Exit criteria:** Fault injection passes — kill -9 during a datastore write, corrupted database
+auto-restore, disk full triggers eviction, certificate renewal does not disrupt workloads,
+uninstall verify reports zero residue.
 
-### Phase 7 — Upgrades and releases (3–4 weeks)
+### Phase 7 — Upgrades and releases (3–5 weeks)
 
-- Release channels (`edge`, `stable`, `LTS`), version-skew checks, pre-upgrade snapshot, A/B slots, health gate, automatic rollback, resumable interrupted upgrades.
-- Built-in upgrade controller and `konex upgrade` / `konex rollback`.
+- Release channels (`edge`, `stable`, `LTS`), version-skew checks, pre-upgrade snapshot, A/B slots,
+  health gate, automatic rollback, resumable interrupted upgrades.
+- Built-in upgrade controller and `knx upgrade` / `knx rollback`.
 - Add-on upgrades governed by ownership rules.
 
-**Exit criteria:** N-1 → N and N → N-1 upgrade/rollback pass on VMs; interrupted upgrades recover; failed health checks trigger automatic rollback.
+**Exit criteria:** N-1 → N and N → N-1 upgrade/rollback pass on VMs; interrupted upgrades recover;
+failed health checks trigger automatic rollback.
 
-### Phase 8 — Extensibility and compatibility (3–5 weeks)
+### Phase 8 — Extensibility and compatibility (4–6 weeks)
 
-- CRDs; admission and conversion webhooks; secrets encryption at rest by default; Pod Security admission; seccomp/AppArmor pass-through; optional audit logging.
+- CRDs; admission and conversion webhooks; secrets encryption at rest by default; Pod Security
+  admission; seccomp/AppArmor pass-through; optional audit logging.
 - Smoke-test a real operator (for example cert-manager) and a set of Helm charts.
-- Rootless hardening across supported distributions; multi-node spike (agent join, token, API load balancing) — include only if it stays lightweight.
+- Rootless hardening across supported distributions; multi-node spike (agent join, token, API load
+  balancing) — include only if it stays lightweight.
 
-**Exit criteria:** An operator with CRDs runs; chart suite passes; conformance results with known gaps are published.
+**Exit criteria:** An operator with CRDs runs; chart suite passes; conformance results with known
+gaps are published.
 
-### Phase 9 — Hardening, performance, release (3–4 weeks)
+### Phase 9 — Hardening, performance, release (4–6 weeks)
 
-- Performance benchmarks against budgets; soak/chaos; fuzzing of config and datastore edge cases; security review.
-- Documentation: architecture, install, configuration profiles, troubleshooting, runbooks, compatibility and known gaps.
+- Performance benchmarks against budgets; soak/chaos; fuzzing of config and datastore edge cases;
+  security review.
+- Documentation: architecture, install, configuration, troubleshooting, runbooks, compatibility and
+  known gaps.
 - Reproducible release builds with checksums/signatures; installer; container image.
 - Tag v0.1 (single-node, rootless-first, documented limits).
 
-**Exit criteria:** Release pipeline works; budgets are met or deviations documented; install/upgrade/rollback/e2e/chaos suites are green; security and correctness reviews complete.
+**Exit criteria:** Release pipeline works; budgets are met or deviations documented;
+install/upgrade/rollback/e2e/chaos suites are green; security and correctness reviews complete.
 
 ## 6. Non-functional targets
 
 Provisional targets; baseline in Phase 1 and ratchet each phase.
 
-- **Footprint:** distribution archive under ~150 MB; installed disk under ~300 MB excluding container images and volumes.
-- **Startup:** fresh install to ready node under 30 s on a modern machine with warm page cache; control plane ready under 15 s after host reboot.
-- **Memory:** control plane plus agent idle RSS under 350 MB (measure, publish, and track regressions).
+- **Footprint:** distribution archive under ~150 MB; installed disk under ~300 MB excluding container
+  images and volumes.
+- **Startup:** fresh install to ready node under 30 s on a modern machine with warm page cache;
+  control plane ready under 15 s after host reboot.
+- **Memory:** control plane plus agent idle RSS under 350 MB (measure, publish, and track
+  regressions).
 - **API latency:** local read p99 under 20 ms; watch propagation p99 under 1 s.
 - **Workload start:** P50 under 2 s and P95 under 5 s, excluding image pull.
-- **Datastore:** committed writes survive `kill -9` (WAL + fsync); default hourly verified snapshots plus snapshots before upgrades/resets (retention configurable); RPO ≤ 1 hour by default; automatic restore RTO under 60 s from the latest good snapshot.
-- **Scale:** 100 pods, 1,000 API objects, and 50 services on a modest single node without destabilizing the control plane.
-- **Security:** authenticated API by default; secrets encrypted at rest with a local key; 0600 key/token files; signed and checksummed artifacts; dependency scanning free of known criticals at release.
+- **Datastore:** committed writes survive `kill -9` (WAL + fsync); default hourly verified snapshots
+  plus snapshots before upgrades/resets (retention configurable); RPO ≤ 1 hour by default;
+  automatic restore RTO under 60 s from the latest good snapshot.
+- **Scale:** 100 pods, 1,000 API objects, and 50 services on a modest single node without
+  destabilizing the control plane.
+- **Security:** authenticated API by default; secrets encrypted at rest with a local key; 0600
+  key/token files; signed and checksummed artifacts; dependency scanning free of known criticals at
+  release.
+- **Configuration:** resolution is deterministic; invalid input fails fast with an actionable error;
+  `knx config show` output is valid JSON and round-trips as a configuration file.
 
 ## 7. Testing strategy
 
-- **Unit:** config validation and precedence, datastore adapter, snapshot/restore, version logic.
-- **Integration:** component wiring; SQLite fault injection (corrupt pages, disk full, `kill -9`); upgrade state machine.
-- **E2E on VMs:** Linux amd64 and arm64 (emulated), rootless and rootful; install, apply workloads, host reboot, uninstall `--verify`; network and storage suites.
-- **Kubernetes conformance:** single-node via sonobuoy; results and known gaps published per release.
-- **Chaos:** power-loss simulation (dm-flakey), network partitions, disk fill, certificate expiry via clock manipulation, corrupted datastore, interrupted upgrade.
-- **Performance:** startup, idle RSS, pod density (e.g., 100 pods), API throughput/latency; trended per release.
-- **Security:** dependency/container scans, secret-leakage tests, permission audits, fuzzing of config and API-facing parsers.
+- **Configuration tests:** resolution contract tests against injected environments and temp files
+  (precedence, discovery, profiles, dataDir derivation, source tracking, structural and semantic
+  errors). No process-global environment mutation; parallel-safe.
+- **CLI tests:** the compiled `knx` binary with `env_clear`, isolated `HOME`/`XDG_*`, temp
+  config files, exact JSON/exit-code contracts. No network, sleeps, or timing assumptions.
+- **Unit tests:** config validation and precedence, datastore adapter, snapshot/restore, version
+  logic.
+- **Component integration:** component wiring; SQLite fault injection (corrupt pages, disk full,
+  `kill -9`); upgrade state machine.
+- **E2E on VMs:** Linux amd64 and arm64 (emulated), rootless and rootful; install, apply workloads,
+  host reboot, uninstall `--verify`; network and storage suites.
+- **Kubernetes conformance:** single-node via sonobuoy; results and known gaps published per
+  release.
+- **Chaos:** power-loss simulation (dm-flakey), network partitions, disk fill, certificate expiry via
+  clock manipulation, corrupted datastore, interrupted upgrade.
+- **Performance:** startup, idle RSS, pod density (e.g., 100 pods), API throughput/latency; trended
+  per release.
+- **Security:** dependency/container scans, secret-leakage tests, permission audits, fuzzing of
+  config and API-facing parsers.
 - **Upgrade matrix:** N-1 → N and rollback, add-on upgrades, resume after interruption.
+
+Tests must assert behavior — outputs, exit codes, state transitions, error messages — not internal
+implementation details. Flaky patterns (sleep-based waits, shared global state, fixed ports,
+host-dependent discovery) are disallowed.
 
 ## 8. Risks and mitigations
 
 | Risk | Mitigation |
 | --- | --- |
-| Kubernetes scope explosion | Stay thin over upstream; reject implementations of upstream components unless required for a differentiator. |
-| SQLite write contention/scale | Benchmark early in Phase 1; WAL; kine-style adapter; keep etcd adapter path open. |
-| Upstream churn and version drift | Pin baseline, isolate upstream in wrappers, automated upstream-upgrade CI, maintain N-1. |
-| Rootless kernel/distro limitations | Test matrix across distros; documented rootful fallback; `konex doctor` detects problems. |
+| Rust-native Kubernetes API/control-plane scope | Narrow v1 subset; reuse `k8s-openapi` types; conformance-first; re-baseline schedule after Phase 1. |
+| API compatibility drift | Pin baseline, track N-1, automated conformance runs, document gaps. |
+| SQLite write contention/scale | Benchmark early in Phase 1; WAL; resource layer; keep etcd adapter path open. |
+| Helm rendering without the Go SDK | Bundle Helm CLI as an external payload or write an ADR-approved renderer in Phase 5. |
+| Rootless kernel/distro limitations | Test matrix across distros; documented rootful fallback; `knx doctor` detects problems. |
 | CNI/kernel variance | Explicit compatibility matrix, feature detection, diagnostics; defer NetworkPolicy if it destabilizes. |
 | Size/startup/memory regressions | CI budgets, per-phase measurement, trimming. |
 | Upgrade breakage | Pre-upgrade snapshot, health gate, rollback, interrupted-upgrade tests. |
@@ -221,38 +299,56 @@ Provisional targets; baseline in Phase 1 and ratchet each phase.
 
 ## 9. Compatibility and supported platforms
 
-- **Nodes:** Linux amd64 and arm64 (armv7 optional later); kernel 5.15+ recommended, 5.10 best-effort; nftables, cgroup v2, and unprivileged user namespaces for rootless.
-- **Host OS:** systemd-based distributions (Ubuntu 22.04+, Debian 12+, current Fedora, others validated in the CI VM matrix).
+- **Nodes:** Linux amd64 and arm64 (armv7 optional later); kernel 5.15+ recommended, 5.10
+  best-effort; nftables, cgroup v2, and unprivileged user namespaces for rootless.
+- **Host OS:** systemd-based distributions (Ubuntu 22.04+, Debian 12+, current Fedora, others
+  validated in the CI VM matrix).
 - **Bundled runtime payload:** containerd 2.x (pin in ADR), runc, CNI plugins.
-- **Kubernetes compatibility:** latest stable upstream at project start, N-1 tracked; `kubectl`, Helm, CRDs, admission webhooks. Cloud-provider APIs and Windows are out of scope.
-- **Host dependencies:** none beyond the kernel and systemd; rootless additionally requires user namespaces. Whether to bundle a `kubectl` binary or shim is an open question (below).
+- **Kubernetes compatibility:** latest stable upstream baseline at Phase 1, N-1 tracked;
+  priority APIs for the v1 feature set; `kubectl`, Helm, CRDs, admission webhooks. Cloud-provider
+  APIs and Windows are out of scope.
+- **Configuration:** JSON schema version 1; CLI `knx`; environment prefix `KNX_`; user config at
+  `$XDG_CONFIG_HOME/konex/config.json`; explicit system config convention `/etc/konex/config.json`.
+- **Host dependencies:** none beyond the kernel and systemd; rootless additionally requires user
+  namespaces. Whether to bundle a `kubectl` binary or shim is an open question (below).
 
 ## 10. Open questions
 
-- Exact Kubernetes baseline version and support window.
+- Exact Kubernetes baseline version, `k8s-openapi` pin, and v1 API feature subset.
 - CNI choice (Flannel versus a simpler single-node default) and NetworkPolicy commitment.
-- SQLite driver: pure-Go versus statically linked cgo (resolved by Phase 1 benchmarks).
 - Multi-node support: v0.1 or a later minor?
+- Helm rendering: bundled Helm CLI versus a Rust chart renderer.
 - Bundle a `kubectl` binary or rely on the user's upstream `kubectl`?
 - License (Apache-2.0 proposed; decide before first public release).
 - Volume backup/snapshot semantics for local-path volumes.
 - Support for armv7 and other architectures.
 - Default for audit logging (off by default proposed).
+- When to split the single Rust package into a Cargo workspace.
 
 ## 11. v1.0 definition of done
 
-- [ ] Static `konex` binary (linux/amd64, linux/arm64) installs, starts, and runs rootless by default with no host dependencies beyond kernel and systemd.
-- [ ] Core Kubernetes APIs work with upstream `kubectl`; Helm, CRDs, and at least one real operator work.
-- [ ] Workloads: Pods, Deployments, StatefulSets, DaemonSets, Jobs/CronJobs, Services (ClusterIP/NodePort/LoadBalancer), Ingress, ConfigMaps, Secrets, PV/PVC, HPA, RBAC, namespaces.
-- [ ] System add-ons: CoreDNS, ingress, ServiceLB, local-path storage, metrics-server; managed labels and drift visibility.
-- [ ] Operational safety: verified snapshots and auto-restore, backup/restore, certificate auto-renewal, atomic upgrade with rollback, `doctor`, `reset`, uninstall verification, image GC, log rotation, eviction.
-- [ ] Security baseline: authentication required, secrets encrypted at rest, Pod Security, 0600 tokens, signed/checksummed artifacts, clean critical-dependency scans.
-- [ ] Conformance results and known gaps published; architecture, install, troubleshooting, and runbook docs complete.
+- [ ] Static `knx` binary (Rust, linux/amd64, linux/arm64) installs, starts, and runs rootless by
+  default with no host dependencies beyond kernel and systemd.
+- [ ] Core Kubernetes APIs work with upstream `kubectl`; Helm, CRDs, and at least one real operator
+  work.
+- [ ] Workloads: Pods, Deployments, StatefulSets, DaemonSets, Jobs/CronJobs, Services
+  (ClusterIP/NodePort/LoadBalancer), Ingress, ConfigMaps, Secrets, PV/PVC, HPA, RBAC, namespaces.
+- [ ] System add-ons: CoreDNS, ingress, ServiceLB, local-path storage, metrics-server; managed
+  labels and drift visibility.
+- [ ] Operational safety: verified snapshots and auto-restore, backup/restore, certificate
+  auto-renewal, atomic upgrade with rollback, `doctor`, `reset`, uninstall verification, image GC,
+  log rotation, eviction.
+- [ ] Security baseline: authentication required, secrets encrypted at rest, Pod Security, 0600
+  tokens, signed/checksummed artifacts, clean critical-dependency scans.
+- [ ] JSON configuration schema v1 with documented upgrade behavior for future schema versions.
+- [ ] Conformance results and known gaps published; architecture, install, troubleshooting, and
+  runbook docs complete.
 - [ ] Reproducible release pipeline; install/upgrade/rollback/e2e/chaos suites green.
 - [ ] Startup, memory, footprint, and API-latency budgets met or deviations documented.
 
 ## 12. Immediate next steps
 
-1. Write the ADRs from Section 2 and pick the Kubernetes baseline.
-2. Stand up the VM harness and CI skeleton.
-3. Start Phase 1's bootstrap + API server + SQLite + agent path, with datastore durability primitives included from the start.
+1. Write the Kubernetes API baseline / `k8s-openapi` pin ADR (Phase 1 start).
+2. Stand up the VM harness and add install/uninstall/systemd skeletons.
+3. Build the Phase 1 vertical slice: CA/cert/kubeconfig bootstrap, SQLite resource store, API server
+   subset, agent with CRI, `knx server`, and `knx agent`.

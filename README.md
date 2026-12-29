@@ -1,15 +1,58 @@
 # Konex
 
-Konex is a lightweight, single-binary Kubernetes distribution for your own machine — fast, robust, and operationally safe.
+Konex is a lightweight, single-binary Kubernetes distribution for your own machine — fast, robust, and operationally safe. It is implemented in Rust.
 
 The name comes from **CONEX** (Container Express), the standardized steel container the U.S. Army introduced around 1950 and a direct forerunner of the modern intermodal shipping container.
 
-**Status:** Planning — implementation has not started. The design decisions and roadmap are in [docs/implementation-plan.md](docs/implementation-plan.md).
+The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
+
+**Status:** Phase 0 — foundation in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. The control plane, agent, datastore, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+
+## Build and test
+
+Requires Rust stable with edition 2024 support.
+
+```sh
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The release binary is `target/release/knx`.
+
+## Quick start
+
+```sh
+knx --help
+knx version
+knx config show
+knx config validate
+```
+
+Create `~/.config/konex/config.json`, for example:
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "dev",
+  "api": { "port": 7443 }
+}
+```
+
+Then inspect the effective configuration:
+
+```sh
+knx config show --sources
+knx config show --mode rootful --log-level debug
+```
+
+Precedence is flags > `KNX_*` environment > config file > profile defaults > built-in defaults. See the [configuration reference](docs/configuration.md).
 
 ## What Konex aims to be
 
-- **One binary (`konex`)** bundling the control plane, node agent, runtime, networking, DNS, ingress, storage provisioner, and managed add-ons.
-- **Kubernetes-compatible** — works with upstream `kubectl`, Helm charts, CRDs, webhooks, and operators.
+- **One binary (`knx`)** bundling the control plane, node agent, runtime, networking, DNS, ingress, storage provisioner, and managed add-ons.
+- **Kubernetes-compatible** — works with upstream `kubectl`, Helm charts, CRDs, webhooks, and operators for the supported feature set.
 - **Built for a personal machine** — rootless-first, low idle memory, fast startup, offline capability, clean reset and uninstall.
 - **Reliable by design** — verified SQLite snapshots with auto-restore, atomic upgrades with rollback, automatic certificate renewal, and integrated diagnostics.
 - **Honest scope** — v1 targets single-node Linux (amd64 and arm64); HA etcd, cloud-provider integrations, and Windows nodes are out of scope.
@@ -17,8 +60,6 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 ## Documentation
 
 - [Implementation plan](docs/implementation-plan.md)
-- ADRs and runbooks are planned under `docs/`.
-
-## Repository layout
-
-The target layout is described in the implementation plan. Code will arrive starting with Phase 0/1 of the roadmap.
+- [Configuration reference](docs/configuration.md)
+- [Architecture decision records](docs/decisions/)
+- [Example configuration](config.example.json)
