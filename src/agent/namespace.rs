@@ -39,7 +39,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::proxy::{self, Rules};
-use super::{Error, sub_path};
+use super::{Error, sub_path, tree};
 use crate::files;
 
 pub(super) const SCOPE: &str = "konex-pods.scope";
@@ -102,6 +102,17 @@ pub enum Internal {
         directory: PathBuf,
         group: u32,
     },
+    /// Give a group access to everything in a directory in the namespaces of a process
+    GiveAccess {
+        process: i32,
+        directory: PathBuf,
+        group: u32,
+        /// Do nothing if the directory already belongs to the group
+        #[arg(long)]
+        only_mismatch: bool,
+    },
+    /// Print how many bytes a directory takes in the namespaces of a process
+    DiskUsage { process: i32, directory: PathBuf },
     /// Mount a volume in memory in the namespaces of a process
     Memory {
         process: i32,
@@ -187,6 +198,20 @@ pub fn run(step: Internal) -> io::Result<()> {
         } => {
             enter(process)?;
             share(&directory, Some(group))
+        }
+        Internal::GiveAccess {
+            process,
+            directory,
+            group,
+            only_mismatch,
+        } => {
+            enter(process)?;
+            tree::give_access(&directory, group, only_mismatch)
+        }
+        Internal::DiskUsage { process, directory } => {
+            enter(process)?;
+            let bytes = tree::disk_usage(&directory)?;
+            io::stdout().write_all(bytes.to_string().as_bytes())
         }
         Internal::Memory {
             process,
@@ -447,6 +472,30 @@ impl Namespace {
         })
     }
 
+    /// Like [`tree::give_access`], but with a group of the containers.
+    pub(super) fn give_access(
+        &self,
+        directory: &Path,
+        group: u32,
+        only_mismatch: bool,
+    ) -> io::Result<()> {
+        self.step(|command, process| {
+            command
+                .args(["give-access", process])
+                .arg(directory)
+                .arg(group.to_string())
+                .args(only_mismatch.then_some("--only-mismatch"));
+        })
+    }
+
+    /// Like [`tree::disk_usage`], but also for files that only containers can read.
+    pub(super) fn disk_usage(&self, directory: &Path) -> io::Result<u64> {
+        let output = self.query(|command, process| {
+            command.args(["disk-usage", process]).arg(directory);
+        })?;
+        output.trim().parse().map_err(io::Error::other)
+    }
+
     /// Forward ports of the host to the same ports in the namespace.
     pub(super) async fn open_ports(&self, ports: &[Port]) -> io::Result<()> {
         // A crashed server can have left them open.
@@ -567,6 +616,11 @@ impl Namespace {
     }
 
     fn step(&self, arguments: impl FnOnce(&mut Command, &str)) -> io::Result<()> {
+        self.query(arguments).map(drop)
+    }
+
+    /// Run a step and return its output.
+    fn query(&self, arguments: impl FnOnce(&mut Command, &str)) -> io::Result<String> {
         let mut command = Command::new(this_program());
         command.arg("internal");
         arguments(&mut command, &self.running()?.process.to_string());
@@ -601,11 +655,11 @@ fn scope(options: &[&str], delegate: bool) -> Command {
     command
 }
 
-/// Run a command and turn its failure into an error.
-fn succeed(command: &mut Command) -> io::Result<()> {
+/// Run a command and return its output. Turns its failure into an error.
+fn succeed(command: &mut Command) -> io::Result<String> {
     let output = command.stdin(Stdio::null()).output()?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let message = String::from_utf8_lossy(&output.stderr);
     let program = command.get_program().display();

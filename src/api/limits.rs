@@ -150,7 +150,21 @@ pub(super) fn check(pod: &Value, ranges: &[Value]) -> Result<(), String> {
         };
         problems.extend(violations(limit, "Pod", get));
     }
-    match problems.as_slice() {
+    summarize(&problems)
+}
+
+/// The error explains why a claim is not allowed.
+pub(super) fn check_claim(claim: &Value, ranges: &[Value]) -> Result<(), String> {
+    let kind = "PersistentVolumeClaim";
+    let requests = at(claim, &["spec", "resources", "requests"]);
+    // Claims have no limits, so that both bounds are about the request.
+    let get = |_: &str, resource: &str| requests.get(resource).and_then(quantity);
+    let problems = limits(ranges, kind).flat_map(|limit| violations(limit, kind, get));
+    summarize(&problems.collect::<Vec<_>>())
+}
+
+fn summarize(problems: &[String]) -> Result<(), String> {
+    match problems {
         [] => Ok(()),
         [problem] => Err(problem.clone()),
         all => Err(format!("[{}]", all.join(", "))),

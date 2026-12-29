@@ -6,9 +6,15 @@ use serde_json::{Value, json};
 
 use super::pods::{self, BATCH, is_finished};
 use super::revisions::{self, HASH_LABEL, has_version};
-use super::{Pass, is_available, is_ready, number, uid};
-use crate::api::document::{at, is_deleting, name, text};
-use crate::api::{ApiError, CONTROLLER_REVISIONS, PODS, Part, STATEFUL_SETS, share, with_claims};
+use super::{
+    EventKind, Pass, is_available, is_ready, namespace, number, owner_reference, record, scope_of,
+    uid,
+};
+use crate::api::document::{at, is_deleting, items, name, text};
+use crate::api::{
+    ApiError, CONTROLLER_REVISIONS, FieldValidation, PERSISTENT_VOLUME_CLAIMS, PODS, Part,
+    STATEFUL_SETS, share, with_claims,
+};
 
 const COMPONENT: &str = "statefulset-controller";
 
@@ -19,11 +25,22 @@ pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
     }
     let all_revisions = pass.list(&CONTROLLER_REVISIONS)?;
     let all_pods = pass.list(&PODS)?;
+    let has_claims = |set: &Value| !templates(set).is_empty();
+    let all_claims = if sets.iter().any(has_claims) {
+        pass.list(&PERSISTENT_VOLUME_CLAIMS)?
+    } else {
+        Vec::new()
+    };
     for set in sets.iter().filter(|set| !is_deleting(set)) {
-        let result = reconcile_one(pass, set, &all_revisions, &all_pods);
+        let result = reconcile_one(pass, set, &all_revisions, &all_pods, &all_claims);
         pass.check(set, result);
     }
     Ok(())
+}
+
+/// The claims that every Pod of a StatefulSet gets.
+fn templates(set: &Value) -> &[Value] {
+    items(at(set, &["spec", "volumeClaimTemplates"]))
 }
 
 /// The number at the end of the name of a Pod.
@@ -39,6 +56,7 @@ fn reconcile_one(
     set: &Value,
     all_revisions: &[Value],
     all_pods: &[Value],
+    all_claims: &[Value],
 ) -> Result<(), ApiError> {
     let own = pods::claim(pass, set, all_pods, |pod| ordinal(set, pod).is_some())?;
     let mut own_revisions = revisions::claim(pass, set, all_revisions)?;
@@ -73,10 +91,11 @@ fn reconcile_one(
         inside,
         surplus,
         available,
+        claims: all_claims,
         current,
         update,
     };
-    let result = state.act(pass);
+    let result = state.keep_claims(pass).and_then(|()| state.act(pass));
     state.report(pass)?;
     result?;
     let is_used = |revision: &Value| {
@@ -99,6 +118,8 @@ struct State<'a> {
     surplus: BTreeMap<i64, &'a Value>,
     /// The ordinals of wanted Pods that are available.
     available: Vec<i64>,
+    /// All claims at the start of the pass.
+    claims: &'a [Value],
     /// The version before the present rollout, and the one that it leads to.
     current: Value,
     update: Value,
@@ -137,6 +158,7 @@ impl State<'_> {
         for ordinal in self.first..self.end {
             match self.inside.get(&ordinal) {
                 None if created < BATCH => {
+                    self.create_claims(pass, ordinal)?;
                     let pod = self.new_pod(ordinal);
                     pods::create(pass, self.set, COMPONENT, pod)?;
                     created += 1;
@@ -146,7 +168,13 @@ impl State<'_> {
                     pods::delete(pass, self.set, COMPONENT, pod)?;
                     is_waiting = true;
                 }
-                _ => is_waiting |= !self.available.contains(&ordinal),
+                pod => {
+                    // A claim can disappear before the Pod starts.
+                    if pod.is_some_and(|pod| text(pod, &["spec", "nodeName"]).is_empty()) {
+                        self.create_claims(pass, ordinal)?;
+                    }
+                    is_waiting |= !self.available.contains(&ordinal);
+                }
             }
             if is_waiting && is_ordered {
                 return Ok(());
@@ -198,6 +226,116 @@ impl State<'_> {
                 unavailable += 1;
             }
             pods::delete(pass, self.set, COMPONENT, pod)?;
+        }
+        Ok(())
+    }
+
+    fn claim_name(&self, template: &Value, ordinal: i64) -> String {
+        let template = text(template, &["metadata", "name"]);
+        format!("{template}-{}-{ordinal}", name(self.set))
+    }
+
+    fn claim(&self, claim_name: &str) -> Option<&Value> {
+        let is_own =
+            |claim: &&Value| namespace(claim) == namespace(self.set) && name(claim) == claim_name;
+        self.claims.iter().find(is_own)
+    }
+
+    /// Create the claims of a Pod that do not exist. Others keep their data.
+    fn create_claims(&self, pass: &Pass, ordinal: i64) -> Result<(), ApiError> {
+        for template in templates(self.set) {
+            let claim_name = self.claim_name(template, ordinal);
+            if self.claim(&claim_name).is_some() {
+                continue;
+            }
+            let mut labels = at(template, &["metadata", "labels"]).clone();
+            if labels.is_null() {
+                labels = json!({});
+            }
+            let selected = at(self.set, &["spec", "selector", "matchLabels"]).as_object();
+            for (key, value) in selected.into_iter().flatten() {
+                labels[key] = value.clone();
+            }
+            let owners = self.claim_owners(&[], ordinal);
+            let claim = json!({
+                "metadata": {
+                    "name": claim_name,
+                    "labels": labels,
+                    "annotations": template["metadata"]["annotations"],
+                    "ownerReferences": (!owners.is_empty()).then_some(owners),
+                },
+                "spec": template["spec"],
+            });
+            let scope = scope_of(&PERSISTENT_VOLUME_CLAIMS, self.set);
+            let result = pass.registry.create(&scope, claim, FieldValidation::Ignore);
+            let start = format!(
+                "create Claim {claim_name} Pod {}-{ordinal} in StatefulSet {}",
+                name(self.set),
+                name(self.set)
+            );
+            let (kind, reason, message) = match &result {
+                Ok(_) => (
+                    EventKind::Normal,
+                    "SuccessfulCreate",
+                    format!("{start} success"),
+                ),
+                Err(error) if error.reason == "AlreadyExists" => continue,
+                Err(error) => (
+                    EventKind::Warning,
+                    "FailedCreate",
+                    format!("{start} failed error: {}", error.message),
+                ),
+            };
+            record(pass.registry, self.set, COMPONENT, kind, reason, &message);
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Who a claim belongs to. It is deleted with its last owner, and never without one.
+    fn claim_owners(&self, others: &[Value], ordinal: i64) -> Vec<Value> {
+        let policy = |key: &str| {
+            let path = ["spec", "persistentVolumeClaimRetentionPolicy", key];
+            at(self.set, &path) == "Delete"
+        };
+        let pod_name = format!("{}-{ordinal}", name(self.set));
+        let is_own = |owner: &&Value| {
+            owner["uid"] == uid(self.set) || owner["kind"] == "Pod" && owner["name"] == pod_name
+        };
+        let mut owners: Vec<_> = others
+            .iter()
+            .filter(|owner| !is_own(owner))
+            .cloned()
+            .collect();
+        // Somebody else decides about this claim.
+        if owners.iter().any(|owner| owner["controller"] == true) {
+            return owners;
+        }
+        if let Some(pod) = self.surplus.get(&ordinal)
+            && policy("whenScaled")
+        {
+            owners.push(owner_reference(pod));
+        } else if policy("whenDeleted") {
+            owners.push(owner_reference(self.set));
+        }
+        owners
+    }
+
+    /// Update the owners of the claims, before a Pod or the StatefulSet disappears.
+    fn keep_claims(&self, pass: &Pass) -> Result<(), ApiError> {
+        for template in templates(self.set) {
+            for ordinal in self.inside.keys().chain(self.surplus.keys()) {
+                let claim_name = self.claim_name(template, *ordinal);
+                let Some(claim) = self.claim(&claim_name) else {
+                    continue;
+                };
+                let present = items(at(claim, &["metadata", "ownerReferences"]));
+                let wanted = self.claim_owners(present, *ordinal);
+                if present != wanted {
+                    let patch = json!({"metadata": {"ownerReferences": wanted}});
+                    pass.patch(&PERSISTENT_VOLUME_CLAIMS, claim, Part::Main, patch)?;
+                }
+            }
         }
         Ok(())
     }

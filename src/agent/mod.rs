@@ -15,7 +15,9 @@ mod proxy;
 mod reset;
 mod spec;
 mod state;
+mod storage;
 mod sub_path;
+mod tree;
 mod volumes;
 mod worker;
 
@@ -35,7 +37,9 @@ use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
 use crate::api::document::{self, at, text};
-use crate::api::{ApiError, CONFIG_MAPS, Filter, PODS, Registry, SECRETS, Scope};
+use crate::api::{
+    ApiError, CONFIG_MAPS, Filter, PERSISTENT_VOLUME_CLAIMS, PODS, Registry, SECRETS, Scope,
+};
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
 use crate::datastore::{Revision, StoreError};
@@ -49,6 +53,8 @@ use proxy::Proxy;
 pub use reset::reset;
 use worker::{Identity, Worker};
 
+/// Contains the volumes, in the data directory.
+pub const VOLUMES: &str = "storage";
 const RETRY: Duration = Duration::from_secs(5);
 /// How many seconds Pods get to stop when the machine shuts down, and then those that are critical
 /// for the system. systemd waits longer than both together.
@@ -79,6 +85,7 @@ pub struct Settings {
 
 /// What all workers share.
 struct Node {
+    name: String,
     registry: Arc<Registry>,
     client: Client,
     /// Issues the tokens of Pods.
@@ -87,6 +94,8 @@ struct Node {
     address: watch::Receiver<IpAddr>,
     /// Contains a directory for each Pod.
     pods: PathBuf,
+    /// Contains a directory for each volume from Konex.
+    storage: PathBuf,
     /// The resources of this machine.
     capacity: Value,
     systemd: bool,
@@ -103,11 +112,13 @@ impl Node {
         runtime: &Runtime,
     ) -> Self {
         Self {
+            name: settings.node_name.clone(),
             registry: registry.clone(),
             client: Client::new(&runtime.socket()),
             tokens: tokens.clone(),
             address: runtime.address.subscribe(),
             pods: runtime.data.join("pods"),
+            storage: settings.data_dir.join(VOLUMES),
             capacity: node::capacity(&settings.data_dir),
             systemd: runtime.uses_systemd(),
             namespace: runtime.namespace.clone(),
@@ -280,7 +291,11 @@ async fn work(
             }
         });
     }
-    manage(node, name, containers).await
+    tokio::select! {
+        result = storage::provide(node.clone()) => result,
+        result = storage::measure(node.clone()) => result,
+        result = manage(node, name, containers) => result,
+    }
 }
 
 async fn describe(node: &Arc<Node>, name: &str, version: &str) -> Result<(), Error> {
@@ -389,7 +404,7 @@ async fn manage(
                 let check = move || {
                     let (pods, position) = changed_since(&registry, &[&PODS], after)?;
                     // Changes after the first check can be seen twice, which does no harm.
-                    let resources = [&CONFIG_MAPS, &SECRETS];
+                    let resources = [&CONFIG_MAPS, &SECRETS, &PERSISTENT_VOLUME_CLAIMS];
                     let (configuration, _) = changed_since(&registry, &resources, after)?;
                     Ok::<_, StoreError>((pods, configuration, position))
                 };

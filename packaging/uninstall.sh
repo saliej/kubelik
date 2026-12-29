@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Remove Konex with all containers and data, for the user that runs this script.
 #
-# Usage: ./uninstall.sh --yes
+# Usage: ./uninstall.sh --yes [--delete-volumes]
 #
-# Configuration files stay.
+# Configuration files stay, and the files of persistent volumes unless --delete-volumes is given.
 set -euo pipefail
 
-if [ "$#" -ne 1 ] || [ "$1" != --yes ]; then
+volumes=()
+if [ "$*" = "--yes --delete-volumes" ]; then
+    volumes=(--delete-volumes)
+elif [ "$*" != --yes ]; then
     echo "This deletes Konex with all its containers and their data." >&2
-    echo "usage: $0 --yes" >&2
+    echo "The files of persistent volumes only disappear with --delete-volumes." >&2
+    echo "usage: $0 --yes [--delete-volumes]" >&2
     exit 2
 fi
 
@@ -30,7 +34,7 @@ if [ -f "$unit" ]; then
     "${systemctl[@]}" --quiet disable --now konex.service
 fi
 # If this fails, the program is still there to try again.
-"$binary" reset --yes "${reset[@]}"
+"$binary" reset --yes "${volumes[@]}" "${reset[@]}"
 rm -f "$unit" "$binary"
 if [ "$(id -u)" -eq 0 ]; then
     for slice in kubepods.slice kubepods-.slice; do

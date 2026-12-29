@@ -19,9 +19,11 @@ use crate::api::configuration::{entries, entry};
 use crate::api::document::{at, items, text};
 use crate::api::pod::containers;
 use crate::api::{
-    ApiError, CONFIG_MAPS, NODES, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, Scope,
+    ApiError, CONFIG_MAPS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, Registry, Resource,
+    SECRETS, SERVICE_ACCOUNTS, Scope,
 };
 use crate::auth::tokens::Grant;
+use crate::controllers::{claims_of, is_owned_by};
 
 /// The link to the current version.
 const CURRENT: &str = "..data";
@@ -62,6 +64,27 @@ impl Objects {
                 Err(error) => return Err(error),
             }
         }
+        for (claim_name, _) in claims_of(pod) {
+            let scope = Scope {
+                resource: &PERSISTENT_VOLUME_CLAIMS,
+                namespace: Some(text(pod, &["metadata", "namespace"]).to_owned()),
+            };
+            let result = registry.get(&scope, &claim_name).and_then(|claim| {
+                let volumes = Scope {
+                    resource: &PERSISTENT_VOLUMES,
+                    namespace: None,
+                };
+                let volume_name = text(&claim, &["spec", "volumeName"]).to_owned();
+                objects.insert((scope.resource.kind, claim_name), claim);
+                let volume = registry.get(&volumes, &volume_name)?;
+                objects.insert((volumes.resource.kind, volume_name), volume);
+                Ok(())
+            });
+            match result {
+                Err(error) if error.code != 404 => return Err(error),
+                _ => {}
+            }
+        }
         Ok(Self(objects))
     }
 
@@ -82,6 +105,31 @@ impl Objects {
             }
             object => Ok(object),
         }
+    }
+
+    /// Find the volume behind a claim, which is ready to be used by the Pod.
+    pub(super) fn claimed(
+        &self,
+        pod: &Value,
+        claim_name: &str,
+        is_ephemeral: bool,
+    ) -> Result<&Value, String> {
+        let claim = self.get(&PERSISTENT_VOLUME_CLAIMS, claim_name);
+        let claim =
+            claim.ok_or_else(|| format!("persistentvolumeclaim {claim_name:?} not found"))?;
+        if is_ephemeral && !is_owned_by(claim, pod) {
+            return Err(format!(
+                "persistentvolumeclaim {claim_name:?} was not created for this pod"
+            ));
+        }
+        if text(claim, &["status", "phase"]) != "Bound" {
+            return Err(format!(
+                "persistentvolumeclaim {claim_name:?} is not bound to a volume"
+            ));
+        }
+        let volume_name = text(claim, &["spec", "volumeName"]);
+        self.get(&PERSISTENT_VOLUMES, volume_name)
+            .ok_or_else(|| format!("persistentvolume {volume_name:?} not found"))
     }
 
     /// Find the value that a reference with a key names. `None` if it is missing and optional.

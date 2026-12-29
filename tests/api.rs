@@ -2157,3 +2157,200 @@ fn quotas_limit_what_a_namespace_uses() {
         .merge(&services, "one", &change)
         .expect("unrelated change");
 }
+
+fn claim(name: &str, size: &str) -> Value {
+    json!({
+        "metadata": {"name": name},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": size}},
+        },
+    })
+}
+
+fn storage_class(name: &str, is_default: bool) -> Value {
+    json!({
+        "metadata": {
+            "name": name,
+            "annotations": {
+                "storageclass.kubernetes.io/is-default-class": is_default.to_string(),
+            },
+        },
+        "provisioner": "example.com/disk",
+        "allowVolumeExpansion": is_default,
+    })
+}
+
+#[test]
+fn claims_get_the_default_class_and_can_grow() {
+    let fixture = Fixture::new();
+    let claims = scope("persistentvolumeclaims", Some("default"));
+    let classes = scope("storageclasses", None);
+    let created = fixture.create(&claims, claim("before", "1Gi"));
+    assert_eq!(created["spec"]["storageClassName"], Value::Null);
+    assert_eq!(created["spec"]["volumeMode"], "Filesystem");
+    assert_eq!(created["status"]["phase"], "Pending");
+    assert_eq!(
+        created["metadata"]["finalizers"],
+        json!(["kubernetes.io/pvc-protection"])
+    );
+    let class = fixture.create(&classes, storage_class("fast", true));
+    assert_eq!(class["reclaimPolicy"], "Delete");
+    assert_eq!(class["volumeBindingMode"], "Immediate");
+    fixture.create(&classes, storage_class("slow", false));
+    let mut none = claim("none", "1Gi");
+    none["spec"]["storageClassName"] = "".into();
+    let mut slow = claim("slow", "1Gi");
+    slow["spec"]["storageClassName"] = "slow".into();
+    for (document, expected) in [(claim("a", "1Gi"), "fast"), (none, ""), (slow, "slow")] {
+        let created = fixture.create(&claims, document);
+        assert_eq!(created["spec"]["storageClassName"], expected);
+    }
+
+    let larger = json!({"spec": {"resources": {"requests": {"storage": "2Gi"}}}});
+    let error = fixture.merge(&claims, "a", &larger).expect_err("not bound");
+    assert_eq!(fields(&error), ["spec.resources.requests.storage"]);
+    for name in ["a", "slow"] {
+        let status = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+        let mut bound = fixture.registry.get(&claims, name).expect("get");
+        bound["status"] = status;
+        fixture.update(&claims, Part::Status, &bound).expect("bind");
+    }
+    fixture.merge(&claims, "a", &larger).expect("grow");
+    let error = fixture.merge(&claims, "slow", &larger).expect_err("class");
+    assert_eq!(error.code, 403);
+
+    let error = fixture
+        .merge(&classes, "fast", &json!({"reclaimPolicy": "Retain"}))
+        .expect_err("immutable");
+    assert_eq!(fields(&error), ["reclaimPolicy"]);
+}
+
+#[test]
+fn storage_has_limits() {
+    let fixture = Fixture::new();
+    let claims = scope("persistentvolumeclaims", Some("default"));
+    fixture.create(&scope("storageclasses", None), storage_class("fast", true));
+    let limit = json!({
+        "type": "PersistentVolumeClaim",
+        "min": {"storage": "1Gi"},
+        "max": {"storage": "5Gi"},
+    });
+    fixture.create(
+        &scope("limitranges", Some("default")),
+        json!({"metadata": {"name": "sizes"}, "spec": {"limits": [limit]}}),
+    );
+    for (size, word) in [("1Mi", "minimum"), ("6Gi", "maximum")] {
+        let error = fixture.try_create(&claims, claim("a", size));
+        let error = error.expect_err("limit");
+        let expected = format!("{word} storage usage per PersistentVolumeClaim is");
+        assert!(error.message.contains(&expected), "{}", error.message);
+        assert!(error.message.ends_with(&format!("but request is {size}")));
+    }
+
+    let hard = json!({
+        "requests.storage": "6Gi",
+        "fast.storageclass.storage.k8s.io/requests.storage": "4Gi",
+        "slow.storageclass.storage.k8s.io/persistentvolumeclaims": "0",
+    });
+    fixture.create(
+        &scope("resourcequotas", Some("default")),
+        json!({"metadata": {"name": "all"}, "spec": {"hard": hard}}),
+    );
+    fixture.create(&claims, claim("a", "3Gi"));
+    let try_class = |class: &str, size: &str| {
+        let mut claim = claim("b", size);
+        claim["spec"]["storageClassName"] = class.into();
+        let error = fixture.try_create(&claims, claim);
+        error.expect_err("quota").message
+    };
+    assert!(try_class("fast", "2Gi").contains("limited: fast.storageclass"));
+    assert!(try_class("other", "4Gi").contains("limited: requests.storage=6Gi"));
+    assert!(try_class("slow", "1Gi").contains("persistentvolumeclaims=0"));
+
+    // Growing counts as well.
+    let mut bound = fixture.registry.get(&claims, "a").expect("get");
+    bound["status"] = json!({"phase": "Bound", "capacity": {"storage": "3Gi"}});
+    fixture.update(&claims, Part::Status, &bound).expect("bind");
+    let grow = |size: &str| {
+        let patch = json!({"spec": {"resources": {"requests": {"storage": size}}}});
+        fixture.merge(&claims, "a", &patch)
+    };
+    assert_eq!(grow("5Gi").expect_err("quota").code, 403);
+    grow("4Gi").expect("grow");
+}
+
+#[test]
+fn storage_has_tables() {
+    let fixture = Fixture::new();
+    let classes = scope("storageclasses", None);
+    let claims = scope("persistentvolumeclaims", Some("default"));
+    let volumes = scope("persistentvolumes", None);
+    let cells = |scope: &Scope, object: Value| {
+        let table = table(scope.resource, &[object], Value::Null, RowObject::Nothing);
+        let columns = table["columnDefinitions"]
+            .as_array()
+            .expect("columns")
+            .len();
+        let mut cells = table["rows"][0]["cells"].as_array().expect("cells").clone();
+        assert_eq!(cells.len(), columns);
+        cells.retain(|cell| cell != "0s");
+        Value::from(cells)
+    };
+    let class = fixture.create(&classes, storage_class("fast", true));
+    assert_eq!(
+        cells(&classes, class),
+        json!([
+            "fast (default)",
+            "example.com/disk",
+            "Delete",
+            "Immediate",
+            true
+        ])
+    );
+    let mut claim = fixture.create(&claims, claim("a", "1Gi"));
+    claim["spec"]["volumeName"] = "b".into();
+    claim["metadata"]["annotations"]["konex.dev/used"] = "12Mi".into();
+    claim["status"] = json!({
+        "phase": "Bound",
+        "accessModes": ["ReadWriteOnce", "ReadOnlyMany"],
+        "capacity": {"storage": "2Gi"},
+    });
+    assert_eq!(
+        cells(&claims, claim),
+        json!([
+            "a",
+            "Bound",
+            "b",
+            "2Gi",
+            "RWO,ROX",
+            "fast",
+            "<unset>",
+            "Filesystem",
+            "12Mi"
+        ])
+    );
+    let volume = fixture.create(
+        &volumes,
+        json!({"metadata": {"name": "b"}, "spec": {
+            "accessModes": ["ReadWriteOncePod"],
+            "capacity": {"storage": "2Gi"},
+            "claimRef": {"namespace": "default", "name": "a"},
+            "hostPath": {"path": "/data"},
+        }}),
+    );
+    assert_eq!(volume["spec"]["persistentVolumeReclaimPolicy"], "Retain");
+    let expected = json!([
+        "b",
+        "2Gi",
+        "RWOP",
+        "Retain",
+        "Pending",
+        "default/a",
+        "",
+        "<unset>",
+        "",
+        "Filesystem"
+    ]);
+    assert_eq!(cells(&volumes, volume), expected);
+}

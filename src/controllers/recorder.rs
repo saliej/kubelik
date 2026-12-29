@@ -27,14 +27,23 @@ pub(crate) fn record(
     }
 }
 
-fn try_record(
+/// Record an event unless it is still known. This is for what stays true in many passes.
+pub(crate) fn record_once(
     registry: &Registry,
     object: &Value,
     component: &str,
     kind: EventKind,
     reason: &str,
     message: &str,
-) -> Result<(), ApiError> {
+) {
+    let (scope, event_name) = identify(object, component, reason, message);
+    if registry.get(&scope, &event_name).is_err() {
+        record(registry, object, component, kind, reason, message);
+    }
+}
+
+/// Where an event is stored. The same event always has the same name.
+fn identify(object: &Value, component: &str, reason: &str, message: &str) -> (Scope, String) {
     let metadata = &object["metadata"];
     let namespace = metadata["namespace"].as_str().unwrap_or("default");
     let scope = Scope {
@@ -46,6 +55,19 @@ fn try_record(
     let prefix: String = name(object).chars().take(200).collect();
     let prefix = prefix.trim_end_matches(['.', '-']);
     let event_name = format!("{prefix}.{:016x}", hash(identity.as_bytes()));
+    (scope, event_name)
+}
+
+fn try_record(
+    registry: &Registry,
+    object: &Value,
+    component: &str,
+    kind: EventKind,
+    reason: &str,
+    message: &str,
+) -> Result<(), ApiError> {
+    let metadata = &object["metadata"];
+    let (scope, event_name) = identify(object, component, reason, message);
     let now = now_timestamp();
 
     match registry.get(&scope, &event_name) {

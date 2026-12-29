@@ -11,7 +11,7 @@ use tracing::warn;
 use super::containerd::{Runtime, remove_cgroups};
 use super::cri::{Client, POD_UID};
 use super::namespace::SCOPE;
-use super::{Error, Settings, proxy, spec};
+use super::{Error, Settings, VOLUMES, proxy, spec};
 use crate::files::{remove_tree, unmount_own};
 
 /// Directories that other software can use as well. They are only removed if they are empty.
@@ -25,18 +25,29 @@ const SHARED: [&str; 7] = [
     "/var/lib/cni",
 ];
 
-/// Remove all containers, images, and network settings. The server must not run.
-pub async fn reset(settings: &Settings) -> Result<(), Error> {
+/// Remove all containers, images, and network settings, and the volumes if they should not stay. The
+/// server must not run.
+pub async fn reset(settings: &Settings, delete_volumes: bool) -> Result<(), Error> {
     let data = settings.data_dir.join("agent");
+    let volumes = settings.data_dir.join(VOLUMES);
     if data.exists() {
         let runtime = Runtime::prepare(settings).await?;
         remove_pods(&runtime).await?;
         if let Some(namespace) = &runtime.namespace {
-            let directory = data.clone();
-            let namespace = namespace.clone();
-            tokio::task::spawn_blocking(move || namespace.remove(&directory, &[])).await??;
+            let (namespace, directory, volumes) =
+                (namespace.clone(), data.clone(), volumes.clone());
+            tokio::task::spawn_blocking(move || {
+                if delete_volumes {
+                    namespace.remove(&volumes, &[])?;
+                }
+                namespace.remove(&directory, &[])
+            })
+            .await??;
             run("systemctl", &["--user", "--quiet", "stop", SCOPE])?;
         } else {
+            if delete_volumes {
+                remove_tree(&volumes)?;
+            }
             remove_network(&runtime)?;
             unmount_own(&data)?;
             remove_tree(&data)?;
@@ -46,6 +57,8 @@ pub async fn reset(settings: &Settings) -> Result<(), Error> {
             }
         }
     }
+    // Only removes an empty directory.
+    let _ = fs::remove_dir(&volumes);
     remove_tree(&settings.state_dir)?;
     remove_tree(&settings.data_dir.join("runtime"))?;
     Ok(())

@@ -6,8 +6,9 @@ use k8s_openapi::api::apps::v1::{
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, Pod, PodTemplate,
-    ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
+    PersistentVolumeClaim, Pod, PodTemplate, ReplicationController, ResourceQuota, Secret, Service,
+    ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::{
@@ -17,6 +18,9 @@ use k8s_openapi::api::node::v1::RuntimeClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::api::scheduling::v1::PriorityClass;
+use k8s_openapi::api::storage::v1::{
+    CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment, VolumeAttributesClass,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -24,7 +28,7 @@ use serde_json::{Value, json};
 use super::error::Cause;
 use super::{
     batch, configuration, disruption, event, lease, limits, namespace, networking, node, pod,
-    priority, quota, rbac, runtime_class, service, workload,
+    priority, quota, rbac, runtime_class, service, storage, workload,
 };
 
 /// The only version of all groups so far.
@@ -566,14 +570,122 @@ pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
     ..BASE
 };
 
+pub static PERSISTENT_VOLUMES: Resource = Resource {
+    kind: "PersistentVolume",
+    plural: "persistentvolumes",
+    singular: "persistentvolume",
+    short_names: &["pv"],
+    namespaced: false,
+    decode: decode::<PersistentVolume>,
+    prepare: storage::prepare_volume,
+    set_defaults: storage::set_volume_defaults,
+    validate: storage::validate_volume,
+    validate_update: storage::validate_volume_update,
+    ..BASE
+};
+
+pub static PERSISTENT_VOLUME_CLAIMS: Resource = Resource {
+    kind: "PersistentVolumeClaim",
+    plural: "persistentvolumeclaims",
+    singular: "persistentvolumeclaim",
+    short_names: &["pvc"],
+    decode: decode::<PersistentVolumeClaim>,
+    prepare: storage::prepare_claim,
+    set_defaults: storage::set_claim_defaults,
+    validate: storage::validate_claim,
+    validate_update: storage::validate_claim_update,
+    ..BASE
+};
+
+pub static CSI_DRIVERS: Resource = Resource {
+    group: storage::GROUP,
+    kind: "CSIDriver",
+    plural: "csidrivers",
+    singular: "csidriver",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<CSIDriver>,
+    set_defaults: storage::set_driver_defaults,
+    validate: storage::validate_driver,
+    ..BASE
+};
+
+pub static CSI_NODES: Resource = Resource {
+    group: storage::GROUP,
+    kind: "CSINode",
+    plural: "csinodes",
+    singular: "csinode",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<CSINode>,
+    validate: storage::validate_node,
+    ..BASE
+};
+
+pub static CSI_STORAGE_CAPACITIES: Resource = Resource {
+    group: storage::GROUP,
+    kind: "CSIStorageCapacity",
+    plural: "csistoragecapacities",
+    singular: "csistoragecapacity",
+    has_status: false,
+    decode: decode::<CSIStorageCapacity>,
+    validate: storage::validate_capacity,
+    validate_update: storage::validate_capacity_update,
+    ..BASE
+};
+
+pub static STORAGE_CLASSES: Resource = Resource {
+    group: storage::GROUP,
+    kind: "StorageClass",
+    plural: "storageclasses",
+    singular: "storageclass",
+    short_names: &["sc"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<StorageClass>,
+    set_defaults: storage::set_class_defaults,
+    validate: storage::validate_class,
+    validate_update: storage::validate_class_update,
+    ..BASE
+};
+
+pub static VOLUME_ATTACHMENTS: Resource = Resource {
+    group: storage::GROUP,
+    kind: "VolumeAttachment",
+    plural: "volumeattachments",
+    singular: "volumeattachment",
+    namespaced: false,
+    decode: decode::<VolumeAttachment>,
+    prepare: storage::prepare_attachment,
+    validate: storage::validate_attachment,
+    validate_update: storage::validate_attachment_update,
+    ..BASE
+};
+
+pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
+    group: storage::GROUP,
+    kind: "VolumeAttributesClass",
+    plural: "volumeattributesclasses",
+    singular: "volumeattributesclass",
+    short_names: &["vac"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<VolumeAttributesClass>,
+    validate: storage::validate_attributes_class,
+    validate_update: storage::validate_attributes_class_update,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 34] = [
+pub static RESOURCES: [&Resource; 42] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
     &LIMIT_RANGES,
     &NAMESPACES,
     &NODES,
+    &PERSISTENT_VOLUME_CLAIMS,
+    &PERSISTENT_VOLUMES,
     &PODS,
     &POD_TEMPLATES,
     &REPLICATION_CONTROLLERS,
@@ -602,6 +714,12 @@ pub static RESOURCES: [&Resource; 34] = [
     &ROLE_BINDINGS,
     &ROLES,
     &PRIORITY_CLASSES,
+    &CSI_DRIVERS,
+    &CSI_NODES,
+    &CSI_STORAGE_CAPACITIES,
+    &STORAGE_CLASSES,
+    &VOLUME_ATTACHMENTS,
+    &VOLUME_ATTRIBUTES_CLASSES,
 ];
 
 /// A question to the server. It is answered immediately and not stored.

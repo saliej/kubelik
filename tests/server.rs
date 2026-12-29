@@ -365,6 +365,8 @@ fn discovery_lists_the_resources() {
             "limitranges",
             "namespaces",
             "nodes",
+            "persistentvolumeclaims",
+            "persistentvolumes",
             "pods",
             "podtemplates",
             "replicationcontrollers",

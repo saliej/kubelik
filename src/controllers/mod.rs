@@ -22,6 +22,7 @@ mod scheduler;
 mod service_account;
 mod stateful_set;
 mod timer;
+mod volumes;
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -31,17 +32,21 @@ use time::{Duration, OffsetDateTime};
 use tokio::time::sleep;
 use tracing::{error, warn};
 
-pub(crate) use recorder::{EventKind, record};
+pub(crate) use recorder::{EventKind, record, record_once};
 pub(crate) use revisions::short_hash;
 pub(crate) use scheduler::{host_ports, is_everywhere};
+pub(crate) use volumes::{
+    NODE_ANNOTATION, PROVISIONED_ANNOTATION, PROVISIONER_ANNOTATION, claims_of, is_owned_by,
+};
 
 use crate::addons;
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
     ApiError, CLUSTER_ROLES, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
-    ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, PODS,
-    Part, PatchType, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource,
-    SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
+    ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PERSISTENT_VOLUME_CLAIMS,
+    PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS, Part, PatchType, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
+    SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
 };
 use crate::auth::Authority;
 use crate::config::AddonsConfig;
@@ -50,8 +55,11 @@ use crate::datastore::{Revision, StoreError, Watch};
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 19] = [
+const WATCHED: [&Resource; 22] = [
     &PODS,
+    &PERSISTENT_VOLUME_CLAIMS,
+    &PERSISTENT_VOLUMES,
+    &STORAGE_CLASSES,
     &REPLICA_SETS,
     &REPLICATION_CONTROLLERS,
     &DEPLOYMENTS,
@@ -167,6 +175,7 @@ pub fn reconcile(
     replica_set::reconcile(&mut pass)?;
     stateful_set::reconcile(&mut pass)?;
     daemon_set::reconcile(&mut pass)?;
+    volumes::reconcile(&mut pass)?;
     scheduler::schedule(&mut pass)?;
     endpoints::reconcile(&mut pass)?;
     disruption::reconcile(&mut pass)?;

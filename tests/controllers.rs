@@ -3,9 +3,9 @@
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
     DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES,
-    POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
-    SERVICES, STATEFUL_SETS, Scope,
+    PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES,
+    Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry,
+    Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::config::AddonsConfig;
@@ -166,6 +166,9 @@ impl Cluster {
     /// Act like an agent once: start one waiting Pod, and remove one that is shutting down.
     /// Returns whether there was something to do.
     fn work(&self) -> bool {
+        if self.provision() {
+            return true;
+        }
         let pods = self.list(&PODS);
         let assigned = || {
             pods.iter()
@@ -190,6 +193,32 @@ impl Cluster {
             }
             None => false,
         }
+    }
+
+    /// Create a volume for one claim that waits for the provisioner.
+    fn provision(&self) -> bool {
+        let claims = self.list(&PERSISTENT_VOLUME_CLAIMS);
+        let mut waiting = claims.iter().filter(|claim| {
+            claim["metadata"]["annotations"]["volume.kubernetes.io/storage-provisioner"]
+                == "example.com/disk"
+                && claim["spec"]["volumeName"].is_null()
+                && claim["metadata"]["deletionTimestamp"].is_null()
+        });
+        let Some(claim) = waiting.next() else {
+            return false;
+        };
+        let mut volume = volume(&format!("pv-{}", name(claim)), "1Gi");
+        volume["metadata"]["annotations"] =
+            json!({"pv.kubernetes.io/provisioned-by": "example.com/disk"});
+        volume["spec"]["persistentVolumeReclaimPolicy"] = "Delete".into();
+        volume["spec"]["storageClassName"] = claim["spec"]["storageClassName"].clone();
+        volume["spec"]["claimRef"] = json!({
+            "namespace": "default",
+            "name": name(claim),
+            "uid": claim["metadata"]["uid"],
+        });
+        self.create(&PERSISTENT_VOLUMES, volume);
+        true
     }
 
     fn set_ready(&self, pod: &str) {
@@ -1564,8 +1593,9 @@ fn stateful_sets_can_work_in_parallel() {
         "ordinals": {"start": 5},
         "podManagementPolicy": "Parallel",
         "updateStrategy": {"type": "OnDelete"},
-        "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {}}],
+        "volumeClaimTemplates": [template()],
     });
+    cluster.create(&STORAGE_CLASSES, storage_class("Immediate"));
     cluster.create(&STATEFUL_SETS, numbered("db:1", spec));
     cluster.settle();
     assert_eq!(cluster.names(), ["db-5", "db-6", "db-7"]);
@@ -1870,6 +1900,7 @@ fn add_ons_follow_the_configuration() {
             dns,
             ingress: dns,
             load_balancer: true,
+            storage: dns,
         });
         cluster.settle();
     };
@@ -2157,4 +2188,315 @@ fn wishes_decide_between_suitable_nodes() {
             "{spec}"
         );
     }
+}
+
+fn storage_class(mode: &str) -> Value {
+    json!({
+        "metadata": {
+            "name": "disk",
+            "annotations": {"storageclass.kubernetes.io/is-default-class": "true"},
+        },
+        "provisioner": "example.com/disk",
+        "volumeBindingMode": mode,
+    })
+}
+
+fn volume(name: &str, size: &str) -> Value {
+    json!({
+        "metadata": {"name": name},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": size},
+            "hostPath": {"path": "/data"},
+        },
+    })
+}
+
+fn claim(name: &str, size: &str) -> Value {
+    json!({
+        "metadata": {"name": name},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": size}},
+        },
+    })
+}
+
+/// A claim for a StatefulSet.
+fn template() -> Value {
+    claim("data", "1Gi")
+}
+
+fn uses_claim(claim: &str) -> Value {
+    json!({"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]})
+}
+
+impl Cluster {
+    fn phase(&self, resource: &'static Resource, name: &str) -> String {
+        let phase = &self.get(resource, name)["status"]["phase"];
+        phase.as_str().expect("phase").to_owned()
+    }
+
+    fn volume_of(&self, claim: &str) -> Value {
+        self.get(&PERSISTENT_VOLUME_CLAIMS, claim)["spec"]["volumeName"].clone()
+    }
+
+    fn all_names(&self, resource: &'static Resource) -> Vec<String> {
+        let objects = self.list(resource);
+        objects
+            .iter()
+            .map(|object| name(object).to_owned())
+            .collect()
+    }
+
+    /// Why a Pod has no node.
+    fn obstacle(&self, pod: &str) -> String {
+        let pod = self.get(&PODS, pod);
+        let message = &pod["status"]["conditions"][0]["message"];
+        message.as_str().unwrap_or_default().to_owned()
+    }
+}
+
+#[test]
+fn claims_get_the_smallest_volume_that_fits() {
+    let cluster = Cluster::new();
+    for (name, size) in [("large", "10Gi"), ("medium", "3Gi"), ("small", "1Gi")] {
+        cluster.create(&PERSISTENT_VOLUMES, volume(name, size));
+    }
+    let mut labeled = claim("labeled", "1Gi");
+    labeled["spec"]["selector"] = json!({"matchLabels": {"disk": "fast"}});
+    let mut shared = claim("shared", "1Gi");
+    shared["spec"]["accessModes"] = json!(["ReadWriteMany"]);
+    for claim in [claim("a", "2Gi"), claim("b", "20Gi"), labeled, shared] {
+        cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim);
+    }
+    cluster.settle();
+    assert_eq!(cluster.volume_of("a"), "medium");
+    let claim_a = cluster.get(&PERSISTENT_VOLUME_CLAIMS, "a");
+    assert_eq!(claim_a["status"]["capacity"]["storage"], "3Gi");
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "medium"), "Bound");
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "large"), "Available");
+    for claim in ["b", "labeled", "shared"] {
+        assert_eq!(cluster.phase(&PERSISTENT_VOLUME_CLAIMS, claim), "Pending");
+    }
+    let labels = json!({"metadata": {"labels": {"disk": "fast"}}});
+    cluster.patch(&PERSISTENT_VOLUMES, "large", Part::Main, labels);
+    cluster.settle();
+    assert_eq!(cluster.volume_of("labeled"), "large");
+
+    // The data stays, and nobody else gets it.
+    cluster.delete(&PERSISTENT_VOLUME_CLAIMS, "a", Propagation::Background);
+    cluster.settle();
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "medium"), "Released");
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim("a", "2Gi"));
+    cluster.settle();
+    assert_eq!(cluster.volume_of("a"), Value::Null);
+    let release = json!({"spec": {"claimRef": null}});
+    cluster.patch(&PERSISTENT_VOLUMES, "medium", Part::Main, release);
+    cluster.settle();
+    assert_eq!(cluster.volume_of("a"), "medium");
+
+    // A claim never gets a new volume in place of a lost one.
+    cluster.delete(&PERSISTENT_VOLUMES, "medium", Propagation::Background);
+    cluster.settle();
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "medium"), "Bound");
+    let forced = json!({"metadata": {"finalizers": null}});
+    cluster.patch(&PERSISTENT_VOLUMES, "medium", Part::Main, forced);
+    cluster.settle();
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUME_CLAIMS, "a"), "Lost");
+}
+
+#[test]
+fn users_can_choose_the_volume() {
+    let cluster = Cluster::new();
+    cluster.create(&PERSISTENT_VOLUMES, volume("first", "1Gi"));
+    let mut reserved = volume("reserved", "5Gi");
+    reserved["spec"]["claimRef"] = json!({"namespace": "default", "name": "a"});
+    cluster.create(&PERSISTENT_VOLUMES, reserved);
+    let mut chosen = claim("b", "1Gi");
+    chosen["spec"]["volumeName"] = "later".into();
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, chosen);
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim("a", "1Gi"));
+    cluster.settle();
+    assert_eq!(cluster.volume_of("a"), "reserved");
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUME_CLAIMS, "b"), "Pending");
+    cluster.create(&PERSISTENT_VOLUMES, volume("later", "1Mi"));
+    cluster.settle();
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUME_CLAIMS, "b"), "Pending");
+    let larger = json!({"spec": {"capacity": {"storage": "1Gi"}}});
+    cluster.patch(&PERSISTENT_VOLUMES, "later", Part::Main, larger);
+    cluster.settle();
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUME_CLAIMS, "b"), "Bound");
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "first"), "Available");
+}
+
+#[test]
+fn volumes_are_provisioned_when_a_pod_needs_them() {
+    let cluster = Cluster::new();
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim("a", "1Gi"));
+    cluster.create(&PODS, pod("user", &uses_claim("a")));
+    cluster.settle();
+    assert!(cluster.obstacle("user").contains("unbound immediate"));
+
+    // The claim is older than its class.
+    cluster.create(&STORAGE_CLASSES, storage_class("WaitForFirstConsumer"));
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim("unused", "1Gi"));
+    cluster.run(|_| {});
+    let claim = cluster.get(&PERSISTENT_VOLUME_CLAIMS, "a");
+    let node = &claim["metadata"]["annotations"]["volume.kubernetes.io/selected-node"];
+    assert_eq!(node, "node-1");
+    assert_eq!(claim["status"]["phase"], "Bound");
+    assert!(is_ready(&cluster.get(&PODS, "user")));
+    assert_eq!(cluster.volume_of("unused"), Value::Null);
+
+    // The Pod keeps the claim, and the claim keeps the volume.
+    cluster.delete(&PERSISTENT_VOLUME_CLAIMS, "a", Propagation::Background);
+    cluster.settle();
+    cluster.create(&PODS, pod("late", &uses_claim("a")));
+    cluster.settle();
+    assert!(cluster.obstacle("late").contains("is being deleted"));
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "pv-a"), "Bound");
+    cluster.delete(&PODS, "user", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.all_names(&PERSISTENT_VOLUME_CLAIMS), ["unused"]);
+    // The rest is the task of the provisioner.
+    assert_eq!(cluster.phase(&PERSISTENT_VOLUMES, "pv-a"), "Released");
+    assert!(cluster.obstacle("late").contains("not found"));
+}
+
+#[test]
+fn pods_follow_their_volumes() {
+    let cluster = Cluster::new();
+    cluster.add_node(
+        "node-2",
+        json!({"metadata": {"labels": {"kubernetes.io/hostname": "b"}}}),
+    );
+    let mut class = storage_class("WaitForFirstConsumer");
+    class["provisioner"] = "kubernetes.io/no-provisioner".into();
+    cluster.create(&STORAGE_CLASSES, class);
+    let mut claim = claim("a", "1Gi");
+    claim["spec"]["accessModes"] = json!(["ReadWriteOncePod"]);
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim);
+    cluster.create(&PODS, pod("user", &uses_claim("a")));
+    cluster.settle();
+    let obstacle = cluster.obstacle("user");
+    assert!(
+        obstacle.contains("2 node(s) didn't find available"),
+        "{obstacle}"
+    );
+
+    let mut volume = volume("disk-b", "1Gi");
+    let fields = volume["spec"].as_object_mut().expect("spec");
+    fields.remove("hostPath");
+    fields.insert("local".into(), json!({"path": "/data"}));
+    fields.insert("accessModes".into(), json!(["ReadWriteOncePod"]));
+    fields.insert("storageClassName".into(), "disk".into());
+    let host = json!({"key": "kubernetes.io/hostname", "operator": "In", "values": ["b"]});
+    let term = json!({"matchExpressions": [host]});
+    let affinity = json!({"required": {"nodeSelectorTerms": [term]}});
+    fields.insert("nodeAffinity".into(), affinity);
+    cluster.create(&PERSISTENT_VOLUMES, volume);
+    cluster.run(|_| {});
+    assert_eq!(cluster.get(&PODS, "user")["spec"]["nodeName"], "node-2");
+
+    cluster.create(&PODS, pod("other", &uses_claim("a")));
+    cluster.settle();
+    assert!(cluster.obstacle("other").contains("ReadWriteOncePod"));
+    cluster.delete(&PODS, "user", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.get(&PODS, "other")["spec"]["nodeName"], "node-2");
+}
+
+#[test]
+fn some_claims_live_as_long_as_a_pod() {
+    let cluster = Cluster::new();
+    cluster.create(&STORAGE_CLASSES, storage_class("WaitForFirstConsumer"));
+    let source = json!({"volumeClaimTemplate": {"spec": template()["spec"]}});
+    let volumes = json!({"volumes": [{"name": "scratch", "ephemeral": source}]});
+    cluster.create(&PODS, pod("job", &volumes));
+    cluster.run(|_| {});
+    assert!(is_ready(&cluster.get(&PODS, "job")));
+    assert_eq!(cluster.volume_of("job-scratch"), "pv-job-scratch");
+    cluster.delete(&PODS, "job", Propagation::Background);
+    cluster.run(|_| {});
+    assert!(cluster.list(&PERSISTENT_VOLUME_CLAIMS).is_empty());
+
+    // A claim of somebody else is not taken.
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, claim("job-scratch", "1Gi"));
+    cluster.create(&PODS, pod("job", &volumes));
+    cluster.run(|_| {});
+    assert!(cluster.obstacle("job").contains("not owner"));
+}
+
+#[test]
+fn stateful_sets_keep_their_claims() {
+    let cluster = Cluster::new();
+    cluster.create(&STORAGE_CLASSES, storage_class("WaitForFirstConsumer"));
+    let spec = json!({"replicas": 2, "volumeClaimTemplates": [template()]});
+    cluster.create(&STATEFUL_SETS, numbered("db:1", spec));
+    cluster.run(|_| {});
+    let claims = || cluster.all_names(&PERSISTENT_VOLUME_CLAIMS);
+    assert_eq!(claims(), ["data-db-0", "data-db-1"]);
+    let first = cluster.get(&PERSISTENT_VOLUME_CLAIMS, "data-db-0");
+    assert_eq!(first["metadata"]["labels"], json!({"app": "db"}));
+    assert_eq!(first["metadata"]["ownerReferences"], Value::Null);
+    cluster.delete(&PODS, "db-0", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.ready(), 2);
+    let again = cluster.get(&PERSISTENT_VOLUME_CLAIMS, "data-db-0");
+    assert_eq!(first["metadata"]["uid"], again["metadata"]["uid"]);
+
+    let scale = |replicas: i64| {
+        let patch = json!({"spec": {"replicas": replicas}});
+        cluster.patch(&STATEFUL_SETS, "db", Part::Main, patch);
+        cluster.run(|_| {});
+    };
+    scale(1);
+    assert_eq!(claims(), ["data-db-0", "data-db-1"]);
+    scale(2);
+    let policy = |deleted: &str, scaled: &str| {
+        let policy = json!({"whenDeleted": deleted, "whenScaled": scaled});
+        let patch = json!({"spec": {"persistentVolumeClaimRetentionPolicy": policy}});
+        cluster.patch(&STATEFUL_SETS, "db", Part::Main, patch);
+        cluster.run(|_| {});
+    };
+    policy("Delete", "Delete");
+    scale(1);
+    assert_eq!(claims(), ["data-db-0"]);
+    policy("Retain", "Delete");
+
+    // The claim of another controller stays as it is.
+    let map = json!({"metadata": {"name": "other"}});
+    let map = cluster.create(&CONFIG_MAPS, map);
+    let owners = json!([{
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "name": "other",
+        "uid": map["metadata"]["uid"],
+        "controller": true,
+    }]);
+    let taken = json!({"metadata": {"ownerReferences": owners}});
+    cluster.patch(&PERSISTENT_VOLUME_CLAIMS, "data-db-0", Part::Main, taken);
+    policy("Delete", "Delete");
+    let claim = cluster.get(&PERSISTENT_VOLUME_CLAIMS, "data-db-0");
+    let present = claim["metadata"]["ownerReferences"].as_array();
+    let present = present.expect("owners");
+    assert_eq!((present.len(), &present[0]["name"]), (1, &json!("other")));
+    let released = json!({"metadata": {"ownerReferences": null}});
+    cluster.patch(&PERSISTENT_VOLUME_CLAIMS, "data-db-0", Part::Main, released);
+    policy("Retain", "Delete");
+    cluster.delete(&STATEFUL_SETS, "db", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(claims(), ["data-db-0"]);
+
+    let spec = json!({
+        "replicas": 1,
+        "volumeClaimTemplates": [template()],
+        "persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Delete"},
+    });
+    cluster.create(&STATEFUL_SETS, numbered("db:1", spec));
+    cluster.run(|_| {});
+    cluster.delete(&STATEFUL_SETS, "db", Propagation::Background);
+    cluster.run(|_| {});
+    assert!(claims().is_empty());
 }

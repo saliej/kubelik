@@ -10,6 +10,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::VERSION;
+use crate::agent::VOLUMES;
 use crate::agent::namespace::{self, Internal};
 use crate::config::{
     ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, ResolvedConfig, Source,
@@ -42,6 +43,9 @@ enum Command {
         /// Confirm the deletion, which cannot be undone
         #[arg(long)]
         yes: bool,
+        /// Also delete the files of persistent volumes, which otherwise stay
+        #[arg(long)]
+        delete_volumes: bool,
     },
     #[command(subcommand, hide = true)]
     Internal(Internal),
@@ -113,6 +117,10 @@ struct GlobalOverrides {
     /// Use this node for Services with the type LoadBalancer: true or false
     #[arg(long, global = true, value_name = "BOOL")]
     addon_load_balancer: Option<bool>,
+
+    /// Create volumes in directories of this node by default: true or false
+    #[arg(long, global = true, value_name = "BOOL")]
+    addon_storage: Option<bool>,
 }
 
 impl From<GlobalOverrides> for ConfigOverrides {
@@ -130,6 +138,7 @@ impl From<GlobalOverrides> for ConfigOverrides {
             addon_dns: value.addon_dns,
             addon_ingress: value.addon_ingress,
             addon_load_balancer: value.addon_load_balancer,
+            addon_storage: value.addon_storage,
         }
     }
 }
@@ -192,14 +201,22 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             let resolved = resolve(cli.overrides)?;
             server::run(&resolved.effective)?;
         }
-        Command::Reset { yes } => {
+        Command::Reset {
+            yes,
+            delete_volumes,
+        } => {
             let config = resolve(cli.overrides)?.effective;
             if !yes {
                 return Err(CliError::NotConfirmed(config.data_dir));
             }
-            for path in server::reset(&config)? {
-                let message = format!("kept, because it is not from Konex: {}\n", path.display());
-                write_stdout(message.as_bytes())?;
+            let volumes = config.data_dir.join(VOLUMES);
+            for path in server::reset(&config, delete_volumes)? {
+                let reason = if path == volumes {
+                    "kept the files of persistent volumes"
+                } else {
+                    "kept, because it is not from Konex"
+                };
+                write_stdout(format!("{reason}: {}\n", path.display()).as_bytes())?;
             }
         }
         Command::Internal(step) => namespace::run(step)?,

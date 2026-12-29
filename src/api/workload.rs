@@ -45,6 +45,12 @@ pub(super) fn set_stateful_set_defaults(set: &mut Value) {
         return;
     };
     set_default(spec, "podManagementPolicy", "OrderedReady");
+    if object_mut(spec, "persistentVolumeClaimRetentionPolicy").is_some() {
+        for key in ["whenDeleted", "whenScaled"] {
+            let policy = &mut spec["persistentVolumeClaimRetentionPolicy"];
+            set_default(policy, key, "Retain");
+        }
+    }
     set_default(spec, "revisionHistoryLimit", 10);
     let strategy = set_update_strategy(spec);
     if let Some(rolling) = strategy {
@@ -200,6 +206,16 @@ pub(super) fn validate_stateful_set(set: &Value, causes: &mut Vec<Cause>) {
         &["OrderedReady", "Parallel"],
         causes,
     );
+    for key in ["whenDeleted", "whenScaled"] {
+        let field = "persistentVolumeClaimRetentionPolicy";
+        one_of(
+            spec,
+            &[field, key],
+            &format!("spec.{field}.{key}"),
+            &["Delete", "Retain"],
+            causes,
+        );
+    }
     not_negative(at(spec, &["ordinals"]), "start", "spec.ordinals", causes);
     let rolling = validate_update_strategy(spec, causes);
     let field = "spec.updateStrategy.rollingUpdate";

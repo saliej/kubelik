@@ -169,6 +169,14 @@ pub fn resolve_config(
         Source::Builtin,
     );
 
+    let (storage, storage_source) = select(
+        overrides.addon_storage,
+        parse_env::<bool>(env, "KNX_ADDON_STORAGE")?,
+        addons.storage,
+        true,
+        Source::Builtin,
+    );
+
     let (data_dir, data_dir_source) = if let Some(path) = &overrides.data_dir {
         (path.clone(), Source::Flag)
     } else if let Some(path) = env.get("KNX_DATA_DIR") {
@@ -212,6 +220,7 @@ pub fn resolve_config(
     sources.insert("addons.dns".to_owned(), dns_source);
     sources.insert("addons.ingress".to_owned(), ingress_source);
     sources.insert("addons.loadBalancer".to_owned(), load_balancer_source);
+    sources.insert("addons.storage".to_owned(), storage_source);
 
     let effective = EffectiveConfig {
         schema_version,
@@ -228,6 +237,7 @@ pub fn resolve_config(
             dns,
             ingress,
             load_balancer,
+            storage,
         },
     };
 

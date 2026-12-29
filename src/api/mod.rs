@@ -25,6 +25,7 @@ mod scale;
 mod selector;
 pub(crate) mod service;
 pub(crate) mod service_account;
+pub(crate) mod storage;
 mod table;
 mod validation;
 mod workload;
@@ -41,24 +42,30 @@ pub(crate) use pod::totals;
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
-    CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, INGRESS_CLASSES,
-    INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS,
-    NODES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
-    RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
-    STATEFUL_SETS,
+    CRON_JOBS, CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, DAEMON_SETS, DEPLOYMENTS,
+    ENDPOINT_SLICES, ENDPOINTS, EVENTS, INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES,
+    LIMIT_RANGES, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS,
+    PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES,
+    REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS,
+    ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
+    STATEFUL_SETS, STORAGE_CLASSES, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
 };
 pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;
 pub(crate) use selector::{matches_labels, selector_of};
 pub use table::{RowObject, table};
-pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity};
+pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity, quantity_text};
 pub(crate) use workload::{share, with_claims};
 
 use crate::datastore::{Object, ResourceKey, Revision, Selector, Store, StoreError, Watch};
 use document::{
     at, has_finalizers, is_deleting, items, name, new_uid, now_timestamp, object_mut,
     random_suffix, remove_metadata, set_metadata, text, timestamp, unknown_fields,
+};
+
+const CLASSES: Scope = Scope {
+    resource: &STORAGE_CLASSES,
+    namespace: None,
 };
 
 /// How often a generated name is replaced when it is already taken.
@@ -366,6 +373,16 @@ impl Registry {
             };
             let (classes, _) = self.list(&classes, &Filter::default())?;
             networking::apply_class(&mut document, &classes);
+        }
+
+        if resource.kind == PERSISTENT_VOLUME_CLAIMS.kind {
+            if storage::wants_default_class(&document) && document["spec"].is_object() {
+                let classes = self.list(&CLASSES, &Filter::default())?.0;
+                if let Some(class) = storage::default_class(&classes) {
+                    document["spec"]["storageClassName"] = class.into();
+                }
+            }
+            self.check_claim_limits(scope, &document)?;
         }
 
         // Held until the object is stored, so that the namespace cannot disappear in between.
@@ -781,9 +798,14 @@ impl Registry {
                 });
             }
             guard(&new, Some(&old))?;
+            let is_claim = resource.kind == PERSISTENT_VOLUME_CLAIMS.kind && part == Part::Main;
+            if is_claim && storage::is_expansion(&new, &old) {
+                self.check_expansion(&new)?;
+                self.check_claim_limits(scope, &new)?;
+            }
             // Other objects cannot need more later.
-            let is_service = resource.kind == SERVICES.kind && part == Part::Main;
-            let quotas = is_service.then(|| self.lock_quotas(scope)).transpose()?;
+            let can_grow = is_claim || resource.kind == SERVICES.kind && part == Part::Main;
+            let quotas = can_grow.then(|| self.lock_quotas(scope)).transpose()?;
             let quotas = quotas.flatten();
             if quotas.is_some() {
                 self.check_quotas(scope, &new, Some(&old))?;
@@ -876,6 +898,37 @@ impl Registry {
         let name = name(pod).to_owned();
         runtime_class::apply(pod, class.as_ref())
             .map_err(|error| ApiError::forbidden(&PODS, &name, &error))
+    }
+
+    /// Compare a claim with the LimitRanges of its namespace.
+    fn check_claim_limits(&self, scope: &Scope, claim: &Value) -> Result<(), ApiError> {
+        let ranges = Scope {
+            resource: &LIMIT_RANGES,
+            namespace: scope.namespace.clone(),
+        };
+        let (ranges, _) = self.list(&ranges, &Filter::default())?;
+        limits::check_claim(claim, &ranges)
+            .map_err(|error| ApiError::forbidden(scope.resource, name(claim), &error))
+    }
+
+    /// Whether a claim can become larger depends on its class.
+    fn check_expansion(&self, claim: &Value) -> Result<(), ApiError> {
+        let class = text(claim, &["spec", "storageClassName"]);
+        let is_allowed = match self.get(&CLASSES, class) {
+            Ok(class) => class["allowVolumeExpansion"] == true,
+            Err(error) if error.code == 404 => false,
+            Err(error) => return Err(error),
+        };
+        if is_allowed {
+            return Ok(());
+        }
+        let detail = "only dynamically provisioned pvc can be resized and the storageclass that \
+                      provisions the pvc must support resize";
+        Err(ApiError::forbidden(
+            &PERSISTENT_VOLUME_CLAIMS,
+            name(claim),
+            detail,
+        ))
     }
 
     /// Quotas only work if nothing is created between the check and the creation. `None` if the

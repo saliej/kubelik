@@ -55,7 +55,8 @@ Formatting and type errors are always errors. Setting values supplied by the fil
   "addons": {
     "dns": true,
     "ingress": true,
-    "loadBalancer": true
+    "loadBalancer": true,
+    "storage": true
   }
 }
 ```
@@ -88,6 +89,7 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | `addons.dns` | boolean | `true` | Run the DNS server of the cluster. | `KNX_ADDON_DNS` | `--addon-dns` |
 | `addons.ingress` | boolean | `true` | Run an ingress controller at the ports 80 and 443 (10080 and 10443 in rootless mode). | `KNX_ADDON_INGRESS` | `--addon-ingress` |
 | `addons.loadBalancer` | boolean | `true` | Use this node for Services with the type `LoadBalancer`. | `KNX_ADDON_LOAD_BALANCER` | `--addon-load-balancer` |
+| `addons.storage` | boolean | `true` | Provide `local-path`, the default StorageClass, which creates [volumes](storage.md) in the data directory. | `KNX_ADDON_STORAGE` | `--addon-storage` |
 
 ### `dataDir` resolution
 
@@ -142,7 +144,8 @@ Prints a wrapper object:
     "datastore.snapshotRetention": "builtin",
     "addons.dns": "builtin",
     "addons.ingress": "builtin",
-    "addons.loadBalancer": "builtin"
+    "addons.loadBalancer": "builtin",
+    "addons.storage": "builtin"
   }
 }
 ```

@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::cri::v1::{self, NamespaceMode, Protocol};
 use super::cri::{CONTAINER_NAME, POD_NAME, POD_NAMESPACE, POD_UID};
 use super::namespace::{self, Namespace, Port};
-use super::sub_path;
 use super::volumes::{self, Objects};
+use super::{sub_path, tree};
 use crate::api::configuration::entries;
 use crate::api::document::{at, items, name, text};
 use crate::api::service::API_ADDRESS;
@@ -851,8 +851,12 @@ fn mounts(
             .ok_or("a volume is missing")?;
         let mut path = match volume["hostPath"]["path"].as_str() {
             Some(path) => PathBuf::from(path),
-            None => volume_directory(context, text(entry, &["name"])),
+            None => match persistent_volume(context, volume)? {
+                Some(source) => PathBuf::from(source.path),
+                None => volume_directory(context, text(entry, &["name"])),
+            },
         };
+        let is_readonly = volume["persistentVolumeClaim"]["readOnly"] == true;
         let sub_path = part_of_volume(entry, variables)?;
         let is_generated = volumes::is_generated(volume);
         if is_generated && !sub_path.is_empty() {
@@ -873,7 +877,7 @@ fn mounts(
         }
         mounts.push(v1::Mount {
             // The next update would remove changes in generated volumes.
-            readonly: entry["readOnly"] == true || is_generated,
+            readonly: entry["readOnly"] == true || is_generated || is_readonly,
             propagation: match text(entry, &["mountPropagation"]) {
                 "HostToContainer" => v1::MountPropagation::PropagationHostToContainer,
                 "Bidirectional" => v1::MountPropagation::PropagationBidirectional,
@@ -955,6 +959,80 @@ pub(super) fn prepare(context: &Context) -> io::Result<()> {
     fs::write(context.directory.join("hosts"), hosts(context))
 }
 
+/// The group that gets access to the volumes of a Pod.
+fn fs_group(pod: &Value) -> Option<u32> {
+    let group = at(pod, &["spec", "securityContext", "fsGroup"]).as_i64();
+    group.and_then(|group| u32::try_from(group).ok())
+}
+
+/// Where the files of a PersistentVolume are.
+struct Persistent<'a> {
+    path: &'a str,
+    /// The type of a `hostPath`. `None` for local volumes.
+    host_path: Option<&'a str>,
+}
+
+/// Follow a volume of a Pod to its PersistentVolume. `None` if the volume has another type.
+fn persistent_volume<'a>(
+    context: &'a Context,
+    volume: &Value,
+) -> Result<Option<Persistent<'a>>, String> {
+    let volume_name = text(volume, &["name"]);
+    let (claim, is_ephemeral) = if volume["ephemeral"].is_null() {
+        let claim = text(volume, &["persistentVolumeClaim", "claimName"]);
+        (claim.to_owned(), false)
+    } else {
+        (format!("{}-{volume_name}", name(context.pod)), true)
+    };
+    if claim.is_empty() {
+        return Ok(None);
+    }
+    let volume = context.objects.claimed(context.pod, &claim, is_ephemeral)?;
+    let spec = at(volume, &["spec"]);
+    if spec["volumeMode"] == "Block" {
+        return Err("volumes with the mode Block are not supported".to_owned());
+    }
+    let local = text(spec, &["local", "path"]);
+    let host = text(spec, &["hostPath", "path"]);
+    if !local.is_empty() {
+        let (path, host_path) = (local, None);
+        Ok(Some(Persistent { path, host_path }))
+    } else if !host.is_empty() {
+        let (path, host_path) = (host, Some(text(spec, &["hostPath", "type"])));
+        Ok(Some(Persistent { path, host_path }))
+    } else {
+        Err(format!(
+            "the type of persistentvolume {:?} is not supported, only local and hostPath",
+            name(volume)
+        ))
+    }
+}
+
+fn prepare_persistent(context: &Context, volume: &Value, source: &Persistent) -> io::Result<()> {
+    let path = Path::new(source.path);
+    if let Some(kind) = source.host_path {
+        return prepare_host_path(path, kind);
+    }
+    // An empty directory would hide that the data is missing.
+    if !path.is_dir() {
+        let message = format!("the directory {path:?} of the volume does not exist");
+        return Err(io::Error::other(message));
+    }
+    // This shows that the group already has access, so that it only happens once for each Pod.
+    let marker = volume_directory(context, text(volume, &["name"]));
+    let is_readonly = volume["persistentVolumeClaim"]["readOnly"] == true;
+    let Some(group) = fs_group(context.pod).filter(|_| !is_readonly && !marker.exists()) else {
+        return Ok(());
+    };
+    let policy = ["spec", "securityContext", "fsGroupChangePolicy"];
+    let only_mismatch = at(context.pod, &policy) == "OnRootMismatch";
+    match context.namespace {
+        Some(namespace) => namespace.give_access(path, group, only_mismatch)?,
+        None => tree::give_access(path, group, only_mismatch)?,
+    }
+    fs::create_dir(marker)
+}
+
 fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
     if let Some(path) = volume["hostPath"]["path"].as_str() {
         return prepare_host_path(Path::new(path), text(volume, &["hostPath", "type"]));
@@ -962,13 +1040,15 @@ fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
     if volumes::is_generated(volume) {
         return volumes::write(context, volume);
     }
+    if let Some(source) = persistent_volume(context, volume).map_err(io::Error::other)? {
+        return prepare_persistent(context, volume, &source);
+    }
     let empty = &volume["emptyDir"];
     if empty.is_null() {
         return Err(io::Error::other("this volume type is not supported yet"));
     }
     let path = volume_directory(context, text(volume, &["name"]));
-    let group = at(context.pod, &["spec", "securityContext", "fsGroup"]).as_i64();
-    let group = group.and_then(|group| u32::try_from(group).ok());
+    let group = fs_group(context.pod);
     match text(empty, &["medium"]) {
         "" => {}
         "Memory" => {

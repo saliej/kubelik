@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::configuration::check_key;
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
+use super::storage;
 use super::validation::{
     at_least_one, check_sub_path, not_negative, one_of, quantity, unique_names,
 };
@@ -178,6 +179,7 @@ fn set_volume_defaults(volume: &mut Value) {
     if let Some(path) = volume.get_mut("hostPath") {
         set_default(path, "type", "");
     }
+    storage::set_pod_volume_defaults(volume);
 }
 
 pub(super) fn validate(pod: &Value, causes: &mut Vec<Cause>) {
@@ -354,7 +356,7 @@ fn validate_sysctls(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
     }
 }
 
-/// Check volumes whose files come from API objects.
+/// Check volumes whose files come from API objects, and those with a claim.
 fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
     for (kind, name) in [
         ("configMap", "name"),
@@ -363,6 +365,7 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
     ] {
         validate_file_source(&volume[kind], &format!("{field}.{kind}"), name, causes);
     }
+    storage::validate_pod_volume(volume, field, causes);
     let projected = &volume["projected"];
     let field = format!("{field}.projected");
     validate_mode(projected, "defaultMode", &field, causes);

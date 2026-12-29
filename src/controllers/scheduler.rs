@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
-use super::pods::is_active;
+use super::pods::{is_active, is_finished};
+use super::volumes::{NODE_ANNOTATION, Storage, claims_of, is_owned_by, is_reachable, select_node};
 use super::{EventKind, Pass, condition, name, namespace, number, record, scope_of, uid};
 use crate::api::document::{at, is_deleting, items, now_timestamp, text};
 use crate::api::{
@@ -67,8 +68,6 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
     });
 
     // Pods that are shutting down still use their resources.
-    let is_finished =
-        |pod: &Value| ["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"]));
     let mut places: HashMap<&str, Vec<&Value>> = HashMap::new();
     for pod in pods.iter().filter(|pod| !is_finished(pod)) {
         let place = places.entry(text(pod, &["spec", "nodeName"]));
@@ -82,27 +81,51 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
         .map(|node| Node::new(node, places.remove(name(node)).unwrap_or_default()))
         .collect();
 
+    let has_claims = waiting.iter().any(|pod| claims_of(pod).next().is_some());
+    let storage = has_claims.then(|| Storage::load(pass)).transpose()?;
     for pod in waiting {
+        let claims = match &storage {
+            Some(storage) => Claims::of(pod, storage, &pods),
+            None => Ok(Claims::default()),
+        };
+        let claims = match claims {
+            Ok(claims) => claims,
+            Err(message) => {
+                let message = format!("0/{} nodes are available: {message}.", nodes.len());
+                let result = explain(pass, pod, &message);
+                pass.check(pod, result);
+                continue;
+            }
+        };
         let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut suitable = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
-            match obstacle(pod, node) {
+            match obstacle(pod, node).or_else(|| claims.obstacle(node.document)) {
                 Some(reason) => *reasons.entry(reason).or_default() += 1,
                 None => suitable.push(index),
             }
         }
+        // A volume can already be on its way to a node.
+        let is_selected = |index: &usize| claims.is_selected(nodes[*index].document);
         let best = suitable
             .into_iter()
-            .min_by_key(|index| rank(pod, &nodes[*index]));
+            .min_by_key(|index| (!is_selected(index), rank(pod, &nodes[*index])));
         let result = if let Some(index) = best {
-            let result = assign(pass, pod, nodes[index].document);
+            let node = nodes[index].document;
+            // The Pod has to wait for its volumes, which can depend on the node.
+            let result = if claims.unbound.is_empty() {
+                assign(pass, pod, node)
+            } else {
+                let mut unbound = claims.unbound.iter();
+                unbound.try_for_each(|claim| select_node(pass, claim, name(node)))
+            };
             if result.is_ok() {
                 nodes[index].add(pod);
             }
             result
         } else {
-            let result = explain(pass, pod, nodes.len(), &reasons);
-            let place = make_place(pod, &nodes);
+            let result = explain(pass, pod, &describe(nodes.len(), &reasons));
+            let place = make_place(pod, &nodes, &claims);
             let evictions = place.map(|(index, victims)| {
                 let result = preempt(pass, pod, nodes[index].document, &victims);
                 // Pods with a lower priority must not take what becomes free.
@@ -114,6 +137,112 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
         pass.check(pod, result);
     }
     Ok(())
+}
+
+/// What the volumes of a Pod require of its node.
+#[derive(Default)]
+struct Claims<'a> {
+    storage: Option<&'a Storage>,
+    /// Volumes that exist.
+    volumes: Vec<&'a Value>,
+    /// Claims that get their volume when the node is known.
+    unbound: Vec<&'a Value>,
+}
+
+impl<'a> Claims<'a> {
+    /// The error explains why no node is possible yet.
+    fn of(pod: &Value, storage: &'a Storage, pods: &[Value]) -> Result<Self, String> {
+        let mut claims = Self {
+            storage: Some(storage),
+            ..Self::default()
+        };
+        for (claim_name, is_ephemeral) in claims_of(pod) {
+            let Some(claim) = storage.claim(namespace(pod), &claim_name) else {
+                return Err(if is_ephemeral {
+                    format!(
+                        "waiting for ephemeral volume controller to create the \
+                         persistentvolumeclaim {claim_name:?}"
+                    )
+                } else {
+                    format!("persistentvolumeclaim {claim_name:?} not found")
+                });
+            };
+            if is_deleting(claim) {
+                return Err(format!(
+                    "persistentvolumeclaim {claim_name:?} is being deleted"
+                ));
+            }
+            if is_ephemeral && !is_owned_by(claim, pod) {
+                return Err(format!(
+                    "PVC {}/{claim_name} was not created for pod {}/{} (pod is not owner)",
+                    namespace(pod),
+                    namespace(pod),
+                    name(pod)
+                ));
+            }
+            let is_exclusive = items(at(claim, &["spec", "accessModes"]))
+                .iter()
+                .any(|mode| mode == "ReadWriteOncePod");
+            let is_used = |other: &Value| {
+                namespace(other) == namespace(pod)
+                    && !text(other, &["spec", "nodeName"]).is_empty()
+                    && !is_finished(other)
+                    && claims_of(other).any(|(used, _)| used == claim_name)
+            };
+            if is_exclusive && pods.iter().any(is_used) {
+                return Err(
+                    "node has pod using PersistentVolumeClaim with the same name and \
+                     ReadWriteOncePod access mode"
+                        .to_owned(),
+                );
+            }
+            match text(claim, &["status", "phase"]) {
+                "Bound" => {
+                    let volume_name = text(claim, &["spec", "volumeName"]);
+                    let volume = storage.volume(volume_name).ok_or_else(|| {
+                        format!(
+                            "persistentvolumeclaim {claim_name:?} bound to non-existent \
+                             persistentvolume {volume_name:?}"
+                        )
+                    })?;
+                    claims.volumes.push(volume);
+                }
+                "Lost" => {
+                    return Err(format!(
+                        "persistentvolumeclaim {claim_name:?} bound to non-existent \
+                         persistentvolume {:?}",
+                        text(claim, &["spec", "volumeName"])
+                    ));
+                }
+                _ if storage.is_delayed(claim) => claims.unbound.push(claim),
+                _ => {
+                    return Err("pod has unbound immediate PersistentVolumeClaims".to_owned());
+                }
+            }
+        }
+        Ok(claims)
+    }
+
+    fn obstacle(&self, node: &Value) -> Option<String> {
+        if !self.volumes.iter().all(|volume| is_reachable(volume, node)) {
+            return Some("node(s) didn't match PersistentVolume's node affinity".to_owned());
+        }
+        let storage = self.storage?;
+        let has_volume = |claim: &&Value| {
+            storage.can_provision(claim) || storage.matching(claim, Some(node)).is_some()
+        };
+        if !self.unbound.iter().all(has_volume) {
+            let reason = "node(s) didn't find available persistent volumes to bind";
+            return Some(reason.to_owned());
+        }
+        None
+    }
+
+    fn is_selected(&self, node: &Value) -> bool {
+        self.unbound
+            .iter()
+            .any(|claim| text(claim, &["metadata", "annotations", NODE_ANNOTATION]) == name(node))
+    }
 }
 
 /// Lower is better: respect taints that are only a wish, then the wishes of the Pod, and then
@@ -139,7 +268,11 @@ fn rank(pod: &Value, node: &Node) -> (usize, Reverse<i64>, usize) {
 
 /// Find a node where a Pod fits after others with a lower priority are gone, and those that have to
 /// go. There are none if it is enough to wait for Pods that already shut down.
-fn make_place<'a>(pod: &Value, nodes: &[Node<'a>]) -> Option<(usize, Vec<&'a Value>)> {
+fn make_place<'a>(
+    pod: &Value,
+    nodes: &[Node<'a>],
+    claims: &Claims,
+) -> Option<(usize, Vec<&'a Value>)> {
     let limit = priority(pod);
     let may_preempt = at(pod, &["spec", "preemptionPolicy"]) != "Never";
     let options = nodes.iter().enumerate().filter_map(|(index, node)| {
@@ -148,7 +281,7 @@ fn make_place<'a>(pod: &Value, nodes: &[Node<'a>]) -> Option<(usize, Vec<&'a Val
         let (mut lower, keep): (Vec<_>, Vec<_>) =
             pods.partition(|other| may_preempt && priority(other) < limit);
         let mut trial = Node::new(node.document, keep.iter().copied());
-        if obstacle(pod, &trial).is_some() {
+        if obstacle(pod, &trial).is_some() || claims.obstacle(node.document).is_some() {
             return None;
         }
         // Keep as many as possible, the most important ones first.
@@ -236,22 +369,20 @@ fn assign(pass: &Pass, pod: &Value, node: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Count for how many nodes there is each reason.
+fn describe(total: usize, reasons: &BTreeMap<String, usize>) -> String {
+    if total == 0 {
+        return "no nodes available to schedule pods".to_owned();
+    }
+    let reasons: Vec<_> = reasons
+        .iter()
+        .map(|(reason, count)| format!("{count} {reason}"))
+        .collect();
+    format!("0/{total} nodes are available: {}.", reasons.join(", "))
+}
+
 /// Tell the user why a Pod is waiting.
-fn explain(
-    pass: &Pass,
-    pod: &Value,
-    total: usize,
-    reasons: &BTreeMap<String, usize>,
-) -> Result<(), ApiError> {
-    let message = if total == 0 {
-        "no nodes available to schedule pods".to_owned()
-    } else {
-        let reasons: Vec<_> = reasons
-            .iter()
-            .map(|(reason, count)| format!("{count} {reason}"))
-            .collect();
-        format!("0/{total} nodes are available: {}.", reasons.join(", "))
-    };
+fn explain(pass: &Pass, pod: &Value, message: &str) -> Result<(), ApiError> {
     let previous = condition(pod, "PodScheduled");
     if previous.is_some_and(|previous| previous["message"] == message) {
         return Ok(());
@@ -280,7 +411,7 @@ fn explain(
         COMPONENT,
         kind,
         "FailedScheduling",
-        &message,
+        message,
     );
     Ok(())
 }
@@ -362,11 +493,14 @@ pub(super) fn is_selected(pod: &Value, node: &Value) -> bool {
         "requiredDuringSchedulingIgnoredDuringExecution",
     ];
     let required = at(pod, &path);
-    has_labels
-        && (required.is_null()
-            || items(&required["nodeSelectorTerms"])
-                .iter()
-                .any(|term| matches_term(term, node)))
+    has_labels && (required.is_null() || matches_node_selector(required, node))
+}
+
+/// Whether a node fulfils one of the terms of a selector for nodes.
+pub(super) fn matches_node_selector(selector: &Value, node: &Value) -> bool {
+    items(&selector["nodeSelectorTerms"])
+        .iter()
+        .any(|term| matches_term(term, node))
 }
 
 /// Whether a node fulfils all conditions of a term.

@@ -8,6 +8,7 @@ use super::document::{at, is_deleting, items, name, parse_timestamp, text};
 use super::networking::is_default_class;
 use super::resource::Resource;
 use super::selector::{format_selector, selector_of};
+use super::storage::{self, USED_ANNOTATION, access_modes};
 use super::workload::containers;
 
 /// What each row carries besides its cells.
@@ -213,6 +214,67 @@ pub fn table(
             ("ParentRef", "string", 0),
             ("Age", "string", 0),
         ],
+        "PersistentVolume" => &[
+            ("Name", "string", 0),
+            ("Capacity", "string", 0),
+            ("Access Modes", "string", 0),
+            ("Reclaim Policy", "string", 0),
+            ("Status", "string", 0),
+            ("Claim", "string", 0),
+            ("StorageClass", "string", 0),
+            ("VolumeAttributesClass", "string", 0),
+            ("Reason", "string", 0),
+            ("Age", "string", 0),
+            ("VolumeMode", "string", 1),
+        ],
+        "PersistentVolumeClaim" => &[
+            ("Name", "string", 0),
+            ("Status", "string", 0),
+            ("Volume", "string", 0),
+            ("Capacity", "string", 0),
+            ("Access Modes", "string", 0),
+            ("StorageClass", "string", 0),
+            ("VolumeAttributesClass", "string", 0),
+            ("Age", "string", 0),
+            ("VolumeMode", "string", 1),
+            ("Used", "string", 1),
+        ],
+        "StorageClass" => &[
+            ("Name", "string", 0),
+            ("Provisioner", "string", 0),
+            ("ReclaimPolicy", "string", 0),
+            ("VolumeBindingMode", "string", 0),
+            ("AllowVolumeExpansion", "boolean", 0),
+            ("Age", "string", 0),
+        ],
+        "VolumeAttachment" => &[
+            ("Name", "string", 0),
+            ("Attacher", "string", 0),
+            ("PV", "string", 0),
+            ("Node", "string", 0),
+            ("Attached", "boolean", 0),
+            ("Age", "string", 0),
+        ],
+        "VolumeAttributesClass" => &[
+            ("Name", "string", 0),
+            ("DriverName", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "CSIDriver" => &[
+            ("Name", "string", 0),
+            ("AttachRequired", "boolean", 0),
+            ("PodInfoOnMount", "boolean", 0),
+            ("StorageCapacity", "boolean", 0),
+            ("TokenRequests", "string", 0),
+            ("RequiresRepublish", "boolean", 0),
+            ("Modes", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "CSINode" => &[
+            ("Name", "string", 0),
+            ("Drivers", "integer", 0),
+            ("Age", "string", 0),
+        ],
         "RuntimeClass" => &[
             ("Name", "string", 0),
             ("Handler", "string", 0),
@@ -315,6 +377,22 @@ pub fn table(
                     let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
                     json!([name(object), parts.join("/"), age])
                 }
+                "PersistentVolume" => volume_cells(object, age),
+                "PersistentVolumeClaim" => claim_cells(object, age),
+                "StorageClass" => storage_class_cells(object, age),
+                "VolumeAttachment" => {
+                    let volume = text(object, &["spec", "source", "persistentVolumeName"]);
+                    let (attacher, node) =
+                        (&object["spec"]["attacher"], &object["spec"]["nodeName"]);
+                    let is_attached = at(object, &["status", "attached"]) == true;
+                    json!([name(object), attacher, volume, node, is_attached, age])
+                }
+                "VolumeAttributesClass" => json!([name(object), object["driverName"], age]),
+                "CSIDriver" => csi_driver_cells(object, age),
+                "CSINode" => {
+                    let drivers = items(at(object, &["spec", "drivers"])).len();
+                    json!([name(object), drivers, age])
+                }
                 "RuntimeClass" => json!([name(object), object["handler"], age]),
                 "ClusterRole" | "Role" | "LimitRange" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
@@ -377,6 +455,93 @@ fn binding_cells(binding: &Value, age: String) -> Value {
         subjects("User"),
         subjects("Group"),
         subjects("ServiceAccount"),
+    ])
+}
+
+/// What `text` returns for a field, or a word for a field that has no value.
+fn or_unset(text: &str) -> &str {
+    if text.is_empty() { "<unset>" } else { text }
+}
+
+fn phase(object: &Value) -> &str {
+    if is_deleting(object) {
+        "Terminating"
+    } else {
+        text(object, &["status", "phase"])
+    }
+}
+
+fn volume_cells(volume: &Value, age: String) -> Value {
+    let spec = &volume["spec"];
+    let claim = match at(spec, &["claimRef"]) {
+        Value::Null => String::new(),
+        claim => format!("{}/{}", text(claim, &["namespace"]), text(claim, &["name"])),
+    };
+    json!([
+        name(volume),
+        at(spec, &["capacity", "storage"]),
+        access_modes(&spec["accessModes"]),
+        spec["persistentVolumeReclaimPolicy"],
+        phase(volume),
+        claim,
+        text(spec, &["storageClassName"]),
+        or_unset(text(spec, &["volumeAttributesClassName"])),
+        text(volume, &["status", "reason"]),
+        age,
+        or_unset(text(spec, &["volumeMode"])),
+    ])
+}
+
+fn claim_cells(claim: &Value, age: String) -> Value {
+    let (spec, status) = (&claim["spec"], &claim["status"]);
+    json!([
+        name(claim),
+        phase(claim),
+        text(spec, &["volumeName"]),
+        text(status, &["capacity", "storage"]),
+        access_modes(&status["accessModes"]),
+        text(spec, &["storageClassName"]),
+        or_unset(text(spec, &["volumeAttributesClassName"])),
+        age,
+        or_unset(text(spec, &["volumeMode"])),
+        match text(claim, &["metadata", "annotations", USED_ANNOTATION]) {
+            "" => "<unknown>",
+            used => used,
+        },
+    ])
+}
+
+fn storage_class_cells(class: &Value, age: String) -> Value {
+    let suffix = if storage::is_default_class(class) {
+        " (default)"
+    } else {
+        ""
+    };
+    json!([
+        format!("{}{suffix}", name(class)),
+        class["provisioner"],
+        class["reclaimPolicy"],
+        class["volumeBindingMode"],
+        class["allowVolumeExpansion"] == true,
+        age,
+    ])
+}
+
+fn csi_driver_cells(driver: &Value, age: String) -> Value {
+    let spec = &driver["spec"];
+    let audiences: Vec<_> = items(&spec["tokenRequests"])
+        .iter()
+        .map(|request| text(request, &["audience"]))
+        .collect();
+    json!([
+        name(driver),
+        spec["attachRequired"] == true,
+        spec["podInfoOnMount"] == true,
+        spec["storageCapacity"] == true,
+        or_unset(&audiences.join(",")),
+        spec["requiresRepublish"] == true,
+        join(&spec["volumeLifecycleModes"]),
+        age,
     ])
 }
 

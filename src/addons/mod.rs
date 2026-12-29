@@ -22,10 +22,13 @@ const VERSION_ANNOTATION: &str = "konex.dev/version";
 /// An add-on: its name, its objects, and whether the configuration enables it.
 type Addon = (&'static str, &'static str, fn(&AddonsConfig) -> bool);
 
-const ADDONS: [Addon; 2] = [
+const ADDONS: [Addon; 3] = [
     ("dns", include_str!("dns.json"), |config| config.dns),
     ("ingress", include_str!("ingress.json"), |config| {
         config.ingress
+    }),
+    ("storage", include_str!("storage.json"), |config| {
+        config.storage
     }),
 ];
 

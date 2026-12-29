@@ -9,8 +9,11 @@ use super::document::{at, items, name, parse_timestamp, text};
 use super::error::Cause;
 use super::pod::{qos_class, totals};
 use super::resource::{RESOURCES, Resource};
+use super::storage::requested;
 use super::validation::{quantity, quantity_text};
-use super::{ApiError, Filter, PODS, RESOURCE_QUOTAS, Registry, SERVICES, Scope};
+use super::{
+    ApiError, Filter, PERSISTENT_VOLUME_CLAIMS, PODS, RESOURCE_QUOTAS, Registry, SERVICES, Scope,
+};
 
 const SCOPES: [&str; 7] = [
     "Terminating",
@@ -31,6 +34,8 @@ const OBJECTS: [&str; 7] = [
     "secrets",
     "services",
 ];
+/// Comes after the name of a StorageClass in resources that only count its claims.
+const CLASS_SUFFIX: &str = ".storageclass.storage.k8s.io/";
 /// If a quota limits these, every container has to specify them.
 const COMPUTE: [&str; 4] = ["cpu", "memory", "limits.cpu", "limits.memory"];
 
@@ -121,13 +126,20 @@ fn applies(quota: &Value, resource: &Resource, object: &Value) -> bool {
     let spec = at(quota, &["spec"]);
     let scopes = items(&spec["scopes"]).iter().filter_map(Value::as_str);
     let expressions = items(at(spec, &["scopeSelector", "matchExpressions"]));
-    let is_pod = resource.kind == PODS.kind;
+    let is_claim = resource.kind == PERSISTENT_VOLUME_CLAIMS.kind;
     let mut scopes = scopes.map(|scope| (scope, &Value::Null)).chain(
         expressions
             .iter()
             .map(|expression| (text(expression, &["scopeName"]), expression)),
     );
-    scopes.all(|(scope, expression)| is_pod && is_in_scope(scope, expression, object))
+    scopes.all(|(scope, expression)| {
+        if scope == "VolumeAttributesClass" {
+            let class = text(object, &["spec", "volumeAttributesClassName"]);
+            is_claim && selects(expression, class)
+        } else {
+            resource.kind == PODS.kind && is_in_scope(scope, expression, object)
+        }
+    })
 }
 
 fn is_in_scope(scope: &str, expression: &Value, pod: &Value) -> bool {
@@ -138,18 +150,7 @@ fn is_in_scope(scope: &str, expression: &Value, pod: &Value) -> bool {
         "NotTerminating" => !has_deadline,
         "BestEffort" => qos_class(pod) == "BestEffort",
         "NotBestEffort" => qos_class(pod) != "BestEffort",
-        "PriorityClass" => {
-            let class = text(spec, &["priorityClassName"]);
-            let is_listed = items(&expression["values"])
-                .iter()
-                .any(|value| value == class);
-            match text(expression, &["operator"]) {
-                "In" => is_listed,
-                "NotIn" => !is_listed,
-                "DoesNotExist" => class.is_empty(),
-                _ => !class.is_empty(),
-            }
-        }
+        "PriorityClass" => selects(expression, text(spec, &["priorityClassName"])),
         "CrossNamespacePodAffinity" => ["podAffinity", "podAntiAffinity"].iter().any(|kind| {
             let affinity = at(spec, &["affinity", kind]);
             let required = items(&affinity["requiredDuringSchedulingIgnoredDuringExecution"]);
@@ -160,6 +161,19 @@ fn is_in_scope(scope: &str, expression: &Value, pod: &Value) -> bool {
             })
         }),
         _ => false,
+    }
+}
+
+/// Whether an expression of a quota is about a class. The name is empty for objects without one.
+fn selects(expression: &Value, class: &str) -> bool {
+    let is_listed = items(&expression["values"])
+        .iter()
+        .any(|value| value == class);
+    match text(expression, &["operator"]) {
+        "In" => is_listed,
+        "NotIn" => !is_listed,
+        "DoesNotExist" => class.is_empty(),
+        _ => !class.is_empty(),
     }
 }
 
@@ -188,6 +202,16 @@ fn usage(resource: &Resource, object: &Value, now: OffsetDateTime) -> Usage {
     }
     if resource.group.is_empty() && OBJECTS.contains(&resource.plural) {
         usage.insert(resource.plural.to_owned(), 1.0);
+    }
+    if resource.kind == PERSISTENT_VOLUME_CLAIMS.kind {
+        let class = text(object, &["spec", "storageClassName"]);
+        let size = requested(object);
+        usage.insert("requests.storage".to_owned(), size);
+        if !class.is_empty() {
+            let resource = |name| format!("{class}{CLASS_SUFFIX}{name}");
+            usage.insert(resource("requests.storage"), size);
+            usage.insert(resource("persistentvolumeclaims"), 1.0);
+        }
     }
     if resource.kind == SERVICES.kind {
         let spec = at(object, &["spec"]);
@@ -337,6 +361,9 @@ fn concerns(quota: &str, resource: &Resource) -> bool {
     if let Some(counted) = quota.strip_prefix("count/") {
         let (plural, group) = counted.split_once('.').unwrap_or((counted, ""));
         return plural == resource.plural && group == resource.group;
+    }
+    if quota == "requests.storage" || quota.contains(CLASS_SUFFIX) {
+        return resource.kind == PERSISTENT_VOLUME_CLAIMS.kind;
     }
     match quota.split_once('.').map_or(quota, |(start, _)| start) {
         start if OBJECTS.contains(&start) => resource.group.is_empty() && start == resource.plural,

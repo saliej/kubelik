@@ -243,7 +243,7 @@ pub(crate) fn quantity(value: &Value) -> Option<f64> {
 
 /// Write an amount of a resource in the usual form, such as `100m` or `1Gi`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-pub(super) fn quantity_text(resource: &str, amount: f64) -> String {
+pub(crate) fn quantity_text(resource: &str, amount: f64) -> String {
     let whole = amount.round();
     if (amount - whole).abs() > 1e-6 {
         // Like upstream, never less than the real amount.

@@ -204,8 +204,9 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
 }
 
 /// Delete all containers and the state of the server. Returns files in the data directory that
-/// do not belong to Konex and are therefore still there.
-pub fn reset(config: &EffectiveConfig) -> Result<Vec<PathBuf>, ServerError> {
+/// do not belong to Konex and are therefore still there, and the directory of the volumes if they
+/// should stay.
+pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathBuf>, ServerError> {
     init_logging(config.log_level);
     check_user(config.mode)?;
     let data_dir = &config.data_dir;
@@ -222,7 +223,7 @@ pub fn reset(config: &EffectiveConfig) -> Result<Vec<PathBuf>, ServerError> {
     if let Some(settings) = agent_settings(config, String::new()) {
         tokio::runtime::Runtime::new()
             .map_err(ServerError::Runtime)?
-            .block_on(agent::reset(&settings))
+            .block_on(agent::reset(&settings, delete_volumes))
             .map_err(ServerError::Reset)?;
     } else if data_dir.join("agent").exists() {
         return Err(ServerError::Reset("containers cannot be removed".into()));

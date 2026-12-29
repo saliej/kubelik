@@ -143,6 +143,8 @@ pub struct AddonsConfig {
     pub ingress: bool,
     /// Use this node for Services with the type `LoadBalancer`.
     pub load_balancer: bool,
+    /// A default StorageClass with directories of the node.
+    pub storage: bool,
 }
 
 /// Where a resolved configuration value came from.
@@ -180,6 +182,7 @@ pub struct ConfigOverrides {
     pub addon_dns: Option<bool>,
     pub addon_ingress: Option<bool>,
     pub addon_load_balancer: Option<bool>,
+    pub addon_storage: Option<bool>,
 }
 
 /// JSON configuration file contents. Every field is optional, but not nullable.
@@ -230,6 +233,7 @@ pub(crate) struct AddonsPatch {
     #[serde(deserialize_with = "some")]
     pub(crate) ingress: Option<bool>,
     pub(crate) load_balancer: Option<bool>,
+    pub(crate) storage: Option<bool>,
 }
 
 /// Deserialize a field that may be omitted but not set to `null`.
