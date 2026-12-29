@@ -627,6 +627,53 @@ names_resolve() {
     return 1
 }
 
+# names_resolve_during_update: replace the Pod of the DNS server while a pod looks up names.
+names_resolve_during_update() {
+    local lookups
+    admin exec web -- sh -c 'for _ in $(seq 60); do
+        nslookup kubernetes.default.svc.cluster.local >/dev/null || exit 1
+        sleep 0.1
+    done' &
+    lookups=$!
+    admin --namespace kube-system rollout restart deployment/coredns &&
+        admin --namespace kube-system rollout status deployment/coredns --timeout 60s &&
+        wait "$lookups"
+}
+
+# rules_return NFT: wait until the server notices that other software removed its rules.
+rules_return() {
+    for _ in $(seq 70); do
+        "$1" list table ip konex >/dev/null 2>&1 && return
+        sleep 1
+    done
+    return 1
+}
+
+# node_has_address ADDRESS: wait until the node and its load balancer show this address, and connect.
+node_has_address() {
+    for _ in $(seq 20); do
+        [ "$(admin get nodes --output 'jsonpath={.items[0].status.addresses[0].address}')" = "$1" ] &&
+            admin wait --for="jsonpath={.status.loadBalancer.ingress[0].ip}=$1" service/page \
+                --timeout 10s && service_answers "$1" 8090 && return
+        sleep 1
+    done
+    admin get nodes --output "jsonpath={.items[0].status.addresses}"
+    return 1
+}
+
+# address_changes: act as if the host had joined another network, and then returned.
+address_changes() {
+    local previous result=0
+    previous=$(admin get pod web --output 'jsonpath={.status.hostIP}') || return 1
+    # The agent asks for the route to this address, which is reserved for documentation.
+    ip address add 198.51.100.7/32 dev lo &&
+        ip route add local 192.0.2.1 dev lo src 198.51.100.7 &&
+        node_has_address 198.51.100.7 || result=1
+    ip route delete local 192.0.2.1 dev lo
+    ip address delete 198.51.100.7/32 dev lo
+    node_has_address "$previous" && return "$result"
+}
+
 # ingress_works PORT: publish the page of the test pod under a name, at this port of the node.
 ingress_works() {
     local node page
@@ -1001,6 +1048,10 @@ check "a pod answers at its host port" host_port_answers
 check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "pods use ConfigMaps and Secrets" configuration_works
+# Other checks use the time until the rules return.
+for nft in /var/lib/konex/runtime/*/bin/nft; do
+    "$nft" delete table ip konex
+done
 check "probes work" probes_work
 check "HTTPS probes work" https_probes_work
 python3 "$seed/registry.py" 5000 right >/dev/null 2>&1 &
@@ -1009,8 +1060,11 @@ kill $!
 check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
+check "removed firewall rules return" rules_return "$nft"
 check "Services lead to their Pods" services_lead_to_pods
 check "Pods find Services by name" names_resolve
+check "names resolve during an update of the DNS server" names_resolve_during_update
+check "Services follow the address of the host" address_changes
 check "Ingresses lead to Services" ingress_works 80
 check "NetworkPolicies protect Pods" policies_work
 check "tokens identify Pods" tokens_work
@@ -1099,6 +1153,7 @@ check "rootless pods use ConfigMaps and Secrets" configuration_works
 check "probes work in rootless pods" probes_work
 check "Services lead to rootless pods" services_lead_to_pods
 check "rootless Pods find Services by name" names_resolve
+check "Services of rootless pods follow the address of the host" address_changes
 check "Ingresses lead to Services of rootless pods" ingress_works 10080
 check "NetworkPolicies protect rootless Pods" policies_work
 check "logs, exec, and port-forward work in rootless pods" sessions_work

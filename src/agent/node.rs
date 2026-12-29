@@ -9,6 +9,7 @@ use std::time::Duration as StdDuration;
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -23,6 +24,8 @@ use crate::api::{ApiError, FieldValidation, LEASES, NODES, Part, PatchType, Regi
 
 /// How often the node shows that it is alive.
 const HEARTBEAT: StdDuration = StdDuration::from_secs(10);
+/// How often the address of the host is compared.
+const ADDRESS_CHECK: StdDuration = StdDuration::from_secs(5);
 const LEASE_NAMESPACE: &str = "kube-node-lease";
 const MAX_PODS: u32 = 110;
 
@@ -198,6 +201,20 @@ pub(super) fn address(configured: IpAddr) -> IpAddr {
     // Without a default route, for example in an isolated network, use any address.
     let address = route().ok().or_else(|| interfaces().map(IpAddr::V4));
     address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// Follow the address of this host, which changes for example when a laptop joins another network.
+pub(super) async fn follow_address(configured: IpAddr, current: Arc<watch::Sender<IpAddr>>) {
+    loop {
+        sleep(ADDRESS_CHECK).await;
+        let new = address(configured);
+        // Without any network, the previous address is as good as another one.
+        let is_new = !new.is_loopback()
+            && current.send_if_modified(|current| std::mem::replace(current, new) != new);
+        if is_new {
+            info!("the address of the node is now {new}");
+        }
+    }
 }
 
 /// Find the first address of this host in the routing table of the kernel, apart from loopback

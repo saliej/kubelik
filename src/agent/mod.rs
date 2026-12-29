@@ -83,7 +83,8 @@ struct Node {
     client: Client,
     /// Issues the tokens of Pods.
     tokens: Arc<Issuer>,
-    address: IpAddr,
+    /// See [`Runtime::address`].
+    address: watch::Receiver<IpAddr>,
     /// Contains a directory for each Pod.
     pods: PathBuf,
     /// The resources of this machine.
@@ -105,13 +106,17 @@ impl Node {
             registry: registry.clone(),
             client: Client::new(&runtime.socket()),
             tokens: tokens.clone(),
-            address: node::address(settings.address),
+            address: runtime.address.subscribe(),
             pods: runtime.data.join("pods"),
             capacity: node::capacity(&settings.data_dir),
             systemd: runtime.uses_systemd(),
             namespace: runtime.namespace.clone(),
             protected: runtime.protected.subscribe(),
         }
+    }
+
+    fn address(&self) -> IpAddr {
+        *self.address.borrow()
     }
 }
 
@@ -157,6 +162,8 @@ pub async fn run(
         // Pods should find a complete network. Later attempts report the reason if this fails.
         let _ = proxy.update().await;
         network.spawn(proxy.run());
+        let address = runtime.address.clone();
+        network.spawn(node::follow_address(settings.address, address));
         supervisor = Some(tokio::spawn(runtime.clone().supervise(stopping)));
         ready = Some(runtime.clone());
         // Workers have no state that matters, so that starting again is always possible.
@@ -254,19 +261,7 @@ async fn work(
         .import_images(&settings.data_dir.join("images"))
         .await?;
     let node = Arc::new(Node::new(&registry, &tokens, settings, runtime));
-    {
-        let (node, name, version) = (node.clone(), name.clone(), version.clone());
-        let describe = move || {
-            let Node {
-                registry,
-                address,
-                capacity,
-                ..
-            } = &*node;
-            node::describe(registry, &name, *address, capacity, &version)
-        };
-        blocking(describe).await?;
-    }
+    describe(&node, &name, &version).await?;
     info!("node {name} runs pods with {version}");
 
     let (events, containers) = mpsc::channel(100);
@@ -274,7 +269,32 @@ async fn work(
     let mut tasks = JoinSet::new();
     tasks.spawn(node::keep_alive(registry, client.clone(), name.clone()));
     tasks.spawn(forward_events(client, events));
+    {
+        let (node, name) = (node.clone(), name.clone());
+        tasks.spawn(async move {
+            let mut address = node.address.clone();
+            while address.changed().await.is_ok() {
+                if let Err(error) = describe(&node, &name, &version).await {
+                    warn!("cannot update the node: {error}");
+                }
+            }
+        });
+    }
     manage(node, name, containers).await
+}
+
+async fn describe(node: &Arc<Node>, name: &str, version: &str) -> Result<(), Error> {
+    let (node, name, version) = (node.clone(), name.to_owned(), version.to_owned());
+    blocking(move || {
+        node::describe(
+            &node.registry,
+            &name,
+            node.address(),
+            &node.capacity,
+            &version,
+        )
+    })
+    .await
 }
 
 /// Report the Pods whose containers change. An empty UID means that events can have been missed.

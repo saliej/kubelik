@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use tracing::{error, info, warn};
 
 use super::cri::Client;
 use super::namespace::Namespace;
-use super::{Error, Settings, stopped};
+use super::{Error, Settings, node, stopped};
 use crate::datastore::Revision;
 use crate::files;
 
@@ -43,6 +44,8 @@ pub(super) struct Runtime {
     pub(super) namespace: Option<Namespace>,
     /// Tells the proxy that the namespaces are new and have no rules.
     pub(super) replaced: Arc<Notify>,
+    /// The address of this host for others.
+    pub(super) address: Arc<watch::Sender<IpAddr>>,
     /// The latest change of the datastore that the rules for connections contain.
     pub(super) protected: Arc<watch::Sender<Revision>>,
 }
@@ -64,6 +67,7 @@ impl Runtime {
             state: settings.state_dir.clone(),
             namespace,
             replaced: Arc::default(),
+            address: Arc::new(watch::Sender::new(node::address(settings.address))),
             protected: Arc::default(),
         };
         runtime.configure()?;

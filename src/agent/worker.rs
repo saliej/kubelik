@@ -210,7 +210,7 @@ impl Worker {
         Context {
             pod,
             directory: self.directory(),
-            host_address: self.node.address.to_string(),
+            host_address: self.node.address().to_string(),
             pod_address: address.to_owned(),
             capacity: &self.node.capacity,
             systemd: self.node.systemd,
@@ -664,7 +664,7 @@ impl Worker {
             // host itself.
             return Ok(match &self.node.namespace {
                 Some(_) => namespace::ADDRESS.to_string(),
-                None => self.node.address.to_string(),
+                None => self.node.address().to_string(),
             });
         }
         match observed.active() {
@@ -969,7 +969,7 @@ impl Worker {
                 Some((container.status.id.clone(), self.message(pod, container)?))
             })
             .collect();
-        let host_address = self.node.address.to_string();
+        let host_address = self.node.address().to_string();
         let facts = Facts {
             host_address: &host_address,
             pod_address: &address,

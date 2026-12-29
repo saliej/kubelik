@@ -16,14 +16,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{info, warn};
 
 use super::containerd::{POD_NETWORK, Runtime};
 use super::namespace::Port;
 use super::netlink::{Flow, add_loopback_address, forget_flows};
-use super::{Error, RETRY, Settings, blocking, node, policy};
+use super::{Error, RETRY, Settings, blocking, policy};
 use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::service::{API_ADDRESS, NETWORK as SERVICE_NETWORK, NETWORK_PREFIX};
 use crate::api::{
@@ -574,7 +574,7 @@ pub(super) struct Proxy {
     runtime: Runtime,
     node_name: String,
     view: View,
-    address: IpAddr,
+    address: watch::Receiver<IpAddr>,
     /// Receives sockets for the address of the API in the Service network. `None` if the server
     /// already listens there.
     listeners: Option<mpsc::Sender<TcpListener>>,
@@ -597,23 +597,19 @@ impl Proxy {
         settings: &Settings,
         listeners: mpsc::Sender<TcpListener>,
     ) -> Self {
-        let address = node::address(settings.address);
         let rootless = runtime.namespace.is_some();
         let is_everywhere = settings.address.is_unspecified() && !rootless;
         Self {
+            address: runtime.address.subscribe(),
             registry,
             runtime,
             node_name: settings.node_name.clone(),
             view: View {
-                address: match address {
-                    IpAddr::V4(address) => Some(address),
-                    IpAddr::V6(_) => None,
-                },
+                address: None,
                 api_port: settings.api_port,
                 rootless,
                 load_balancer: settings.load_balancer,
             },
-            address,
             listeners: (!is_everywhere).then_some(listeners),
             is_listening: false,
             applied: None,
@@ -674,6 +670,8 @@ impl Proxy {
                         self.applied = None;
                         true
                     }
+                    // The sender exists as long as the runtime.
+                    Ok(()) = self.address.changed() => true,
                     () = self.runtime.replaced.notified() => {
                         // Everything was in the previous namespaces.
                         self.applied = None;
@@ -691,6 +689,10 @@ impl Proxy {
 
     /// Make the network match the Services.
     pub(super) async fn update(&mut self) -> Result<(), Error> {
+        self.view.address = match *self.address.borrow_and_update() {
+            IpAddr::V4(address) => Some(address),
+            IpAddr::V6(_) => None,
+        };
         let (registry, name) = (self.registry.clone(), self.node_name.clone());
         let snapshot = blocking(move || Snapshot::load(&registry, &name)).await?;
         self.has_policies = !snapshot.connections.policies.is_empty();
@@ -760,7 +762,7 @@ impl Proxy {
     /// Whether the status of a Service already has this node as the load balancer.
     fn is_balancer_of(&self, service: &Value) -> bool {
         let ingress = items(at(service, &["status", "loadBalancer", "ingress"]));
-        matches!(ingress, [ingress] if ingress["ip"] == self.address.to_string().as_str())
+        matches!(ingress, [ingress] if ingress["ip"] == self.address.borrow().to_string().as_str())
     }
 
     async fn apply(
@@ -904,7 +906,7 @@ impl Proxy {
                 changes.push((service, is_wanted, is_new_problem));
             }
         }
-        let (registry, address) = (self.registry.clone(), self.address);
+        let (registry, address) = (self.registry.clone(), *self.address.borrow());
         let moved = self.view.rootless.then(first_port);
         let messages = problems.clone();
         blocking(move || {
