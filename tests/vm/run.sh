@@ -74,7 +74,7 @@ cp "$archive" "$seed/knx.tar.gz"
 cp "$work/images/$kubectl" "$seed/kubectl"
 cp "$work/images/$busybox" "$seed/busybox.tar"
 cp "$work/images/$uidmap" "$work/images/$libsubid" "$seed/"
-cp tests/vm/guest.sh "$seed/guest.sh"
+cp tests/vm/guest.sh tests/vm/registry.py "$seed/"
 echo "$version" >"$seed/version"
 printf 'instance-id: konex-test\nlocal-hostname: konex-test\n' >"$seed/meta-data"
 cat >"$seed/user-data" <<'USERDATA'

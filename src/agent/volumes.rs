@@ -131,6 +131,9 @@ fn references(pod: &Value) -> impl Iterator<Item = (&'static Resource, String)> 
             add(source, "configMap", "secret");
         }
     }
+    for reference in items(at(pod, &["spec", "imagePullSecrets"])) {
+        secrets.insert(text(reference, &["name"]).to_owned());
+    }
     for volume in generated(pod) {
         secrets.insert(text(volume, &["secret", "secretName"]).to_owned());
     }

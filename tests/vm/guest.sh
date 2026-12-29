@@ -354,6 +354,47 @@ MANIFEST
     return 1
 }
 
+# private_images_work REGISTRY: pull from a registry that needs a password, which is wrong at first.
+# The image has no program, so that the container fails after the download.
+private_images_work() {
+    local reason='jsonpath={.status.containerStatuses[0].state.waiting.reason}'
+    local config login password
+    admin apply -f - <<MANIFEST || return 1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: private
+spec:
+  terminationGracePeriodSeconds: 0
+  imagePullSecrets:
+    - name: registry
+  containers:
+    - name: main
+      image: $1/private:1
+MANIFEST
+    admin wait --for="$reason=ErrImagePull" pod/private --timeout 20s || return 1
+    for password in wrong right; do
+        login=$(printf 'me:%s' "$password" | base64)
+        config="{\"auths\": {\"$1\": {\"auth\": \"$login\"}}}"
+        admin apply -f - <<MANIFEST || return 1
+apiVersion: v1
+kind: Secret
+metadata:
+  name: registry
+type: kubernetes.io/dockerconfigjson
+data:
+  .dockerconfigjson: $(printf '%s' "$config" | base64 --wrap 0)
+MANIFEST
+        [ "$password" = right ] || sleep 1
+    done
+    # With the usual delay this would take longer.
+    admin wait --for="$reason=RunContainerError" pod/private --timeout 5s &&
+        grep -q 'Successfully pulled' <<<"$(admin get events)" &&
+        admin delete pod/private secret/registry --timeout 30s && return
+    admin describe pod private
+    return 1
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -477,6 +518,9 @@ check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http:/
 check "pods use ConfigMaps and Secrets" configuration_works
 check "probes work" probes_work
 check "HTTPS probes work" https_probes_work
+python3 "$seed/registry.py" 5000 right >/dev/null 2>&1 &
+check "pods use image pull secrets" private_images_work localhost:5000
+kill $!
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 52 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 25 API, 14 controller,
+- 54 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 25 API, 14 controller,
   and 17 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -189,7 +189,7 @@ Units, in this order:
 1. Done: ConfigMaps and Secrets as API objects, environment variables, and volumes (ADR 0014).
 2. Done: `kubectl logs`, `exec`, `attach`, and `port-forward`, and log rotation (ADR 0015).
 3. Done: probes, lifecycle hooks, and active deadlines (ADR 0016).
-4. Image pull secrets.
+4. Done: image pull secrets (ADR 0012).
 5. Jobs and CronJobs.
 6. StatefulSets and DaemonSets.
 7. Services, Endpoints, and EndpointSlices as objects. The data plane is part of Phase 3.

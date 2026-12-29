@@ -93,16 +93,6 @@ pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
         .collect()
 }
 
-/// Features that the agent ignores. Users have to know about them.
-pub(super) fn unsupported(pod: &Value) -> Vec<&'static str> {
-    let spec = at(pod, &["spec"]);
-    let mut features = Vec::new();
-    if !items(&spec["imagePullSecrets"]).is_empty() {
-        features.push("image pull secrets");
-    }
-    features
-}
-
 pub(super) fn sandbox(context: &Context, attempt: u32) -> v1::PodSandboxConfig {
     let pod = context.pod;
     let spec = at(pod, &["spec"]);

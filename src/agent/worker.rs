@@ -19,7 +19,7 @@ use super::probes::{self, HealthMap, Monitor, Target};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
-use super::{Error, Node, blocking, containerd, logs, namespace};
+use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Registry, Scope};
 use crate::controllers::{EventKind, record};
@@ -88,13 +88,12 @@ pub(super) struct Worker {
     sandboxes: Backoff,
     /// The delay until a container starts again, by container name.
     restarts: HashMap<String, Backoff>,
-    /// The delay until an image is downloaded again, by image name.
-    pulls: HashMap<String, Backoff>,
+    /// The delay until an image is downloaded again, and the credentials that failed, by image name.
+    pulls: HashMap<String, (Backoff, Vec<v1::AuthConfig>)>,
     /// Ended containers that `restarts` already takes into account.
     seen: HashSet<String>,
     /// Why containers do not run, by container name.
     waiting: HashMap<String, (String, String)>,
-    has_warned: bool,
     /// The probes of running containers, by container ID.
     monitors: HashMap<String, Monitor>,
     /// Containers whose hook for their end was already run.
@@ -143,7 +142,6 @@ impl Worker {
             pulls: HashMap::new(),
             seen: HashSet::new(),
             waiting: HashMap::new(),
-            has_warned: false,
             monitors: HashMap::new(),
             ending: Mutex::default(),
         }
@@ -286,16 +284,6 @@ impl Worker {
             self.stop(None).await?;
             return Ok(Next::Wait(None));
         }
-        if !self.has_warned {
-            self.has_warned = true;
-            let features = spec::unsupported(&pod);
-            if !features.is_empty() {
-                let message = format!("Not supported yet and ignored: {}", features.join(", "));
-                self.event(&pod, EventKind::Warning, "Unsupported", message)
-                    .await;
-            }
-        }
-
         let client = &self.node.client;
         let observed = client.observe(&self.identity.uid).await?;
         self.count_exits(&observed);
@@ -665,10 +653,11 @@ impl Worker {
         }
 
         let now = OffsetDateTime::now_utc();
-        let next = self
-            .pulls
-            .get(&image)
-            .and_then(|backoff| backoff.waits_until(now));
+        let objects = self.objects(pod).await?;
+        let (logins, missing) = credentials::find(pod, &objects, &image);
+        // Waiting makes no sense if somebody fixed the credentials.
+        let failed = self.pulls.get(&image).filter(|(_, used)| *used == logins);
+        let next = failed.and_then(|(backoff, _)| backoff.waits_until(now));
         if let Some(time) = next {
             let message = format!("Back-off pulling image {image:?}");
             if !self.is_waiting(&container_name, "ImagePullBackOff") {
@@ -678,12 +667,21 @@ impl Worker {
             }
             return Ok(Err(Some(time)));
         }
+        if !missing.is_empty() {
+            let message = format!(
+                "Unable to retrieve some image pull secrets ({}); attempting to pull the image may \
+                 not succeed.",
+                missing.join(", ")
+            );
+            let reason = "FailedToRetrieveImagePullSecret";
+            self.event(pod, EventKind::Warning, reason, message).await;
+        }
         let message = format!("Pulling image {image:?}");
         self.event(pod, EventKind::Normal, "Pulling", message).await;
         let start = OffsetDateTime::now_utc();
         // Nobody needs the image if the Pod is deleted in the meantime.
         let result = tokio::select! {
-            result = client.pull(&image) => result,
+            result = client.pull(&image, &logins) => result,
             () = self.wait_for_deletion() => return Ok(Err(None)),
         };
         let now = OffsetDateTime::now_utc();
@@ -701,7 +699,11 @@ impl Worker {
                 self.event(pod, EventKind::Warning, "Failed", message.clone())
                     .await;
                 self.wait(&container_name, "ErrImagePull", &message);
-                let backoff = self.pulls.entry(image).or_default();
+                let (backoff, used) = self.pulls.entry(image).or_default();
+                if *used != logins {
+                    *backoff = Backoff::default();
+                    *used = logins;
+                }
                 backoff.fail(now);
                 Ok(Err(backoff.waits_until(now)))
             }

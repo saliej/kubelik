@@ -316,14 +316,24 @@ impl Client {
         Ok(response.into_inner().image)
     }
 
-    /// Download an image. This can take a long time.
-    pub(super) async fn pull(&self, image: &str) -> Result<(), Status> {
-        let request = Request::new(v1::PullImageRequest {
-            image: image_spec(image),
-            ..Default::default()
-        });
-        self.images.clone().pull_image(request).await?;
-        Ok(())
+    /// Download an image with the first credentials that work. This can take a long time.
+    pub(super) async fn pull(&self, image: &str, logins: &[v1::AuthConfig]) -> Result<(), Status> {
+        let mut result = Err(Status::internal("no attempt"));
+        let attempts = logins.iter().cloned().map(Some);
+        // Without credentials, the registry can still allow the download.
+        let anonymous = logins.is_empty().then_some(None);
+        for auth in attempts.chain(anonymous) {
+            let request = Request::new(v1::PullImageRequest {
+                image: image_spec(image),
+                auth,
+                ..Default::default()
+            });
+            result = self.images.clone().pull_image(request).await.map(drop);
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 
     pub(super) async fn events(

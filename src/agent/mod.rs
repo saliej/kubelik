@@ -2,6 +2,7 @@
 
 mod access;
 mod containerd;
+mod credentials;
 mod cri;
 mod logs;
 pub mod namespace;

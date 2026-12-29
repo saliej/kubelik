@@ -27,7 +27,8 @@ large program with many features that a personal machine does not need. Konex su
 - **Network.** Pods are connected to the bridge `knx0` with addresses from 10.42.0.0/24. Outgoing
   connections use the address of the host. The nftables table `konex` lets Pods reach each other
   through host ports.
-- **Images.** containerd downloads images. The agent also imports the archives (`*.tar`) in
+- **Images.** containerd downloads images, with the credentials in `imagePullSecrets` that match the
+  registry. After a failure, changed credentials are tried at once. The agent also imports the archives (`*.tar`) in
   `$dataDir/images/` when it starts, for machines without a network.
 - **Security.** Containers use the default seccomp profile of containerd unless the Pod says otherwise.
   Upstream does not use a profile by default.
@@ -35,7 +36,8 @@ large program with many features that a personal machine does not need. Konex su
 ## Limitations
 
 - Pods need a binary that contains the runtime. Development builds only provide the API.
-- Image pull secrets are ignored. The Pod gets a warning event with the reason `Unsupported`.
+- An image that is already on the node can be used by Pods without credentials for its registry,
+  unless they use the pull policy `Always`.
 - Containers do not start if they use volumes other than `emptyDir`, `hostPath`, and those in
   [ADR 0014](0014-configmaps-and-secrets.md), which also describes the limits of `subPath`.
 - Pods use the DNS servers of the host. There is no cluster DNS.
