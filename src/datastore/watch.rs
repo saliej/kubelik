@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rusqlite::params;
+use serde_json::Value;
 
 use super::store::{current_revision, read_object};
 use super::{Object, Revision, Selector, Store, StoreError};
@@ -39,6 +40,8 @@ impl EventType {
 pub struct Event {
     pub event_type: EventType,
     pub object: Object,
+    /// The document before the change. Missing for new objects.
+    pub previous: Option<Value>,
 }
 
 /// Ordered stream of matching changes, without gaps or duplicates.
@@ -95,6 +98,11 @@ impl Watch {
         }
     }
 
+    /// Once [`next`](Self::next) returned `None`, everything up to this revision was handled.
+    pub fn position(&self) -> Revision {
+        self.position
+    }
+
     /// Read the next batch and advance the position.
     fn fill(&mut self) -> Result<(), StoreError> {
         // The connection stays locked, so all three reads see the same state.
@@ -111,7 +119,8 @@ impl Watch {
         let head = current_revision(&connection)?;
         let events = connection
             .prepare_cached(
-                "SELECT api_group, resource, namespace, name, revision, value, type FROM events
+                "SELECT api_group, resource, namespace, name, revision, value, type, previous
+                 FROM events
                  WHERE revision > ?1 AND api_group = ?2 AND resource = ?3
                    AND (?4 IS NULL OR namespace = ?4)
                  ORDER BY revision LIMIT ?5",
@@ -131,6 +140,10 @@ impl Watch {
                             rusqlite::Error::InvalidColumnType(6, name, rusqlite::types::Type::Text)
                         })?,
                         object: read_object(row)?,
+                        previous: row
+                            .get::<_, Option<String>>(7)?
+                            .map(|text| serde_json::from_str(&text))
+                            .transpose()?,
                     })
                 },
             )?

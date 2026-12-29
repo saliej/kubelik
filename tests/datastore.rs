@@ -170,16 +170,18 @@ fn a_watch_continues_from_a_list_and_filters_other_objects() {
             event.event_type,
             event.object.revision,
             event.object.value["v"].clone(),
+            event.previous.map(|previous| previous["v"].clone()),
         ));
     }
     assert_eq!(
         events,
         [
-            (EventType::Added, 2, json!(1)),
-            (EventType::Modified, 4, json!(2)),
-            (EventType::Deleted, 5, json!(2)),
+            (EventType::Added, 2, json!(1), None),
+            (EventType::Modified, 4, json!(2), Some(json!(1))),
+            (EventType::Deleted, 5, json!(2), Some(json!(2))),
         ]
     );
+    assert_eq!(watch.position(), 5);
 }
 
 #[test]
@@ -345,6 +347,31 @@ fn foreign_and_newer_files_are_rejected_unchanged() {
         Store::open(&fixture.database()),
         Err(StoreError::UnsupportedSchema { found: 99, .. })
     ));
+}
+
+#[test]
+fn a_version_1_datastore_is_upgraded() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let object = store
+        .create(&pod("a", "web"), json!({"v": 1}))
+        .expect("create");
+    drop(store);
+    rusqlite::Connection::open(fixture.database())
+        .expect("open")
+        .execute_batch("ALTER TABLE events DROP COLUMN previous; PRAGMA user_version = 1;")
+        .expect("downgrade");
+
+    let store = fixture.open();
+    assert_eq!(store.get(&object.key).expect("get"), Some(object.clone()));
+    store
+        .update(&object.key, 1, json!({"v": 2}))
+        .expect("update");
+    let mut watch = store.watch(pods(None), 0).expect("watch");
+    let previous: Vec<_> = std::iter::from_fn(|| watch.next(NOW).expect("read watch"))
+        .map(|event| event.previous)
+        .collect();
+    assert_eq!(previous, [None, Some(json!({"v": 1}))]);
 }
 
 /// Overwrite everything after the first page, which holds the header.

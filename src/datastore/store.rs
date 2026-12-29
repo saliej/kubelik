@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, params};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use super::snapshot;
 use super::watch::{EventType, Watch};
@@ -13,9 +14,11 @@ use super::{Revision, StoreError};
 
 /// Marks the file as a Konex datastore ("KNEX").
 const APPLICATION_ID: i64 = 0x4b4e_4558;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-const SCHEMA: &str = "
+/// Entry N upgrades schema version N to N + 1. Released entries must never change.
+const MIGRATIONS: [&str; 2] = [
+    "
     CREATE TABLE state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         revision INTEGER NOT NULL,
@@ -42,7 +45,11 @@ const SCHEMA: &str = "
         name TEXT NOT NULL,
         value TEXT NOT NULL
     ) STRICT;
-";
+    ",
+    // The document before the change, so that watches can tell when an object starts or stops
+    // matching a selector. It is NULL for new objects and for events of version 1.
+    "ALTER TABLE events ADD COLUMN previous TEXT;",
+];
 
 /// Identifies one object. The core API group and the namespace of cluster-scoped objects are
 /// empty strings.
@@ -125,6 +132,8 @@ pub(super) struct Inner {
     /// Latest committed revision, for waking watches.
     head: Mutex<Revision>,
     changed: Condvar,
+    /// The same revision, for async code.
+    revisions: watch::Sender<Revision>,
     /// Held for the lifetime of the store so that no other process opens it.
     _lock: File,
 }
@@ -159,6 +168,7 @@ impl Store {
                 connection: Mutex::new(connection),
                 head: Mutex::new(head),
                 changed: Condvar::new(),
+                revisions: watch::Sender::new(head),
                 _lock: lock,
             }),
         })
@@ -167,6 +177,11 @@ impl Store {
     /// Latest committed revision. Zero means that nothing was ever written.
     pub fn revision(&self) -> Revision {
         *guard(&self.inner.head)
+    }
+
+    /// Follow the latest revision from async code.
+    pub fn revisions(&self) -> watch::Receiver<Revision> {
+        self.inner.revisions.subscribe()
     }
 
     /// Store a new object. Fails if the key exists.
@@ -188,7 +203,7 @@ impl Store {
                     revision,
                     value.to_string()
                 ])?;
-            record(transaction, EventType::Added, key, revision, &value)?;
+            record(transaction, EventType::Added, key, revision, &value, None)?;
             Ok(Object {
                 key: key.clone(),
                 revision,
@@ -207,7 +222,7 @@ impl Store {
         value: Value,
     ) -> Result<Object, StoreError> {
         self.write(|transaction, revision| {
-            find_at(transaction, key, Some(expected))?;
+            let previous = find_at(transaction, key, Some(expected))?;
             transaction
                 .prepare_cached(
                     "UPDATE objects SET revision = ?5, value = ?6
@@ -221,7 +236,15 @@ impl Store {
                     revision,
                     value.to_string()
                 ])?;
-            record(transaction, EventType::Modified, key, revision, &value)?;
+            let previous = Some(&previous.value);
+            record(
+                transaction,
+                EventType::Modified,
+                key,
+                revision,
+                &value,
+                previous,
+            )?;
             Ok(Object {
                 key: key.clone(),
                 revision,
@@ -252,6 +275,7 @@ impl Store {
                 key,
                 revision,
                 &object.value,
+                Some(&object.value),
             )?;
             Ok(Object { revision, ..object })
         })
@@ -343,6 +367,7 @@ impl Store {
         // Updated while the connection is still locked, so the head never moves backwards.
         *guard(&self.inner.head) = revision;
         self.inner.changed.notify_all();
+        self.inner.revisions.send_replace(revision);
         Ok(result)
     }
 }
@@ -409,11 +434,13 @@ fn record(
     key: &ResourceKey,
     revision: Revision,
     value: &Value,
+    previous: Option<&Value>,
 ) -> Result<(), StoreError> {
     transaction
         .prepare_cached(
-            "INSERT INTO events (revision, type, api_group, resource, namespace, name, value)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO events
+                 (revision, type, api_group, resource, namespace, name, value, previous)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?
         .execute(params![
             revision,
@@ -422,7 +449,8 @@ fn record(
             key.resource,
             key.namespace,
             key.name,
-            value.to_string()
+            value.to_string(),
+            previous.map(Value::to_string)
         ])?;
     Ok(())
 }
@@ -470,9 +498,12 @@ fn initialize(connection: &mut Connection, path: &Path) -> Result<(), StoreError
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     // The file can also be empty because an earlier first start was interrupted.
-    if schema_version(connection)? == 0 {
+    let version = schema_version(connection)?;
+    if version < SCHEMA_VERSION {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        transaction.execute_batch(SCHEMA)?;
+        for migration in &MIGRATIONS[version as usize..] {
+            transaction.execute_batch(migration)?;
+        }
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
@@ -484,7 +515,7 @@ fn schema_version(connection: &Connection) -> Result<i64, StoreError> {
     Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-/// Reject files that belong to another application or to another schema version.
+/// Reject files that belong to another application or to a newer schema version.
 fn check_header(connection: &Connection, path: &Path) -> Result<(), StoreError> {
     let application_id: i64 =
         connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -498,7 +529,7 @@ fn check_header(connection: &Connection, path: &Path) -> Result<(), StoreError> 
     if application_id != APPLICATION_ID {
         return Err(StoreError::NotADatastore(path.to_path_buf()));
     }
-    if found != SCHEMA_VERSION {
+    if !(1..=SCHEMA_VERSION).contains(&found) {
         return Err(StoreError::UnsupportedSchema {
             path: path.to_path_buf(),
             found,

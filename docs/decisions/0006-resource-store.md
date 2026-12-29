@@ -19,6 +19,7 @@ documents. This decision records how the store in `src/datastore/` works.
 - **Watches.** Each write is also recorded in an event log. Watches read from that log, so they
   have no gaps and slow readers need no buffers. Compaction removes old events; a watch that falls
   behind gets an error that maps to `410 Gone`, and the client lists again.
+- **Schema changes.** Older datastores are upgraded when opened. Newer ones are refused.
 - **Durability.** SQLite runs in WAL mode with `synchronous=FULL`, which syncs every commit.
 - **Ownership.** One process owns the datastore through a lock file. Files are created with mode
   `0600`, and the directory with `0700` if the store creates it.
@@ -36,8 +37,8 @@ documents. This decision records how the store in `src/datastore/` works.
   architectures.
 - All calls block and share one connection. The API server must run them on blocking threads. A
   separate read connection can be added if measurements show a need.
-- Every document is stored a second time in the event log until compaction. Nothing compacts
-  automatically yet; the server must do so.
+- The event log holds each changed document before and after the change until compaction, which the
+  server does regularly.
 - SQLite's integrity check finds structural damage, but not every changed byte inside a document,
   because SQLite pages have no checksums.
 - Nothing deletes `.replaced-N` files yet.
