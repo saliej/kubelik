@@ -48,7 +48,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - **D4 — Networking defaults.** CNI configuration managed by the agent, nftables-based service proxy, CoreDNS, Traefik ingress, and a ServiceLB implementation. NetworkPolicy support depends on the chosen CNI and is decided in Phase 3. eBPF is deferred.
 - **D5 — Single binary, supervised components.** `knx server` and `knx agent` run under one supervisor; components are tokio tasks or child processes, and containerd/runc are child processes. State lives under `dataDir`. The `knx` CLI owns bootstrap and lifecycle commands.
 - **D6 — JSON configuration with explicit provenance.** Config files are JSON (`schemaVersion` 1), selected through `--config`, `KNX_CONFIG`, or `$XDG_CONFIG_HOME/konex/config.json`; no implicit `/etc` lookup. Precedence: flags > `KNX_*` environment > file > profile defaults > built-in defaults. Semantic validation applies to the effective configuration; structural/type errors are always rejected. `knx config show --sources` reports the origin of every value. Details in [configuration.md](configuration.md) and ADR 0003.
-- **D7 — Compatibility baseline.** Pin the latest stable upstream Kubernetes release at Phase 1 start (recorded in an ADR), track the previous minor (N-1), and run the Kubernetes conformance suite on single-node configurations. Prioritize the APIs needed for the v1 feature set; publish gaps.
+- **D7 — Compatibility baseline.** Pin the newest stable Kubernetes minor supported by a published `k8s-openapi` release (Kubernetes 1.37 with `k8s-openapi` 0.29.0, see ADR 0004), track the previous minor (N-1), and run the Kubernetes conformance suite on single-node configurations. Prioritize the APIs needed for the v1 feature set; publish gaps.
 - **D8 — Packaging and trust.** Release artifacts are static Rust binaries for linux/amd64 and linux/arm64, with a checksummed/signed installer and an optional systemd unit. No unverified `curl | sh` default. Tokens and private keys are stored `0600`.
 - **D9 — Ownership visibility.** Everything Konex manages is labeled `app.kubernetes.io/managed-by=konex`. System add-ons are visible as managed, and user edits that would be reverted appear as drift in `knx status` rather than being silently overwritten.
 
@@ -79,7 +79,8 @@ konex/
 │   └── decisions/
 │       ├── 0001-implement-in-rust.md
 │       ├── 0002-cli-name-knx.md
-│       └── 0003-json-configuration.md
+│       ├── 0003-json-configuration.md
+│       └── 0004-kubernetes-api-baseline.md
 └── .github/workflows/ci.yml
 ```
 
@@ -304,7 +305,7 @@ host-dependent discovery) are disallowed.
 - **Host OS:** systemd-based distributions (Ubuntu 22.04+, Debian 12+, current Fedora, others
   validated in the CI VM matrix).
 - **Bundled runtime payload:** containerd 2.x (pin in ADR), runc, CNI plugins.
-- **Kubernetes compatibility:** latest stable upstream baseline at Phase 1, N-1 tracked;
+- **Kubernetes compatibility:** 1.37 baseline (ADR 0004), N-1 tracked;
   priority APIs for the v1 feature set; `kubectl`, Helm, CRDs, admission webhooks. Cloud-provider
   APIs and Windows are out of scope.
 - **Configuration:** JSON schema version 1; CLI `knx`; environment prefix `KNX_`; user config at
@@ -314,7 +315,7 @@ host-dependent discovery) are disallowed.
 
 ## 10. Open questions
 
-- Exact Kubernetes baseline version, `k8s-openapi` pin, and v1 API feature subset.
+- v1 API feature subset beyond the Phase 1 subset in ADR 0004.
 - CNI choice (Flannel versus a simpler single-node default) and NetworkPolicy commitment.
 - Multi-node support: v0.1 or a later minor?
 - Helm rendering: bundled Helm CLI versus a Rust chart renderer.

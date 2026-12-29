@@ -21,7 +21,8 @@ All Konex-owned code is implemented in Rust:
 - Add-on management, lifecycle commands, diagnostics, and upgrade logic.
 
 Resources schemas are taken from the `k8s-openapi` crate (pinned baseline) instead of being
-hand-modeled, so JSON field names, defaults, and validation stay aligned with upstream.
+hand-modeled, so JSON field names and types stay aligned with upstream. The crate does not
+provide defaulting or validation; Konex implements both (see ADR 0004).
 
 Runtime dependencies that are external programs remain bundled binaries: containerd, runc,
 CNI plugins, and (if a Rust Helm renderer is not viable) the Helm CLI. These are executed as
@@ -48,6 +49,6 @@ child processes; no Go Kubernetes control-plane binaries are embedded.
 
 ## Follow-ups
 
-- Pin the Kubernetes API baseline and `k8s-openapi` version in Phase 1 (new ADR).
+- Pin the Kubernetes API baseline and `k8s-openapi` version (done in ADR 0004).
 - Stand up the Kubernetes conformance harness as soon as the API server serves its first
   resource.
