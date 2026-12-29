@@ -96,6 +96,9 @@ pub(super) fn create(
 ) -> Result<(), ApiError> {
     let scope = scope_of(&PODS, owner);
     let result = pass.registry.create(&scope, pod, FieldValidation::Ignore);
+    if matches!(&result, Err(error) if error.is_namespace_terminating()) {
+        return result.map(drop);
+    }
     let (kind, reason, message) = match &result {
         Ok(written) => {
             let message = format!("Created pod: {}", name(&written.object));

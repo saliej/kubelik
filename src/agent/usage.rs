@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 use tokio::time::{MissedTickBehavior, interval};
-use tracing::debug;
+use tracing::warn;
 
 use super::cri::Client;
+use crate::telemetry::Telemetry;
 use crate::usage::{Counter, Meter, Reading};
 
 /// The same as in the metrics server.
@@ -18,7 +19,12 @@ const INTERVAL: Duration = Duration::from_secs(15);
 const TICK: u64 = 10_000_000;
 
 /// Read all counters regularly.
-pub(super) async fn measure(client: Client, meter: Arc<Meter>) -> Infallible {
+pub(super) async fn measure(
+    client: Client,
+    meter: Arc<Meter>,
+    telemetry: Arc<Telemetry>,
+) -> Infallible {
+    let mut works = true;
     let mut ticks = interval(INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -28,8 +34,17 @@ pub(super) async fn measure(client: Client, meter: Arc<Meter>) -> Infallible {
                 let now = OffsetDateTime::now_utc();
                 let node = read_node(now);
                 meter.record(now, Reading { node, containers });
+                works = true;
+                telemetry.report("metrics", Ok(()));
             }
-            Err(status) => debug!("cannot measure containers: {status}"),
+            Err(status) => {
+                let message = format!("cannot measure containers: {}", status.message());
+                if works {
+                    warn!("{message}");
+                }
+                works = false;
+                telemetry.report("metrics", Err(message));
+            }
         }
     }
 }

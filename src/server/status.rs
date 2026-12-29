@@ -84,10 +84,17 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
         }
     };
     let size = state.registry.store().size()?;
-    let datastore = Component {
-        name: "datastore",
-        state: State::Ok,
-        message: format!("{} KiB", size / 1024),
+    let datastore = match state.registry.store().write_error() {
+        Some(message) => Component {
+            name: "datastore",
+            state: State::Failed,
+            message: format!("the last change failed: {message}"),
+        },
+        None => Component {
+            name: "datastore",
+            state: State::Ok,
+            message: format!("{} KiB", size / 1024),
+        },
     };
     let mut components = vec![datastore, reported("controllers")];
     if state.access.is_none() {
@@ -105,20 +112,13 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
     let (nodes, _) = state.registry.list(&nodes, &Filter::default())?;
     components.push(describe_node(nodes.first()));
     components.push(reported("network"));
+    let mut metrics = reported("metrics");
     let is_measured = state.meter.latest(OffsetDateTime::now_utc()).is_some();
-    components.push(Component {
-        name: "metrics",
-        state: if is_measured {
-            State::Ok
-        } else {
-            State::Starting
-        },
-        message: if is_measured {
-            String::new()
-        } else {
-            "there are no measurements yet".to_owned()
-        },
-    });
+    if metrics.state != State::Failed && !is_measured {
+        metrics.state = State::Starting;
+        "there are no measurements yet".clone_into(&mut metrics.message);
+    }
+    components.push(metrics);
     Ok(components)
 }
 

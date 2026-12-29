@@ -24,8 +24,8 @@ describes how requests are handled.
 - **Status.** `status` changes only through the `status` subresource, and nothing else does.
 - **Deletion.** Pods with a node are marked and wait for the agent, which confirms with a grace
   period of zero. Finalizers are respected. A namespace is emptied by the server itself, and an
-  interrupted deletion continues at the next start. Pods go first, because they can need the other
-  objects until they end. The conditions of the namespace say what remains, and a finalizer in
+  interrupted deletion continues at the next start. HelmCharts go first, because Helm needs
+  the objects of its release, then Pods and Jobs, because they can need the other objects until they end. The conditions of the namespace say what remains, and a finalizer in
   `spec.finalizers` keeps the empty namespace. `default` and `kube-system` cannot be deleted.
 - **`scale`.** Deployments, ReplicaSets, and StatefulSets have this subresource.
 - **`status`.** Writes to it can also change labels and annotations, as in upstream.
@@ -37,7 +37,7 @@ describes how requests are handled.
   one. The event log contains what is needed to undo later changes. This is possible until the
   log is compacted, which takes at least five minutes. After that, the client gets the error
   `Expired` with a token that continues with the present state. In the same way,
-  `resourceVersionMatch=Exact` shows an earlier state.
+  `resourceVersionMatch=Exact`, or `limit` together with `resourceVersion`, shows an earlier state.
 - **Watches.** With a selector, an object that starts or stops matching appears as added or deleted.
   The event log contains the previous document for this purpose (ADR 0006).
 - **Dry run.** The request runs completely, including all checks, but the datastore rolls the

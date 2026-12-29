@@ -22,6 +22,9 @@ pub struct Cause {
     pub message: String,
 }
 
+/// The reason for refusals of new objects in a namespace that is being deleted.
+pub(super) const NAMESPACE_TERMINATING: &str = "NamespaceTerminating";
+
 impl Cause {
     pub(super) fn required(field: impl Into<String>, detail: &str) -> Self {
         let separator = if detail.is_empty() { "" } else { ": " };
@@ -140,6 +143,12 @@ impl ApiError {
             resource.qualify(resource.plural)
         );
         error
+    }
+
+    /// Whether an object was refused because its namespace is being deleted.
+    pub(crate) fn is_namespace_terminating(&self) -> bool {
+        let details = self.details.as_ref();
+        details.is_some_and(|details| details["causes"][0]["reason"] == NAMESPACE_TERMINATING)
     }
 
     pub(crate) fn invalid(resource: &Resource, name: &str, causes: Vec<Cause>) -> Self {

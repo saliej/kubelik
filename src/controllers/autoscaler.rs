@@ -18,6 +18,8 @@ use crate::usage::{Measurement, Meter};
 const COMPONENT: &str = "horizontal-pod-autoscaler";
 /// As often as there are new measurements.
 const INTERVAL: Duration = Duration::seconds(15);
+/// Evaluations are never this late while the server works.
+const MAX_PAUSE: Duration = Duration::minutes(1);
 /// Smaller differences to the target are ignored, unless an object has its own value.
 const TOLERANCE: f64 = 0.1;
 /// The CPU time that Pods need while they start says nothing about later.
@@ -37,6 +39,14 @@ struct History {
     /// How many Pods were added and removed.
     added: Changes,
     removed: Changes,
+}
+
+impl History {
+    /// Whether the clock changed or the machine was suspended. Then the times say nothing about
+    /// the present, so that everything starts again.
+    fn is_outdated(&self, now: OffsetDateTime) -> bool {
+        self.next > now + INTERVAL || self.next + MAX_PAUSE < now
+    }
 }
 
 /// The memory of the autoscaler. It starts again with the server, as upstream.
@@ -79,7 +89,11 @@ pub(super) fn reconcile(pass: &mut Pass, state: &Autoscaling) -> Result<(), ApiE
         .filter(|autoscaler| {
             let generation = number(autoscaler, &["metadata", "generation"]);
             match history.get(uid(autoscaler)) {
-                Some(own) if own.next > pass.now && own.generation == generation => {
+                Some(own)
+                    if own.next > pass.now
+                        && !own.is_outdated(pass.now)
+                        && own.generation == generation =>
+                {
                     pass.wake_at(own.next);
                     false
                 }
@@ -100,6 +114,11 @@ pub(super) fn reconcile(pass: &mut Pass, state: &Autoscaling) -> Result<(), ApiE
         })
         .collect();
     for autoscaler in due {
+        if let Some(own) = history.get(uid(autoscaler))
+            && own.is_outdated(pass.now)
+        {
+            history.remove(uid(autoscaler));
+        }
         let own = history
             .entry(uid(autoscaler).to_owned())
             .or_insert_with(|| History {
@@ -556,6 +575,9 @@ fn evaluate_metric(
         return Ok((wanted, value));
     }
     // Assume that unknown Pods would weaken the change.
+    let missing = missing
+        .into_iter()
+        .filter(|_| (ratio - 1.0).abs() > f64::EPSILON);
     for id in missing {
         let assumed = match requests.get(id) {
             _ if ratio > 1.0 => 0.0,

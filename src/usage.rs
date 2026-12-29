@@ -67,17 +67,21 @@ impl Meter {
     pub fn record(&self, now: OffsetDateTime, reading: Reading) {
         let mut previous = self.previous.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((before, old)) = &*previous {
-            let measurement = compare(old, &reading, now, now - *before);
+            let window = now - *before;
+            // The time also passes while the machine sleeps, but nothing runs then.
+            let measurement =
+                (window <= MAX_AGE).then(|| Arc::new(compare(old, &reading, now, window)));
             let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
-            *latest = Some(Arc::new(measurement));
+            *latest = measurement;
         }
         *previous = Some((now, reading));
     }
 
-    /// The last reading.
-    pub(crate) fn reading(&self) -> Option<Reading> {
+    /// The last reading, unless it is too old.
+    pub(crate) fn reading(&self, now: OffsetDateTime) -> Option<Reading> {
         let previous = self.previous.lock().unwrap_or_else(PoisonError::into_inner);
-        previous.as_ref().map(|(_, reading)| reading.clone())
+        let (time, reading) = previous.as_ref()?;
+        (now - *time <= MAX_AGE).then(|| reading.clone())
     }
 
     /// The last measurement, unless it is too old.
@@ -180,5 +184,14 @@ mod tests {
         meter.record(later, read(vec![half, new]));
         assert!(meter.latest(later).expect("measurement").pods.is_empty());
         assert!(meter.latest(later + Duration::seconds(91)).is_none());
+
+        // The machine was suspended.
+        let morning = later + Duration::hours(8);
+        let time = 8 * 3600 * SECOND;
+        meter.record(
+            morning,
+            read(vec![container("1", "a", time, 2_000_000_000)]),
+        );
+        assert!(meter.latest(morning).is_none());
     }
 }

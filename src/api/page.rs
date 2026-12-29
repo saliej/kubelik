@@ -15,6 +15,8 @@ pub struct Page {
     limit: Option<usize>,
     /// The state of the list. `None` means the current one.
     pub(super) revision: Option<Revision>,
+    /// The state must not be older than this one.
+    pub(super) oldest: Option<Revision>,
     /// The namespace and the name of the last object of the part before this one.
     pub(super) after: Option<(String, String)>,
 }
@@ -43,6 +45,7 @@ impl Page {
         let mut page = Self {
             limit: usize::try_from(limit).ok().filter(|limit| *limit > 0),
             revision,
+            oldest: None,
             after: None,
         };
         if !token.is_empty() {
@@ -52,6 +55,11 @@ impl Page {
             page.after = Some(after);
         }
         Ok(page)
+    }
+
+    /// Fail if the state is older than a revision that the client has seen.
+    pub fn not_before(self, oldest: Option<Revision>) -> Self {
+        Self { oldest, ..self }
     }
 
     /// Take what belongs to this part from the objects that come after the part before.

@@ -95,7 +95,18 @@ async fn authorize(
         // These last as long as the client wants.
         let is_long = kind.verb == "WATCH" || LONG.contains(&kind.subresource);
         let duration = (!is_long).then(|| start.elapsed());
-        telemetry.count_request(kind.clone(), response.status().as_u16(), duration);
+        let status = response.status();
+        // Anybody can send these, so that they must not need memory.
+        if status == StatusCode::UNAUTHORIZED {
+            telemetry.count_request(RequestKind::default(), status.as_u16(), None);
+            return;
+        }
+        // Programs behind a proxy can answer with any number.
+        let code = match status.canonical_reason() {
+            Some(_) => status.as_u16(),
+            None => status.as_u16() / 100 * 100,
+        };
+        telemetry.count_request(kind.clone(), code, duration);
     };
     // A client certificate takes precedence over a token.
     let mut identity = match bearer_token(&request) {

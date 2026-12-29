@@ -29,6 +29,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use crate::api::document::{items, parse_timestamp, text};
 use crate::config::EffectiveConfig;
 use crate::server::STATUS_PATH;
+use crate::yaml;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
@@ -103,9 +104,17 @@ pub fn status(config: &EffectiveConfig) -> Result<Value, ClientError> {
 }
 
 fn read_access(path: &Path) -> Result<Access, Failure> {
-    let config: Value = serde_json::from_slice(&fs::read(path)?)?;
-    let cluster = &config["clusters"][0]["cluster"];
-    let user = &config["users"][0]["user"];
+    // kubectl writes YAML when it changes something.
+    let config = yaml::parse(&fs::read_to_string(path)?)?;
+    let find = |list: &str, name: &Value| {
+        let mut entries = items(&config[list]).iter();
+        entries.find(|entry| entry["name"] == *name).cloned()
+    };
+    let context = find("contexts", &config["current-context"]).ok_or("it has no context")?;
+    let context = &context["context"];
+    let cluster = find("clusters", &context["cluster"]).ok_or("it has no cluster")?;
+    let user = find("users", &context["user"]).ok_or("it has no user")?;
+    let (cluster, user) = (&cluster["cluster"], &user["user"]);
     let decode = |value: &Value| STANDARD.decode(value.as_str().unwrap_or_default());
     let mut roots = RootCertStore::empty();
     let authority = decode(&cluster["certificate-authority-data"])?;

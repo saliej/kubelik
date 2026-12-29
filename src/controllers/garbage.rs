@@ -165,7 +165,11 @@ fn finalize(
         if orphan || has_other_owner(pass, dependent, object)? {
             let others = owners(dependent).iter();
             let others: Vec<_> = others.filter(|owner| owner["uid"] != uid(object)).collect();
-            let patch = json!({"metadata": {"ownerReferences": others}});
+            // Fails if somebody else changed the list.
+            let patch = json!({"metadata": {
+                "ownerReferences": others,
+                "resourceVersion": dependent["metadata"]["resourceVersion"],
+            }});
             pass.patch(dependent_resource, dependent, Part::Main, patch)?;
         } else {
             // Objects that own each other would wait for each other forever.
@@ -181,7 +185,10 @@ fn finalize(
         let others: Vec<_> = finalizers
             .filter(|entry| *entry != ORPHAN_FINALIZER && *entry != FOREGROUND_FINALIZER)
             .collect();
-        let patch = json!({"metadata": {"finalizers": others}});
+        let patch = json!({"metadata": {
+            "finalizers": others,
+            "resourceVersion": object["metadata"]["resourceVersion"],
+        }});
         pass.patch(resource, object, Part::Main, patch)?;
     }
     Ok(())

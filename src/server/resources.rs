@@ -14,7 +14,7 @@ use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{json, protobuf, proxy, reviews, streams, usage, watch, yaml};
+use super::{json, protobuf, proxy, reviews, streams, usage, watch};
 use crate::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, Page, Part, PatchType,
     Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
@@ -22,6 +22,7 @@ use crate::api::{
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
 use crate::datastore::Revision;
+use crate::yaml;
 
 type Parameters = HashMap<String, String>;
 
@@ -396,10 +397,16 @@ fn page(parameters: &Parameters) -> Result<Page, ApiError> {
             "specifying resource version is not allowed when using continue",
         ));
     }
+    let mut oldest = None;
+    let is_limited = !["", "0"].contains(&get("limit"));
     let revision = match (get("resourceVersionMatch"), revision) {
-        // The current state is never older.
-        ("" | "NotOlderThan", _) => None,
         ("Exact", Some(revision)) => Some(revision),
+        // This is how it was before the other parameter existed.
+        ("", Some(revision)) if is_limited => Some(revision),
+        ("" | "NotOlderThan", revision) => {
+            oldest = revision;
+            None
+        }
         ("Exact", None) => {
             return Err(ApiError::bad_request(
                 "resourceVersionMatch=Exact needs a resourceVersion other than 0",
@@ -411,7 +418,8 @@ fn page(parameters: &Parameters) -> Result<Page, ApiError> {
             )));
         }
     };
-    Page::new(get("limit"), token, revision)
+    let page = Page::new(get("limit"), token, revision)?;
+    Ok(page.not_before(oldest))
 }
 
 fn list_response(resource: &Resource, format: Format, list: Listed) -> Response {

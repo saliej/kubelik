@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 pub(crate) const BUCKETS: [f64; 8] = [0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 5.0, 30.0];
 
 /// A type of request. The values must come from small sets, because every combination uses memory.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct RequestKind {
     pub(crate) verb: &'static str,
     pub(crate) group: &'static str,

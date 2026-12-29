@@ -4,7 +4,7 @@ use std::thread;
 
 use konex::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, PODS, Page, Part, PatchType,
-    RESOURCES, Registry, Resource, RowObject, Scope, table,
+    Propagation, RESOURCES, Registry, Resource, RowObject, Scope, table,
 };
 use konex::datastore::{ResourceKey, Store};
 use serde_json::{Value, json};
@@ -680,6 +680,187 @@ fn pods_leave_a_namespace_before_other_objects() {
 }
 
 #[test]
+fn jobs_and_charts_leave_a_namespace_before_what_they_need() {
+    let fixture = Fixture::new();
+    fixture.create(&namespaces(), json!({"metadata": {"name": "demo"}}));
+    let held = |mut document: Value| {
+        document["metadata"]["name"] = "held".into();
+        document["metadata"]["finalizers"] = json!(["example.com/wait"]);
+        document
+    };
+    let chart = held(json!({"spec": {"chart": "oci://example.com/web"}}));
+    let charts = Scope {
+        resource: Resource::find("helm.konex.dev", "helmcharts").expect("type"),
+        namespace: Some("demo".to_owned()),
+    };
+    let jobs = Scope {
+        resource: Resource::find("batch", "jobs").expect("type"),
+        ..charts.clone()
+    };
+    let secrets = scope("secrets", Some("demo"));
+    fixture.create(&charts, chart);
+    fixture.create(
+        &jobs,
+        held(json!({"spec": {"template": {"spec": {
+            "restartPolicy": "Never", "containers": [{"name": "a", "image": "a"}],
+        }}}})),
+    );
+    fixture.create(&pods("demo"), held(pod("held")));
+    fixture.create(&secrets, json!({"metadata": {"name": "release"}}));
+    let is_leaving = |scope: &Scope| {
+        let object = fixture.registry.get(scope, "held").expect("get");
+        object["metadata"]["deletionTimestamp"].is_string()
+    };
+    let release = |scope: &Scope| {
+        let patch = json!({"metadata": {"finalizers": null}});
+        fixture.merge(scope, "held", &patch).expect("release");
+    };
+    let options = DeleteOptions::default();
+    let delete = fixture.registry.delete(&namespaces(), "demo", &options);
+    delete.expect("delete");
+    assert!(is_leaving(&charts) && !is_leaving(&jobs) && !is_leaving(&pods("demo")));
+    release(&charts);
+    // Jobs let their Pods go when they are deleted themselves.
+    assert!(is_leaving(&jobs) && is_leaving(&pods("demo")));
+    assert!(fixture.exists(&secrets, "release"));
+    release(&jobs);
+    release(&pods("demo"));
+    assert!(!fixture.exists(&namespaces(), "demo"));
+}
+
+#[test]
+fn a_later_policy_replaces_finalizers_for_dependents() {
+    let fixture = Fixture::new();
+    let configs = scope("configmaps", Some("default"));
+    let finalizers = json!(["orphan", "example.com/wait"]);
+    let config = json!({"metadata": {"name": "a", "finalizers": finalizers}});
+    fixture.create(&configs, config);
+    let options = DeleteOptions {
+        propagation: Propagation::Foreground,
+        ..DeleteOptions::default()
+    };
+    let deleted = fixture.registry.delete(&configs, "a", &options);
+    let Ok(Deleted::Terminating(config)) = deleted else {
+        panic!("{deleted:?}");
+    };
+    let expected = json!(["example.com/wait", "foregroundDeletion"]);
+    assert_eq!(config["metadata"]["finalizers"], expected);
+}
+
+#[test]
+fn null_in_an_apply_does_not_take_fields_from_others() {
+    let fixture = Fixture::new();
+    let scope = Scope {
+        resource: Resource::find("apps", "deployments").expect("type"),
+        namespace: Some("default".to_owned()),
+    };
+    let apply = |document: &Value, force: bool| {
+        let registry = fixture.registry.for_manager("helm");
+        let (kind, validation) = (PatchType::Apply { force }, FieldValidation::Strict);
+        let result = registry.patch(&scope, "web", Part::Main, kind, document, validation);
+        result.map(|written| written.object)
+    };
+    let mut document = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "web"},
+        "spec": {
+            "selector": {"matchLabels": {"app": "web"}},
+            "template": {
+                "metadata": {"labels": {"app": "web"}},
+                "spec": {"containers": [{"name": "a", "image": "a", "resources": null}]},
+            },
+        },
+    });
+    let first = apply(&document, false).expect("apply");
+    assert_eq!(apply(&document, false).expect("repeat"), first);
+    let other = fixture.registry.for_manager("other");
+    let (kind, patch) = (PatchType::Merge, json!({"spec": {"replicas": 5}}));
+    let validation = FieldValidation::Strict;
+    let changed = other.patch(&scope, "web", Part::Main, kind, &patch, validation);
+    changed.expect("patch");
+    document["spec"]["replicas"] = Value::Null;
+    let error = apply(&document, false).expect_err("conflict");
+    assert_eq!(error.code, 409);
+    assert!(
+        error.message.contains(".spec.replicas"),
+        "{}",
+        error.message
+    );
+    let forced = apply(&document, true).expect("apply");
+    assert_eq!(forced["spec"]["replicas"], 1);
+    // Defaults replace the null, and the time of an entry alone is no change.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(apply(&document, false).expect("repeat"), forced);
+}
+
+#[test]
+fn many_owners_do_not_take_long() {
+    let fixture = Fixture::new();
+    let configs = scope("configmaps", Some("default"));
+    fixture.create(&configs, json!({"metadata": {"name": "a"}}));
+    let entries = |operation: &str| {
+        let entries = (0..8000).map(|index| {
+            json!({
+                "manager": format!("m{index}"),
+                "operation": operation,
+                "apiVersion": "v1",
+                "fieldsType": "FieldsV1",
+                "time": "2026-01-01T00:00:00Z",
+                "fieldsV1": {"f:data": {format!("f:k{index}"): {}}},
+            })
+        });
+        entries.collect::<Vec<_>>()
+    };
+    let start = std::time::Instant::now();
+    for operation in ["Update", "Apply"] {
+        let document = json!({
+            "metadata": {"name": "a", "managedFields": entries(operation)},
+            "data": {"a": operation},
+        });
+        fixture
+            .update(&configs, Part::Main, &document)
+            .expect("update");
+    }
+    let config = json!({
+        "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}, "data": {"b": "c"},
+    });
+    let kind = PatchType::Apply { force: true };
+    let validation = FieldValidation::Strict;
+    for _ in 0..2 {
+        let result = fixture
+            .registry
+            .patch(&configs, "a", Part::Main, kind, &config, validation);
+        result.expect("apply");
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(8));
+}
+
+#[test]
+fn large_objects_can_move_to_server_side_applies() {
+    let fixture = Fixture::new();
+    let configs = scope("configmaps", Some("default"));
+    let key = "kubectl.kubernetes.io/last-applied-configuration";
+    let last = json!({"apiVersion": "v1", "kind": "ConfigMap", "data": {"a": "b"}}).to_string();
+    fixture.create(
+        &configs,
+        json!({"metadata": {"name": "a", "annotations": {key: last}}, "data": {"a": "b"}}),
+    );
+    let apply = |size: usize| {
+        let registry = fixture.registry.for_manager("kubectl");
+        let config = json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "a"}, "data": {"a": "x".repeat(size)},
+        });
+        let (kind, validation) = (PatchType::Apply { force: true }, FieldValidation::Strict);
+        let result = registry.patch(&configs, "a", Part::Main, kind, &config, validation);
+        result.expect("apply").object["metadata"]["annotations"][key].clone()
+    };
+    assert!(apply(10).is_string());
+    assert!(apply(300_000).is_null());
+}
+
+#[test]
 fn lists_can_have_several_parts() {
     let fixture = Fixture::new();
     let scope = pods("default");
@@ -691,6 +872,12 @@ fn lists_can_have_several_parts() {
         let page = Page::new("3", token, None).expect("page");
         fixture.registry.list_page(&scope, &filter, &page)
     };
+    let page = Page::new("", "", None).expect("page");
+    let future = page.not_before(Some(fixture.registry.store().revision() + 1));
+    let error = fixture
+        .registry
+        .list_page(&scope, &Filter::default(), &future);
+    assert_eq!(error.expect_err("future").code, 504);
     let names = |list: &Listed| {
         let names = list
             .items

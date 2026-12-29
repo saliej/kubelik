@@ -7,6 +7,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 
 /// Nobody reads more, and answers must not become huge.
 const MAX_FOUND: usize = 100;
+const MAX_PATH: usize = 200;
 
 /// The paths of the fields that occur more than once. Empty if the text is not valid.
 pub(super) fn duplicates(text: &[u8]) -> Vec<String> {
@@ -56,18 +57,20 @@ impl<'de> Visitor<'de> for Search<'_> {
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         let length = self.path.len();
         let mut keys = HashSet::new();
+        let mut reported = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
             if length > 0 {
                 self.path.push('.');
             }
             self.path.push_str(&key);
-            if keys.insert(key) {
+            if !keys.contains(&key) {
+                keys.insert(key);
                 map.next_value_seed(self.part())?;
             } else {
-                if self.found.len() < MAX_FOUND && !self.found.contains(self.path) {
-                    self.found.push(self.path.clone());
-                }
                 map.next_value::<IgnoredAny>()?;
+                if self.found.len() < MAX_FOUND && reported.insert(key) {
+                    self.found.push(self.path.chars().take(MAX_PATH).collect());
+                }
             }
             self.path.truncate(length);
         }
@@ -128,13 +131,19 @@ mod tests {
         assert!(duplicates(br#"{"a": 1, "a": 2"#).is_empty());
     }
 
-    /// `contains` is linear, so the number of reported fields has to have a limit.
     #[test]
     fn many_duplicates_do_not_take_long() {
         let one: Vec<_> = (0..100_000).map(|key| format!("\"{key}\":1")).collect();
         let text = format!("{{{0},{0}}}", one.join(","));
         let start = std::time::Instant::now();
         assert_eq!(duplicates(text.as_bytes()).len(), MAX_FOUND);
+        let several: Vec<_> = (0..99).map(|key| format!("\"{key}\":1")).collect();
+        let last = ",\"98\":1".repeat(100_000);
+        let (long, several) = ("a".repeat(1_000_000), several.join(","));
+        let text = format!("{{\"{long}\":{{{several},{several}{last}}}}}");
+        let found = duplicates(text.as_bytes());
+        assert_eq!(found.len(), 99);
+        assert!(found.iter().all(|path| path.len() <= MAX_PATH));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -44,6 +44,7 @@ use crate::api::{
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
 use crate::datastore::{Revision, StoreError};
+use crate::kubeconfig;
 use crate::telemetry::Telemetry;
 use crate::usage::Meter;
 pub use access::{Access, Session, Streams};
@@ -266,7 +267,10 @@ async fn report_failure(registry: &Arc<Registry>, settings: &Settings, error: &E
 async fn prepare(registry: &Arc<Registry>, settings: &Settings) -> Result<Runtime, Error> {
     let (registry, name) = (registry.clone(), settings.node_name.clone());
     blocking(move || node::register(&registry, &name)).await?;
-    Runtime::prepare(settings).await
+    let runtime = Runtime::prepare(settings).await?;
+    // Otherwise it could answer the first questions instead of the new one.
+    runtime.stop_leftovers().await;
+    Ok(runtime)
 }
 
 /// Manage Pods until something unexpected happens.
@@ -292,8 +296,8 @@ async fn work(
     tasks.spawn(node::keep_alive(registry, client.clone(), name.clone()));
     tasks.spawn(forward_events(client.clone(), events));
     {
-        let meter = settings.meter.clone();
-        tasks.spawn(async move { match usage::measure(client, meter).await {} });
+        let (meter, telemetry) = (settings.meter.clone(), settings.telemetry.clone());
+        tasks.spawn(async move { match usage::measure(client, meter, telemetry).await {} });
     }
     {
         let (node, name) = (node.clone(), name.clone());
@@ -306,9 +310,11 @@ async fn work(
             }
         });
     }
+    runtime.stop_helm();
     let helm = Helm {
         registry: Arc::new(node.registry.for_manager("helm-controller")),
         program: runtime.program("helm"),
+        host: kubeconfig::reachable(settings.address).to_string(),
         directory: runtime.data.join("helm"),
         kubeconfig: settings.data_dir.join("admin.kubeconfig"),
     };

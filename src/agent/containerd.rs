@@ -225,7 +225,7 @@ disable = true
     }
 
     /// Stop a containerd that a crashed server left behind. It would block the new one.
-    async fn stop_leftovers(&self) {
+    pub(super) async fn stop_leftovers(&self) {
         // Earlier versions of the runtime are in other directories next to this one.
         let Some(versions) = self.programs.parent() else {
             return;
@@ -242,6 +242,18 @@ disable = true
             sleep(Duration::from_millis(100)).await;
         }
         warn!("containerd of an earlier server does not stop");
+    }
+
+    /// Stop programs that a crashed server left behind, and forget what they downloaded.
+    pub(super) fn stop_helm(&self) {
+        let versions = self.programs.parent().unwrap_or(&self.programs);
+        for process in processes(versions, "helm") {
+            info!("stopping Helm of an earlier server");
+            let _ = kill_process(process, Signal::KILL);
+        }
+        if let Err(error) = files::remove_tree(&self.data.join("helm")) {
+            warn!("cannot remove the cache of Helm: {error}");
+        }
     }
 
     /// Wait until containerd answers. Returns its name and version.

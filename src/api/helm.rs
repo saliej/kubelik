@@ -6,11 +6,13 @@ use serde_json::{Map, Value};
 
 use super::document::{at, set_default, text};
 use super::error::Cause;
-use super::validation::{at_least_one, is_dns_label};
+use super::validation::is_dns_label;
 
 pub(super) const GROUP: &str = "helm.konex.dev";
 /// Helm itself has this limit for the names of releases.
 const MAX_NAME: usize = 53;
+/// In seconds. A step that hangs also blocks other HelmCharts.
+const MAX_TIMEOUT: i64 = 3600;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,7 +84,11 @@ pub(super) fn set_defaults(chart: &mut Value) {
 fn is_url(text: &str, schemes: &[&str]) -> bool {
     let is_plain = |character: char| character.is_ascii_graphic();
     let rest = schemes.iter().find_map(|scheme| text.strip_prefix(scheme));
-    rest.is_some_and(|rest| !rest.is_empty() && rest.chars().all(is_plain))
+    rest.is_some_and(|rest| {
+        // Everybody who can read the object or the list of processes could read a password.
+        let host = rest.split('/').next().unwrap_or_default();
+        !host.is_empty() && !host.contains('@') && rest.chars().all(is_plain)
+    })
 }
 
 /// The server passes these texts to Helm, which would also accept options and files of the server.
@@ -125,7 +131,13 @@ pub(super) fn validate(chart: &Value, causes: &mut Vec<Cause>) {
         let detail = "must be the name of a namespace";
         check("targetNamespace", is_dns_label(namespace), detail);
     }
-    at_least_one(spec, "timeoutSeconds", "spec", causes);
+    let seconds = spec["timeoutSeconds"].as_i64().unwrap_or(1);
+    let detail = format!("must be between 1 and {MAX_TIMEOUT}");
+    check(
+        "timeoutSeconds",
+        (1..=MAX_TIMEOUT).contains(&seconds),
+        &detail,
+    );
     if text(chart, &["metadata", "name"]).len() > MAX_NAME {
         let detail = format!("must have at most {MAX_NAME} characters");
         let name = &chart["metadata"]["name"];
@@ -160,6 +172,7 @@ mod tests {
             json!({"chart": "web", "repository": repository, "version": ">= 1.2"}),
             json!({"chart": "oci://ghcr.io/example/web", "version": "1.2.3"}),
             json!({"chart": "https://example.com/web.tgz", "targetNamespace": "web"}),
+            json!({"chart": "oci://a/b@sha256:0", "timeoutSeconds": 3600}),
         ] {
             assert!(is_valid(spec.clone()), "{spec}");
         }
@@ -177,6 +190,9 @@ mod tests {
             json!({"chart": "web", "repository": repository, "version": "--devel"}),
             json!({"chart": "oci://a/b", "targetNamespace": "--a"}),
             json!({"chart": "oci://a/b", "timeoutSeconds": 0}),
+            json!({"chart": "oci://a/b", "timeoutSeconds": 3601}),
+            json!({"chart": "oci://user:password@a/b"}),
+            json!({"chart": "web", "repository": "https://user:password@example.com"}),
         ] {
             assert!(!is_valid(spec.clone()), "{spec}");
         }

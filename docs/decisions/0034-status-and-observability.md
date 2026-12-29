@@ -14,13 +14,14 @@ same as numbers. Konex is one process, so that the usual ways to look at each co
   data directory. The server knows more than the files show, for example whether the last pass of the
   controllers succeeded.
 - **Parts report their own result.** The controllers and the network tell a shared record whether their last
-  pass worked. The node uses its condition `Ready`, and the add-ons their Deployments.
+  pass worked. The node uses its condition `Ready`, and the add-ons their Deployments. The datastore counts as
+  failed after a write that the disk refused, until one succeeds.
 - **Drift is a comparison of each object with its definition,** after the same defaults. Fields that the
   server assigns, and additional labels and annotations, do not count. Drift is reported, but it is neither
   an error nor corrected, because ADR 0028 allows changes.
 - **`/metrics` uses the names of upstream** where the same number exists there, including those of the kubelet
   for containers. Labels only have values from fixed lists, whatever clients send, so that nobody can use up
-  the memory with them.
+  the memory with them. Requests without valid credentials are counted together.
 - **Similar events are combined** with the limits of upstream: after 10 events within 10 minutes that only
   differ in their message. The stored events are counted, so that there is no other state.
 - **Log messages can be JSON** (`logFormat`). Text remains the default.

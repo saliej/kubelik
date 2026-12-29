@@ -5,7 +5,7 @@ use time::{Duration, OffsetDateTime};
 use tracing::debug;
 
 use crate::api::document::{at, name, now_timestamp, parse_timestamp, text};
-use crate::api::{ApiError, EVENTS, FieldValidation, Filter, Part, PatchType, Registry, Scope};
+use crate::api::{ApiError, EVENTS, FieldValidation, Part, PatchType, Registry, Scope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventKind {
@@ -65,7 +65,8 @@ fn has_many(
 ) -> Result<bool, ApiError> {
     let start = OffsetDateTime::now_utc() - SIMILAR_WINDOW;
     let uid = at(object, &["metadata", "uid"]);
-    let (events, _) = registry.list(scope, &Filter::default())?;
+    // Their names start with the name of the object.
+    let events = registry.list_prefix(scope, &event_prefix(object))?;
     let similar = events.iter().filter(|event| {
         event["reason"] == reason
             && at(event, &["involvedObject", "uid"]) == uid
@@ -84,11 +85,14 @@ fn identify(object: &Value, component: &str, reason: &str, message: &str) -> (Sc
         namespace: Some(namespace.to_owned()),
     };
     let identity = [text(metadata, &["uid"]), component, reason, message].join("\n");
+    let event_name = format!("{}{:016x}", event_prefix(object), hash(identity.as_bytes()));
+    (scope, event_name)
+}
+
+fn event_prefix(object: &Value) -> String {
     // Names of objects can be longer than the names of events may be.
     let prefix: String = name(object).chars().take(200).collect();
-    let prefix = prefix.trim_end_matches(['.', '-']);
-    let event_name = format!("{prefix}.{:016x}", hash(identity.as_bytes()));
-    (scope, event_name)
+    format!("{}.", prefix.trim_end_matches(['.', '-']))
 }
 
 fn try_record(
@@ -186,6 +190,7 @@ pub(super) fn hash(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Filter;
     use crate::datastore::Store;
 
     #[test]

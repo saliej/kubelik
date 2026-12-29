@@ -1,4 +1,4 @@
-//! Converts YAML to JSON, for the bodies of server-side applies.
+//! Converts YAML to JSON, for the bodies of server-side applies and for kubeconfigs.
 
 use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde_json::{Map, Value};
@@ -13,7 +13,7 @@ enum Open {
 }
 
 /// Convert one document. Aliases are refused, because a short text could stand for a huge document.
-pub(super) fn parse(text: &str) -> Result<Value, String> {
+pub(crate) fn parse(text: &str) -> Result<Value, String> {
     let mut open: Vec<Open> = Vec::new();
     let mut result = None;
     for event in Parser::new_from_str(text) {
@@ -79,12 +79,17 @@ pub(super) fn parse(text: &str) -> Result<Value, String> {
     result.ok_or_else(|| "the document is empty".to_owned())
 }
 
-/// The value of a text without quotes, according to the core schema of YAML 1.2.
+/// The value of a text without quotes. Like upstream, this follows YAML 1.1 where users notice it:
+/// file modes such as `0644` are octal, and `yes` and `on` are true.
 fn plain(text: &str) -> Value {
     match text {
         "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
-        "true" | "True" | "TRUE" => return true.into(),
-        "false" | "False" | "FALSE" => return false.into(),
+        "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => {
+            return true.into();
+        }
+        "false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => {
+            return false.into();
+        }
         _ => {}
     }
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
@@ -97,6 +102,13 @@ fn plain(text: &str) -> Value {
         {
             return number.into();
         }
+    }
+    if digits.len() > 1
+        && digits.starts_with('0')
+        && let Ok(number) = i64::from_str_radix(digits, 8)
+    {
+        let is_negative = text.starts_with('-');
+        return if is_negative { -number } else { number }.into();
     }
     if let Ok(number) = text.parse::<i64>() {
         return number.into();
@@ -116,6 +128,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn some_values_follow_the_older_version_of_yaml() {
+        let text = "[0644, -010, 0, 089, 0o17, yes, Off, y, '0644', 1e3]";
+        let expected = json!([420, -8, 0, 89, 15, true, false, "y", "0644", 1000.0]);
+        assert_eq!(parse(text), Ok(expected));
+    }
+
+    #[test]
     fn documents_become_json() {
         let text = "\
 # A comment
@@ -123,7 +142,7 @@ mod tests {
 apiVersion: v1
 metadata:
   name: web
-  labels: {a: \"1\", 'b': yes,}
+  labels: {a: \"1\", 'b': on call,}
 spec:
   replicas: 3
   command: [sh, -c, 'echo ''hi''']
@@ -136,7 +155,7 @@ spec:
   script: |
     one
     two
-  1: on
+  1: x
   time: 2026-01-01
   size: 1Gi
   text: !!str 5
@@ -145,7 +164,7 @@ spec:
             parse(text).expect("valid"),
             json!({
                 "apiVersion": "v1",
-                "metadata": {"name": "web", "labels": {"a": "1", "b": "yes"}},
+                "metadata": {"name": "web", "labels": {"a": "1", "b": "on call"}},
                 "spec": {
                     "replicas": 3,
                     "command": ["sh", "-c", "echo 'hi'"],
@@ -153,7 +172,7 @@ spec:
                     "empty": null,
                     "none": null,
                     "script": "one\ntwo\n",
-                    "1": "on",
+                    "1": "x",
                     "time": "2026-01-01",
                     "size": "1Gi",
                     "text": "5",

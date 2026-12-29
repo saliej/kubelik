@@ -87,6 +87,8 @@ pub struct Pass<'a> {
     registry: &'a Registry,
     now: OffsetDateTime,
     wake: Option<OffsetDateTime>,
+    /// A failure that is the fault of the server and not of an object.
+    failure: Option<ApiError>,
 }
 
 impl Pass<'_> {
@@ -95,9 +97,13 @@ impl Pass<'_> {
     }
 
     /// Log a failure and try again later. Conflicts and missing objects are normal: somebody else
-    /// changed the object, which causes another pass anyway.
+    /// changed the object, which causes another pass anyway. Nothing can be created in a namespace
+    /// that is being deleted, and the owners disappear as well.
     fn check(&mut self, object: &Value, result: Result<(), ApiError>) {
         if let Err(error) = result {
+            if error.is_namespace_terminating() {
+                return;
+            }
             if ![404, 409].contains(&error.code) {
                 let kind = text(object, &["kind"]);
                 warn!(
@@ -108,6 +114,9 @@ impl Pass<'_> {
                 );
             }
             self.wake_at(self.now + RETRY);
+            if error.code >= 500 {
+                self.failure = Some(error);
+            }
         }
     }
 
@@ -187,6 +196,7 @@ pub fn reconcile(
         registry,
         now,
         wake: None,
+        failure: None,
     };
     let mut result = Ok(());
     // An error or a mistake in one controller must not stop the others.
@@ -196,6 +206,8 @@ pub fn reconcile(
             let message = format!("the controller for {name} panicked");
             Err(ApiError::internal(&io::Error::other(message)))
         });
+        let failure = pass.failure.take();
+        let outcome = outcome.and(failure.map_or(Ok(()), Err));
         if let Err(mut error) = outcome {
             warn!("{name}: {}", error.message);
             settings.telemetry.count_error(name);

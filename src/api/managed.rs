@@ -1,10 +1,12 @@
 //! Who set which fields of an object (`metadata.managedFields`), and server-side apply.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 
 use super::document::{at, now_timestamp, remove_metadata, text};
 use super::fields::{self, Fields, Shape};
-use super::{ApiError, EVENTS, Part, Resource, schema};
+use super::{ApiError, EVENTS, Part, Resource, schema, validation};
 
 /// How many users who do not apply have their own entry. Upstream has the same limit.
 const MAX_UPDATERS: usize = 10;
@@ -74,6 +76,7 @@ fn read(resource: &Resource, object: &Value) -> Result<Vec<Entry>, String> {
     let api_version = resource.api_version();
     let entries = at(object, &["metadata", "managedFields"]);
     let mut result = Vec::new();
+    let mut seen = HashSet::new();
     for entry in entries.as_array().into_iter().flatten() {
         let get = |key| text(entry, &[key]).to_owned();
         let is_apply = match text(entry, &["operation"]) {
@@ -91,6 +94,9 @@ fn read(resource: &Resource, object: &Value) -> Result<Vec<Entry>, String> {
         if get("apiVersion") != api_version || fields.is_empty() {
             continue;
         }
+        if !seen.insert((get("manager"), get("subresource"), is_apply)) {
+            continue;
+        }
         let entry = Entry {
             manager: get("manager"),
             subresource: get("subresource"),
@@ -98,9 +104,7 @@ fn read(resource: &Resource, object: &Value) -> Result<Vec<Entry>, String> {
             time: Some(get("time")).filter(|time| !time.is_empty()),
             fields,
         };
-        if !result.iter().any(|other: &Entry| other.is_same(&entry)) {
-            result.push(entry);
-        }
+        result.push(entry);
     }
     Ok(result)
 }
@@ -308,8 +312,10 @@ impl Writer<'_> {
         let mut new = match &previous {
             None => merged,
             Some(previous) => {
-                let others = entries.iter().map(|entry| &entry.fields);
-                let all = others.fold(own.fields.clone(), |all, fields| all.union(fields));
+                let mut all = own.fields.clone();
+                for entry in &entries {
+                    all.add(&entry.fields);
+                }
                 prune(shape, &merged, &previous.fields, &all).map_err(invalid)?
             }
         };
@@ -318,9 +324,11 @@ impl Writer<'_> {
         let set = self.only_part(changes.added.union(&changes.modified));
         let removed = self.only_part(changes.removed);
         if !force {
+            // Fields of others are only removed if the configuration has null for them.
+            let touched = set.union(&removed);
             let mut conflicts: Vec<_> = entries
                 .iter()
-                .map(|entry| (entry, entry.fields.intersection(&set)))
+                .map(|entry| (entry, entry.fields.intersection(&touched)))
                 .collect();
             if self.manager == KUBECTL {
                 let allowed = last_applied(self.resource, shape, &live).unwrap_or_default();
@@ -359,7 +367,14 @@ impl Writer<'_> {
             if let Some(annotations) = annotations.and_then(Value::as_object_mut) {
                 annotations.remove(LAST_APPLIED);
             }
-            new["metadata"]["annotations"][LAST_APPLIED] = format!("{config}\n").into();
+            let annotations = &mut new["metadata"]["annotations"];
+            annotations[LAST_APPLIED] = format!("{config}\n").into();
+            // Applies on the side of the client are not possible anymore, but all others are.
+            if validation::annotations_size(annotations) > validation::MAX_ANNOTATIONS
+                && let Some(annotations) = annotations.as_object_mut()
+            {
+                annotations.remove(LAST_APPLIED);
+            }
         }
         let managed = write(self.resource, entries);
         if !managed.is_null() {
@@ -367,6 +382,38 @@ impl Writer<'_> {
         }
         Ok(new)
     }
+}
+
+/// Whether two versions of an object only differ in the times of their entries.
+pub(super) fn is_unchanged(old: &Value, new: &Value) -> bool {
+    /// Compare maps, but one entry with a function.
+    fn compare(old: &Value, new: &Value, special: &str, inner: fn(&Value, &Value) -> bool) -> bool {
+        let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
+            return old == new;
+        };
+        old.len() == new.len()
+            && old.iter().all(|(key, value)| match new.get(key) {
+                Some(other) if key == special => inner(value, other),
+                other => other == Some(value),
+            })
+    }
+    fn entries(value: &Value) -> Vec<Value> {
+        let mut entries = value.as_array().cloned().unwrap_or_default();
+        for entry in &mut entries {
+            entry["time"] = Value::Null;
+        }
+        entries
+    }
+    compare(old, new, "metadata", |old, new| {
+        compare(old, new, "managedFields", |old, new| {
+            let (mut old, mut new) = (entries(old), entries(new));
+            // They are sorted by time.
+            for entries in [&mut old, &mut new] {
+                entries.sort_by_cached_key(ToString::to_string);
+            }
+            old == new
+        })
+    })
 }
 
 /// Combine the oldest entries if there are too many. Entries of applies remain.
@@ -378,18 +425,21 @@ fn limit(mut entries: Vec<Entry>) -> Vec<Entry> {
     entries.sort_by(|a, b| (a.is_apply, &a.time).cmp(&(b.is_apply, &b.time)));
     let rest = entries.split_off(count - MAX_UPDATERS + 1);
     let time = entries.last().and_then(|entry| entry.time.clone());
-    let fields = entries.iter().map(|entry| &entry.fields);
+    let mut fields = Fields::default();
+    for entry in &entries {
+        fields.add(&entry.fields);
+    }
     let mut combined = Entry {
         manager: OLD_UPDATERS.to_owned(),
         subresource: String::new(),
         is_apply: false,
         time,
-        fields: fields.fold(Fields::default(), |all, fields| all.union(fields)),
+        fields,
     };
     let mut result = Vec::with_capacity(rest.len() + 1);
     for entry in rest {
         if entry.is_same(&combined) {
-            combined.fields = combined.fields.union(&entry.fields);
+            combined.fields.add(&entry.fields);
         } else {
             result.push(entry);
         }

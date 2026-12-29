@@ -23,7 +23,8 @@ the objects have to be accepted even if a single machine rarely needs them.
   documented defaults: add up to 4 Pods or 100 percent in 15 seconds, and remove Pods only if the last
   5 minutes allow it.
 - **The history is kept in memory.** After a start, the current size counts as the first
-  recommendation, so that nothing shrinks in the first 5 minutes.
+  recommendation, so that nothing shrinks in the first 5 minutes. The same happens after a pause of the
+  machine or a change of its clock, because the history does not fit any more.
 
 ## Consequences
 

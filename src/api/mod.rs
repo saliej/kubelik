@@ -368,6 +368,12 @@ impl Registry {
         ))
     }
 
+    /// Get the objects whose names start with this text.
+    pub(crate) fn list_prefix(&self, scope: &Scope, prefix: &str) -> Result<Vec<Value>, ApiError> {
+        let objects = self.store.list_prefix(&scope.selector(), prefix)?;
+        Ok(objects.into_iter().map(to_document).collect())
+    }
+
     /// Get a part of a list, or the list as of an earlier revision.
     pub fn list_page(
         &self,
@@ -375,6 +381,10 @@ impl Registry {
         filter: &Filter,
         page: &Page,
     ) -> Result<Listed, ApiError> {
+        let current = self.store.revision();
+        if let Some(requested) = page.oldest.filter(|oldest| *oldest > current) {
+            return Err(StoreError::FutureRevision { requested, current }.into());
+        }
         let after = page.after.as_ref();
         let after = after.map_or(("", ""), |(namespace, name)| (namespace, name));
         let list = self
@@ -531,7 +541,7 @@ impl Registry {
                 let shown = if generated { &prefix } else { &name };
                 return Err(ApiError::invalid(resource, shown, causes));
             }
-            self.check_namespace(scope, &name)?;
+            self.check_namespace(scope, if generated { &prefix } else { &name })?;
             guard(&document, None)?;
             let quotas = self.lock_quotas(scope)?;
             if quotas.is_some() {
@@ -797,10 +807,10 @@ impl Registry {
                 && !is_deleting(&document)
             {
                 let mut finalizers = items(at(&document, &["metadata", "finalizers"])).to_vec();
-                if !finalizers.iter().any(|entry| entry == finalizer) {
-                    finalizers.push(finalizer.into());
-                    set_metadata(&mut document, "finalizers", finalizers);
-                }
+                finalizers
+                    .retain(|entry| *entry != FOREGROUND_FINALIZER && *entry != ORPHAN_FINALIZER);
+                finalizers.push(finalizer.into());
+                set_metadata(&mut document, "finalizers", finalizers);
             }
 
             let is_pod = resource.kind == "Pod";
@@ -871,14 +881,28 @@ impl Registry {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let mut remaining = namespace::Remaining::default();
-        // Running programs can need the other objects until the end, such as NetworkPolicies.
-        let others = RESOURCES.into_iter().filter(|resource| {
-            let is_pod = resource.kind == PODS.kind;
-            resource.namespaced && !is_pod
-        });
-        for resource in [&PODS].into_iter().chain(others) {
-            if resource.kind != PODS.kind && remaining.has_pods() {
-                break;
+        // Helm needs what it stored about a release to remove it. Running programs can need the
+        // other objects until the end, such as NetworkPolicies. Jobs keep their Pods until they are
+        // deleted themselves.
+        let steps = [HELM_CHARTS.kind, PODS.kind, JOBS.kind];
+        let step = |resource: &Resource| match steps.iter().position(|kind| *kind == resource.kind)
+        {
+            Some(0) => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        let mut resources: Vec<_> = RESOURCES
+            .into_iter()
+            .filter(|other| other.namespaced)
+            .collect();
+        resources.sort_by_key(|resource| step(resource));
+        let mut present = 0;
+        for resource in resources {
+            if step(resource) != present {
+                if !remaining.is_empty() {
+                    break;
+                }
+                present = step(resource);
             }
             let contents = Scope {
                 resource,
@@ -985,7 +1009,7 @@ impl Registry {
             if !causes.is_empty() {
                 return Err(ApiError::invalid(resource, name, causes));
             }
-            if new == old {
+            if managed::is_unchanged(&old, &new) {
                 return Ok(Written {
                     object: old,
                     warnings,
@@ -1196,7 +1220,15 @@ impl Registry {
                     "unable to create new content in namespace {namespace} because it is being \
                      terminated"
                 );
-                Err(ApiError::forbidden(scope.resource, name, &detail))
+                let mut error = ApiError::forbidden(scope.resource, name, &detail);
+                if let Some(details) = &mut error.details {
+                    details["causes"] = json!([{
+                        "reason": error::NAMESPACE_TERMINATING,
+                        "message": format!("namespace {namespace} is being terminated"),
+                        "field": "metadata.namespace",
+                    }]);
+                }
+                Err(error)
             }
             Some(_) => Ok(()),
         }

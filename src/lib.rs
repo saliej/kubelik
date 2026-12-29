@@ -19,6 +19,7 @@ pub mod server;
 pub mod telemetry;
 mod tree;
 pub mod usage;
+mod yaml;
 
 /// The Konex package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

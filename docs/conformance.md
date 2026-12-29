@@ -1,7 +1,7 @@
 # Conformance results
 
-The upstream conformance tests of Kubernetes 1.37.4 run against a rootless development server. Only
-tests of areas that Konex already covers are listed. The other areas follow with their phase.
+The upstream conformance tests of Kubernetes 1.37.4 run against a rootless development server. The
+failures are listed below.
 
 | Area | Date | Passed |
 | --- | --- | --- |
@@ -9,15 +9,15 @@ tests of areas that Konex already covers are listed. The other areas follow with
 | Nodes and Pods (`sig-node`) | 2026-12-29 | 92 of 101 |
 | Authentication (`sig-auth`) | 2026-12-29 | 9 of 27 |
 | Volumes and storage (`sig-storage`) | 2026-12-29 | 90 of 90 |
-| Quotas (part of `sig-api-machinery`) | 2026-12-29 | 12 of 12 |
+| API (`sig-api-machinery`) | 2026-12-30 | 35 of 90 |
+| Command line (`sig-cli`) | 2026-12-30 | 17 of 17 |
 | Scheduling (`sig-scheduling`) | 2026-12-29 | 2 of 2 |
-| Events (`sig-instrumentation`) | 2026-12-29 | 4 of 4 |
-| Architecture (`sig-architecture`) | 2026-12-29 | 0 of 1 |
+| Events (`sig-instrumentation`) | 2026-12-30 | 4 of 4 |
+| Architecture (`sig-architecture`) | 2026-12-30 | 0 of 1 |
 | Network (`sig-network`) | 2026-12-29 | 46 of 47 |
 | NetworkPolicy (`sig-network`, not part of conformance) | 2026-12-29 | 51 of 51 |
 
-Tests that must run alone (`Serial`, `Disruptive`) are not included. The area
-`sig-cli` and the rest of `sig-api-machinery` have not been examined yet.
+Tests that must run alone (`Serial`, `Disruptive`) are not included.
 
 ## Known gaps
 
@@ -28,8 +28,11 @@ host in both modes.
 
 All other failures come from features that do not exist yet:
 
+- Extending the API: CustomResourceDefinitions, webhooks, admission policies, aggregated API servers,
+  migration of stored versions, and priorities of requests (`flowcontrol.apiserver.k8s.io`). These are all
+  failures of `sig-api-machinery`, and most of them are planned for Phase 8.
 - API objects: certificate requests and trust bundles (`certificates.k8s.io`), and devices
-  (`resource.k8s.io`). Lists ignore `limit` and always return everything.
+  (`resource.k8s.io`).
 - Pods: changing resources in place, images as volumes, and user namespaces. Pods with
   `hostUsers: false` do not start, because they would have more rights than expected.
 - Storage: CSI drivers, block volumes, and snapshots. The tests for them are not part of conformance.

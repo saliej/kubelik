@@ -41,7 +41,7 @@ spec:
 | `spec.targetNamespace` | Where the release belongs. The default is the namespace of the object. It cannot change. |
 | `spec.createNamespace` | Whether Helm creates this namespace. The default is `false`. |
 | `spec.values` | The same as in a file for `helm install --values`. |
-| `spec.timeoutSeconds` | The time limit for each step. The default is 300. |
+| `spec.timeoutSeconds` | The time limit for each step, such as a hook, from 1 to 3600. The default is 300. |
 
 ```sh
 kubectl get helmcharts
@@ -54,11 +54,17 @@ kubectl describe helmchart web
   `Ready` contains the message of Helm.
 - Changes that somebody else makes to the objects of the release stay until then. If they affect the same
   fields, Helm reports a conflict.
-- Deleting the HelmChart removes the release. The namespace stays.
-- If a release with this name exists already, it is changed and belongs to the HelmChart from then on.
-- Repositories that need a password are not supported.
+- Deleting the HelmChart removes the release, and interrupts Helm if it still installs. The namespace stays.
+- Deleting the namespace of the HelmChart removes the release without running its hooks, because they could
+  not create anything there. Deleting only `targetNamespace` also deletes what Helm knows about the release.
+- If the first installation fails, Konex removes what exists of it and starts again.
+- A change of the object waits until Helm has finished with the earlier state.
+- If a release with this name exists already, it is changed and belongs to the HelmChart from then on. If
+  another Helm command has not finished with it, Konex waits and says so in the condition.
+- Repositories that need a password are not supported, and URLs with a user name are refused.
 - Everyone who can read a HelmChart can read its values. Refer to a Secret instead of writing passwords there.
 
 **Permissions.** Charts are installed with all permissions of the administrator. Creating HelmCharts is
 therefore as powerful as the ClusterRole `cluster-admin`, and the ClusterRoles `admin` and `edit` do not allow
-it.
+it. Helm keeps its releases in Secrets of the target namespace. Whoever can write Secrets there can change what
+Konex restores after an interrupted run, and should be trusted in the same way.

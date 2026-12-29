@@ -16,7 +16,7 @@ pub(super) const SUBDOMAIN_RULE: &str = "must consist of at most 253 lower case 
 const QUALIFIED_RULE: &str = "must be at most 63 alphanumeric characters, '-', '_' or '.', start \
                               and end with an alphanumeric character, and can have a DNS subdomain \
                               prefix followed by '/'";
-const MAX_ANNOTATIONS: usize = 256 * 1024;
+pub(super) const MAX_ANNOTATIONS: usize = 256 * 1024;
 
 /// Whether `text` is a DNS label as defined by RFC 1123.
 pub(crate) fn is_dns_label(text: &str) -> bool {
@@ -95,16 +95,19 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
         causes,
     );
 
-    let annotations = at(document, &["metadata", "annotations"]).as_object();
-    let mut size = 0;
-    for (key, value) in annotations.into_iter().flatten() {
+    let annotations = at(document, &["metadata", "annotations"]);
+    for key in annotations
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key)
+    {
         if !is_qualified_name(&key.to_ascii_lowercase()) {
             let key = Value::from(key.as_str());
             causes.push(Cause::invalid("metadata.annotations", &key, QUALIFIED_RULE));
         }
-        size += key.len() + value.as_str().map_or(0, str::len);
     }
-    if size > MAX_ANNOTATIONS {
+    if annotations_size(annotations) > MAX_ANNOTATIONS {
         causes.push(Cause {
             field: "metadata.annotations".to_owned(),
             reason: "FieldValueTooLong",
@@ -147,6 +150,13 @@ pub(super) fn not_negative(document: &Value, key: &str, field: &str, causes: &mu
         let detail = "must be greater than or equal to 0";
         causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
     }
+}
+
+/// The size of all annotations together, which has a limit.
+pub(super) fn annotations_size(annotations: &Value) -> usize {
+    let annotations = annotations.as_object().into_iter().flatten();
+    let sizes = annotations.map(|(key, value)| key.len() + value.as_str().map_or(0, str::len));
+    sizes.sum()
 }
 
 /// Check an optional number that must be positive.

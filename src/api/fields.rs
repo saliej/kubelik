@@ -45,32 +45,44 @@ impl Fields {
         current.owned = !path.is_empty();
     }
 
-    fn combine(&self, other: &Self, keep: fn(bool, bool) -> bool) -> Self {
+    /// Keep some of the own fields, depending on whether they are in both sets.
+    fn keep(&self, other: &Self, keep: fn(bool, bool) -> bool) -> Self {
         let none = Self::default();
         let mut result = Self {
             owned: keep(self.owned, other.owned),
             children: BTreeMap::new(),
         };
-        let keys: BTreeSet<_> = self.children.keys().chain(other.children.keys()).collect();
-        for key in keys {
-            let [mine, theirs] =
-                [self, other].map(|fields| fields.children.get(key).unwrap_or(&none));
-            result.put(key, mine.combine(theirs, keep));
+        for (key, mine) in &self.children {
+            let theirs = other.children.get(key).unwrap_or(&none);
+            result.put(key, mine.keep(theirs, keep));
         }
         result
     }
 
     pub(super) fn union(&self, other: &Self) -> Self {
-        self.combine(other, |mine, theirs| mine || theirs)
+        let mut result = self.clone();
+        result.add(other);
+        result
+    }
+
+    /// Add the fields of another set. The effort only depends on the size of the other one.
+    pub(super) fn add(&mut self, other: &Self) {
+        self.owned |= other.owned;
+        for (key, child) in &other.children {
+            match self.children.get_mut(key) {
+                Some(own) => own.add(child),
+                None => self.put(key, child.clone()),
+            }
+        }
     }
 
     pub(super) fn intersection(&self, other: &Self) -> Self {
-        self.combine(other, |mine, theirs| mine && theirs)
+        self.keep(other, |mine, theirs| mine && theirs)
     }
 
     /// Remove the fields of the other set, but not what is in them.
     pub(super) fn minus(&self, other: &Self) -> Self {
-        self.combine(other, |mine, theirs| mine && !theirs)
+        self.keep(other, |mine, theirs| mine && !theirs)
     }
 
     /// Take out a field at the top with everything in it.

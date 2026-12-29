@@ -1,6 +1,6 @@
 # Konex Implementation Plan
 
-**Status:** Phase 2 in progress · **Version:** 0.3 · **Date:** 2026-12-29
+**Status:** Phase 5 done · **Version:** 0.4 · **Date:** 2026-12-30
 
 Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
@@ -11,8 +11,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 130 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 50 API, 70 controller,
-  and 23 server tests; CI workflow (format, clippy, tests).
+- 162 unit, 19 configuration resolution, 19 CLI, 20 datastore, 12 certificate, 64 API, 77 controller,
+  and 27 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
@@ -156,7 +156,7 @@ justify it.
 | Metrics | Build (ADR 0032), instead of the metrics-server | `kubectl top` and basic HPA. |
 | Observability surface | Build | `/healthz`, `/readyz`, `/metrics`, structured logs, event aggregation, debug bundle. |
 | Security | Build/integrate | Bootstrap CA, certificate auto-renewal, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
-| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `reset`. Planned: `status`, `doctor`, `backup`, `restore`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
+| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `status`, `reset`. Planned: `doctor`, `backup`, `restore`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
 | Compatibility | Upstream | `k8s-openapi` types, conformance harness, Helm, CRDs, admission/conversion webhooks. |
 
 ## 5. Phased roadmap
@@ -231,7 +231,7 @@ Scope:
 results are tracked. The first part is met. [Conformance results](conformance.md) exist for the
 workload, node, authentication, and storage areas.
 
-### Phase 3 — Networking
+### Phase 3 — Networking (done)
 
 Units, in this order:
 
@@ -248,7 +248,7 @@ Units, in this order:
 Ingress; DNS resolution works; network e2e suite passes in CI. All of this is met, except that CI needs a
 remote repository, and network conformance ran by hand.
 
-### Phase 4 — Storage
+### Phase 4 — Storage (done)
 
 - Done: local-path provisioner and default StorageClass; PV/PVC binding and reclaim policies;
   StatefulSet persistence across pod restarts (ADR 0031).
@@ -329,8 +329,8 @@ install/upgrade/rollback/e2e/chaos suites are green; security and correctness re
 Provisional targets; baseline in Phase 1 and ratchet each phase.
 
 Baselines, measured in the test VM (`tests/vm`, 2 CPUs, 2 GB memory) without further Pods. Since
-Phase 5, the node also runs the DNS server and the Ingress controller, whose images the installation loads, and
-the runtime contains Helm.
+Phase 5, the node also runs the DNS server and the Ingress controller, whose images the installation
+loads, and the runtime contains Helm.
 
 | | Phase 1 (2026-12-29) | Phase 5 (2026-12-30) |
 | --- | --- | --- |
@@ -450,6 +450,6 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Continue with Phase 3 in section 5.
+1. Continue with Phase 6 in section 5.
 2. Push to a remote repository and confirm that all CI workflows pass.
 3. Choose a license and create the signing key before the first public release.

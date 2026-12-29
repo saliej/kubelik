@@ -36,12 +36,10 @@ pub(super) fn has_finalizers(namespace: &Value) -> bool {
 pub(super) struct Remaining {
     objects: BTreeMap<String, usize>,
     finalizers: BTreeMap<String, usize>,
-    has_pods: bool,
 }
 
 impl Remaining {
     pub(super) fn add(&mut self, resource: &Resource, object: &Value) {
-        self.has_pods |= resource.kind == "Pod";
         let name = resource.qualify(resource.plural);
         *self.objects.entry(name).or_default() += 1;
         for finalizer in items(at(object, &["metadata", "finalizers"])) {
@@ -52,10 +50,6 @@ impl Remaining {
 
     pub(super) fn is_empty(&self) -> bool {
         self.objects.is_empty()
-    }
-
-    pub(super) fn has_pods(&self) -> bool {
-        self.has_pods
     }
 
     /// Write into the status why the namespace still exists. The conditions are those of upstream.

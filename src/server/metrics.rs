@@ -9,6 +9,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use rustix::param::page_size;
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use super::http::{AppState, blocking};
 use super::status::components;
@@ -123,7 +124,11 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     output.describe(name, "histogram", "How long all controllers need together.");
     output.durations(name, &[], &telemetry.passes());
     let name = "konex_controller_errors_total";
-    output.describe(name, "counter", "Passes in which a controller failed.");
+    output.describe(
+        name,
+        "counter",
+        "Passes in which a controller failed because of the server.",
+    );
     for (controller, count) in telemetry.errors() {
         output.value(name, &[("controller", controller)], count as f64);
     }
@@ -144,7 +149,7 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     }
 
     describe_process(&mut output, telemetry.started().unix_timestamp() as f64);
-    if let Some(reading) = state.meter.reading() {
+    if let Some(reading) = state.meter.reading(OffsetDateTime::now_utc()) {
         let pods = Scope {
             resource: &PODS,
             namespace: None,

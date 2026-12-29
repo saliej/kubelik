@@ -12,14 +12,18 @@ use serde_json::json;
 use crate::files::write_atomically;
 use crate::pki::Pki;
 
-/// URL at which this machine reaches an API server with the given listener.
-pub fn server_url(bind_address: IpAddr, port: u16) -> String {
-    let address = match bind_address {
+/// The address at which this machine reaches a listener with the given address.
+pub(crate) fn reachable(bind_address: IpAddr) -> IpAddr {
+    match bind_address {
         IpAddr::V4(address) if address.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
         IpAddr::V6(address) if address.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
         address => address,
-    };
-    format!("https://{}", SocketAddr::new(address, port))
+    }
+}
+
+/// URL at which this machine reaches an API server with the given listener.
+pub fn server_url(bind_address: IpAddr, port: u16) -> String {
+    format!("https://{}", SocketAddr::new(reachable(bind_address), port))
 }
 
 /// Render a kubeconfig with administrator credentials. It is JSON, which is also valid YAML.

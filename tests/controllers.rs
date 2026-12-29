@@ -5,10 +5,10 @@ use std::sync::Arc;
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
     DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter,
-    HORIZONTAL_POD_AUTOSCALERS, JOBS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
-    POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
-    SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
+    HORIZONTAL_POD_AUTOSCALERS, JOBS, NAMESPACES, NODES, PERSISTENT_VOLUME_CLAIMS,
+    PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType,
+    Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource,
+    SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::config::AddonsConfig;
@@ -2698,8 +2698,16 @@ fn roles_can_select_each_other() {
 
 /// Let some time pass in which every container needs `cpu` thousandths of a CPU.
 fn measure(cluster: &mut Cluster, minutes: i64, cpu: u64) {
-    cluster.now += Duration::minutes(minutes);
+    // The server looks more often, so that a long time without it would be a pause.
+    for _ in 1..minutes {
+        measure(cluster, 1, cpu);
+    }
+    cluster.now += Duration::minutes(minutes.min(1));
     let pods = cluster.list(&PODS);
+    measure_pods(cluster, &pods, cpu);
+}
+
+fn measure_pods(cluster: &Cluster, pods: &[Value], cpu: u64) {
     let read = |seconds: u64| {
         let containers = pods.iter().map(|pod| {
             let uid = pod["metadata"]["uid"].as_str().expect("uid");
@@ -2818,7 +2826,7 @@ fn autoscalers_respect_their_limits() {
     }));
     // The minimum does not need a measurement.
     assert_eq!(size(&cluster), 3);
-    measure(&mut cluster, 2, 500);
+    measure(&mut cluster, 1, 500);
     assert_eq!(size(&cluster), 4);
     is_condition(&cluster, "ScalingLimited", "True", "ScaleUpLimit");
     // The changes within the period count together.
@@ -2835,6 +2843,105 @@ fn autoscalers_respect_their_limits() {
     measure(&mut cluster, 1, 1);
     assert_eq!(size(&cluster), 0);
     is_condition(&cluster, "ScalingActive", "False", "ScalingDisabled");
+}
+
+#[test]
+fn unmeasured_pods_do_not_cause_changes() {
+    let size = |cluster: &Cluster| cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"].clone();
+    let mut cluster = autoscaled(json!({}));
+    for cpu in [49, 50, 51] {
+        cluster.now += Duration::minutes(1);
+        measure_pods(&cluster, &cluster.list(&PODS)[..1], cpu);
+        assert_eq!(size(&cluster), 2, "{cpu}");
+    }
+}
+
+#[test]
+fn autoscalers_survive_changes_of_the_clock() {
+    let size = |cluster: &Cluster| cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"].clone();
+    let mut cluster = autoscaled(json!({}));
+    measure(&mut cluster, 2, 500);
+    assert_eq!(size(&cluster), 7);
+    // Nothing used the CPU while the machine was suspended.
+    cluster.now += Duration::hours(1);
+    measure(&mut cluster, 1, 1);
+    assert_eq!(size(&cluster), 7);
+    measure(&mut cluster, 6, 1);
+    assert_eq!(size(&cluster), 1);
+    cluster.now -= Duration::hours(1);
+    let past = cluster.now - Duration::minutes(10);
+    let since = past.format(&Rfc3339).expect("format");
+    for pod in cluster.list(&PODS) {
+        let ready = json!({"type": "Ready", "status": "True", "lastTransitionTime": since});
+        let status = json!({"status": {"startTime": since, "conditions": [ready]}});
+        cluster.patch(&PODS, name(&pod), Part::Status, status);
+    }
+    measure(&mut cluster, 1, 500);
+    assert_eq!(size(&cluster), 5);
+}
+
+#[test]
+fn controllers_rest_while_a_namespace_disappears() {
+    let cluster = Cluster::new();
+    let names = |resource: &'static Resource| {
+        let scope = Scope {
+            resource,
+            namespace: Some("demo".to_owned()),
+        };
+        let list = cluster.registry.list(&scope, &Filter::default());
+        let list = list.expect("list").0;
+        (
+            scope,
+            list.iter()
+                .map(|object| name(object).to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let create = |resource: &'static Resource, document: Value| {
+        let (scope, _) = names(resource);
+        let created = cluster
+            .registry
+            .create(&scope, document, FieldValidation::Strict);
+        created.expect("create");
+    };
+    cluster.create(&NAMESPACES, json!({"metadata": {"name": "demo"}}));
+    create(&DEPLOYMENTS, deployment(2, "nginx:1"));
+    create(
+        &JOBS,
+        json!({
+            "metadata": {"name": "index"},
+            "spec": {
+                "completions": 2,
+                "parallelism": 2,
+                "completionMode": "Indexed",
+                "backoffLimitPerIndex": 1,
+                "template": {"spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{"name": "main", "image": "a"}],
+                }},
+            },
+        }),
+    );
+    cluster.settle();
+    let (pods, started) = names(&PODS);
+    assert_eq!(started.len(), 4);
+    cluster.delete(&NAMESPACES, "demo", Propagation::Background);
+    // The Pods need some time to stop.
+    cluster.settle();
+    let sets = names(&REPLICA_SETS);
+    let set = cluster.registry.get(&sets.0, &sets.1[0]).expect("get");
+    assert_eq!(set["status"]["conditions"], json!([]));
+    let options = DeleteOptions {
+        grace_period_seconds: Some(0),
+        ..DeleteOptions::default()
+    };
+    for pod in started {
+        let _ = cluster.registry.delete(&pods, &pod, &options);
+    }
+    cluster.settle();
+    let scope = scope(&NAMESPACES);
+    let namespace = cluster.registry.get(&scope, "demo").expect_err("get");
+    assert_eq!(namespace.code, 404);
 }
 
 #[test]

@@ -16,7 +16,6 @@ mod tls;
 mod usage;
 mod watch;
 mod websocket;
-mod yaml;
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, IsTerminal};

@@ -139,6 +139,8 @@ pub(super) struct Inner {
     changed: Condvar,
     /// The same revision, for async code.
     revisions: watch::Sender<Revision>,
+    /// Why the last change was not possible, unless it was the fault of the caller.
+    write_error: Mutex<Option<String>>,
     /// Held for the lifetime of the store so that no other process opens it.
     _lock: File,
 }
@@ -174,6 +176,7 @@ impl Store {
                 head: Mutex::new(head),
                 changed: Condvar::new(),
                 revisions: watch::Sender::new(head),
+                write_error: Mutex::default(),
                 _lock: lock,
             }),
             dry_run: false,
@@ -196,6 +199,11 @@ impl Store {
         // This file only exists while the database is open.
         let log = fs::metadata(with_suffix(path, "-wal"));
         Ok(size + log.map_or(0, |log| log.len()))
+    }
+
+    /// Why the last change failed, for example because the disk is full.
+    pub(crate) fn write_error(&self) -> Option<String> {
+        guard(&self.inner.write_error).clone()
     }
 
     /// Latest committed revision. Zero means that nothing was ever written.
@@ -362,6 +370,33 @@ impl Store {
         }
     }
 
+    /// List the objects in one namespace whose names start with this text.
+    pub(crate) fn list_prefix(
+        &self,
+        selector: &Selector,
+        prefix: &str,
+    ) -> Result<Vec<Object>, StoreError> {
+        // No name contains the last character.
+        let end = format!("{prefix}\u{10ffff}");
+        self.connection()
+            .prepare_cached(
+                "SELECT api_group, resource, namespace, name, revision, value FROM objects
+                 WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3
+                   AND name >= ?4 AND name < ?5",
+            )?
+            .query_and_then(
+                params![
+                    selector.group,
+                    selector.resource,
+                    selector.namespace.as_deref().unwrap_or_default(),
+                    prefix,
+                    end
+                ],
+                read_object,
+            )?
+            .collect()
+    }
+
     /// Watch matching changes made after revision `after`.
     pub fn watch(&self, selector: Selector, after: Revision) -> Result<Watch, StoreError> {
         Watch::new(self.clone(), selector, after)
@@ -410,6 +445,22 @@ impl Store {
 
     /// Run `change` with the next revision, and commit only if it succeeds.
     fn write<T>(
+        &self,
+        change: impl FnOnce(&Transaction<'_>, Revision) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let result = self.try_write(change);
+        let failure = match &result {
+            Err(error @ (StoreError::Sqlite(_) | StoreError::Io { .. })) => Some(error.to_string()),
+            _ => None,
+        };
+        let mut write_error = guard(&self.inner.write_error);
+        if *write_error != failure {
+            *write_error = failure;
+        }
+        result
+    }
+
+    fn try_write<T>(
         &self,
         change: impl FnOnce(&Transaction<'_>, Revision) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {

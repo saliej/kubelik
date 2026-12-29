@@ -44,7 +44,8 @@ fn reconcile_one(
         for _ in 0..(wanted - own.len()).min(BATCH) {
             let pod = pods::from_template(set);
             if let Err(error) = pods::create(pass, set, component, pod) {
-                failure = Some(error);
+                // The set disappears after its Pods.
+                failure = Some(error).filter(|error| !error.is_namespace_terminating());
                 break;
             }
         }
