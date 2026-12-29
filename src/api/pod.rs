@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::configuration::check_key;
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
-use super::validation::{not_negative, one_of, quantity, unique_names};
+use super::validation::{at_least_one, not_negative, one_of, quantity, unique_names};
 
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
 
@@ -414,14 +414,6 @@ fn validate_container(
         &format!("{field}.resources"),
         causes,
     );
-}
-
-fn at_least_one(document: &Value, key: &str, field: &str, causes: &mut Vec<Cause>) {
-    let value = &document[key];
-    if value.as_i64().is_some_and(|number| number < 1) {
-        let detail = "must be greater than 0";
-        causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
-    }
 }
 
 /// Check probes and hooks. Init containers that end cannot have any.

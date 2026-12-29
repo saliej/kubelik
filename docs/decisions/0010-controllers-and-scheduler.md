@@ -13,7 +13,7 @@ control plane nodes. Konex has one server and at most a few hundred objects.
 
 - **Passes.** The controllers and the scheduler run in the server, one after the other. Each pass
   lists the current objects from the datastore and changes what differs from the desired state. A
-  change of a Pod, ReplicaSet, Deployment, Node, or Namespace starts the next pass, until a pass has
+  change of a Pod, Node, Namespace, or object with a controller starts the next pass, until a pass has
   nothing to do. There are no caches, so that decisions are never based on outdated data.
 - **Time.** A pass reports when time alone requires another one, for example for `minReadySeconds`.
   An idle server does not poll. Failed operations are repeated after five seconds.

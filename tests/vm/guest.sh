@@ -395,6 +395,65 @@ MANIFEST
     return 1
 }
 
+# jobs_work: run an indexed Job whose Pods fail once, and a CronJob.
+jobs_work() {
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: work
+spec:
+  completions: 3
+  parallelism: 3
+  completionMode: Indexed
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: main
+          image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+          command:
+            - sh
+            - -c
+            - |
+              [ "$(hostname)" = "work-$JOB_COMPLETION_INDEX" ] || exit 1
+              [ -f /tries/1 ] || { touch /tries/1; exit 1; }
+          volumeMounts:
+            - name: tries
+              mountPath: /tries
+      volumes:
+        - name: tries
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tick
+spec:
+  schedule: "* * * * *"
+  timeZone: Europe/Berlin
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: main
+              image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+              command: ["true"]
+MANIFEST
+    admin wait --for=condition=Complete job/work --timeout 60s &&
+        [ "$(admin get job work --output 'jsonpath={.status.completedIndexes}')" = 0-2 ] &&
+        # Go to the end of the minute instead of waiting for it.
+        date --set "@$(($(date +%s) / 60 * 60 + 58))" &&
+        admin wait --for='jsonpath={.status.lastSuccessfulTime}' cronjob/tick --timeout 20s &&
+        admin delete job/work cronjob/tick --timeout 30s &&
+        admin wait --for=delete pod --selector job-name --timeout 30s && return
+    admin get jobs,cronjobs,pods --output wide
+    admin describe jobs
+    return 1
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -521,6 +580,7 @@ check "HTTPS probes work" https_probes_work
 python3 "$seed/registry.py" 5000 right >/dev/null 2>&1 &
 check "pods use image pull secrets" private_images_work localhost:5000
 kill $!
+check "Jobs and CronJobs work" jobs_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use super::replica_set::is_active;
+use super::pods::is_active;
 use super::{EventKind, Pass, condition, name, namespace, record, scope_of};
 use crate::api::document::{at, is_deleting, items, now_timestamp, text};
 use crate::api::{ApiError, FieldValidation, NODES, PODS, Part, PatchType, quantity};

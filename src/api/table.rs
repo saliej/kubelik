@@ -73,6 +73,28 @@ pub fn table(
             ("Images", "string", 1),
             ("Selector", "string", 1),
         ],
+        "Job" => &[
+            ("Name", "string", 0),
+            ("Status", "string", 0),
+            ("Completions", "string", 0),
+            ("Duration", "string", 0),
+            ("Age", "string", 0),
+            ("Containers", "string", 1),
+            ("Images", "string", 1),
+            ("Selector", "string", 1),
+        ],
+        "CronJob" => &[
+            ("Name", "string", 0),
+            ("Schedule", "string", 0),
+            ("Timezone", "string", 0),
+            ("Suspend", "boolean", 0),
+            ("Active", "integer", 0),
+            ("Last Schedule", "string", 0),
+            ("Age", "string", 0),
+            ("Containers", "string", 1),
+            ("Images", "string", 1),
+            ("Selector", "string", 1),
+        ],
         "Lease" => &[
             ("Name", "string", 0),
             ("Holder", "string", 0),
@@ -104,6 +126,8 @@ pub fn table(
             let cells = match resource.kind {
                 "Event" => event_cells(object, now),
                 "Deployment" | "ReplicaSet" => workload_cells(resource, object, age),
+                "Job" => job_cells(object, age, now),
+                "CronJob" => cron_job_cells(object, age, now),
                 "Lease" => {
                     json!([name(object), text(object, &["spec", "holderIdentity"]), age])
                 }
@@ -262,6 +286,70 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
         let current = status("replicas");
         json!([name, desired, current, ready, age, names, images, selector])
     }
+}
+
+fn job_cells(job: &Value, age: String, now: OffsetDateTime) -> Value {
+    let condition = |kind: &str| {
+        items(at(job, &["status", "conditions"]))
+            .iter()
+            .find(|condition| condition["type"] == kind && condition["status"] == "True")
+    };
+    let is_true = |kind: &&str| condition(kind).is_some();
+    let status = if let Some(end) = ["Complete", "Failed"].into_iter().find(is_true) {
+        end
+    } else if is_deleting(job) {
+        "Terminating"
+    } else {
+        let mut others = ["Suspended", "FailureTarget", "SuccessCriteriaMet"].into_iter();
+        others.find(is_true).unwrap_or("Running")
+    };
+    let number = |path: &[&str]| at(job, path).as_i64();
+    let succeeded = number(&["status", "succeeded"]).unwrap_or(0);
+    let completions = match number(&["spec", "completions"]) {
+        Some(wanted) => format!("{succeeded}/{wanted}"),
+        None => match number(&["spec", "parallelism"]) {
+            Some(parallelism) if parallelism > 1 => format!("{succeeded}/1 of {parallelism}"),
+            _ => format!("{succeeded}/1"),
+        },
+    };
+    let failed_at = condition("Failed").map(|end| text(end, &["lastTransitionTime"]));
+    let end = failed_at.unwrap_or(text(job, &["status", "completionTime"]));
+    let start = parse_timestamp(text(job, &["status", "startTime"]));
+    let duration = start.map(|start| {
+        let end = parse_timestamp(end).unwrap_or(now);
+        short_duration((end - start).whole_seconds().max(0))
+    });
+    let [names, images] = containers(job);
+    json!([
+        name(job),
+        status,
+        completions,
+        duration.unwrap_or_default(),
+        age,
+        names,
+        images,
+        format_selector(at(job, &["spec", "selector"])),
+    ])
+}
+
+fn cron_job_cells(cron_job: &Value, created: String, now: OffsetDateTime) -> Value {
+    let [names, images] = containers(cron_job);
+    let last = match text(cron_job, &["status", "lastScheduleTime"]) {
+        "" => "<none>".to_owned(),
+        time => age(time, now),
+    };
+    json!([
+        name(cron_job),
+        text(cron_job, &["spec", "schedule"]),
+        or_none(text(cron_job, &["spec", "timeZone"])),
+        at(cron_job, &["spec", "suspend"]) == true,
+        items(at(cron_job, &["status", "active"])).len(),
+        last,
+        created,
+        names,
+        images,
+        "<none>",
+    ])
 }
 
 fn age(timestamp: &str, now: OffsetDateTime) -> String {

@@ -4,11 +4,15 @@
 //! Passes do not keep state, so that they can be repeated at any time. A pass that has nothing to
 //! do does not write, which ends the sequence of passes that a change causes.
 
+mod cron_job;
 mod deployment;
 mod garbage;
+mod job;
+mod pods;
 mod recorder;
 mod replica_set;
 mod scheduler;
+mod timer;
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -22,15 +26,23 @@ pub(crate) use recorder::{EventKind, record};
 
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, DEPLOYMENTS, FieldValidation, Filter, NAMESPACES, NODES, PODS, Part, PatchType,
-    REPLICA_SETS, Registry, Resource, Scope,
+    ApiError, CRON_JOBS, DEPLOYMENTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PODS, Part,
+    PatchType, REPLICA_SETS, Registry, Resource, Scope,
 };
 use crate::datastore::{Revision, StoreError, Watch};
 
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 5] = [&PODS, &REPLICA_SETS, &DEPLOYMENTS, &NODES, &NAMESPACES];
+const WATCHED: [&Resource; 7] = [
+    &PODS,
+    &REPLICA_SETS,
+    &DEPLOYMENTS,
+    &JOBS,
+    &CRON_JOBS,
+    &NODES,
+    &NAMESPACES,
+];
 
 /// Collects when the next pass is necessary even if nothing changes.
 pub struct Pass<'a> {
@@ -101,6 +113,8 @@ pub fn reconcile(
         wake: None,
     };
     garbage::collect(&mut pass)?;
+    cron_job::reconcile(&mut pass)?;
+    job::reconcile(&mut pass)?;
     deployment::reconcile(&mut pass)?;
     replica_set::reconcile(&mut pass)?;
     scheduler::schedule(&mut pass)?;
@@ -127,12 +141,14 @@ pub async fn run(registry: Arc<Registry>) {
                 Some(OffsetDateTime::now_utc() + RETRY)
             }
         };
-        let delay = wake.map(|wake| wake - OffsetDateTime::now_utc());
-        let delay = delay.map(|delay| StdDuration::try_from(delay).unwrap_or_default());
         let timer = async {
-            match delay {
-                Some(delay) => sleep(delay).await,
-                None => std::future::pending().await,
+            let Some(wake) = wake else {
+                return std::future::pending().await;
+            };
+            if let Err(error) = timer::sleep_until(wake).await {
+                error!("cannot set a timer: {error}");
+                let delay = wake - OffsetDateTime::now_utc();
+                sleep(StdDuration::try_from(delay).unwrap_or_default()).await;
             }
         };
         tokio::pin!(timer);

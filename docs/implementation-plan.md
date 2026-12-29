@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 54 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 25 API, 14 controller,
+- 60 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 27 API, 27 controller,
   and 17 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -30,6 +30,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - ConfigMaps and Secrets, as environment variables and volumes (ADR 0014).
 - `kubectl logs`, `exec`, `attach`, `cp`, and `port-forward`, and log rotation (ADR 0015).
 - Probes, lifecycle hooks, and active deadlines (ADR 0016).
+- Jobs and CronJobs (ADR 0017).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
@@ -190,7 +191,7 @@ Units, in this order:
 2. Done: `kubectl logs`, `exec`, `attach`, and `port-forward`, and log rotation (ADR 0015).
 3. Done: probes, lifecycle hooks, and active deadlines (ADR 0016).
 4. Done: image pull secrets (ADR 0012).
-5. Jobs and CronJobs.
+5. Done: Jobs and CronJobs (ADR 0017).
 6. StatefulSets and DaemonSets.
 7. Services, Endpoints, and EndpointSlices as objects. The data plane is part of Phase 3.
 8. ServiceAccounts, tokens, and basic RBAC.

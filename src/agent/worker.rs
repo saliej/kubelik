@@ -825,6 +825,10 @@ impl Worker {
             health: &self.health(),
         };
         let mut status = state::status(pod, &observed, &facts);
+        // The containers of a deleted Pod do not start again, whatever the restart policy says.
+        if is_deleting(pod) && status["phase"] != "Succeeded" {
+            status["phase"] = "Failed".into();
+        }
         for (key, value) in decided.and_then(Value::as_object).into_iter().flatten() {
             status[key] = value.clone();
         }
@@ -947,7 +951,10 @@ impl Worker {
             }
         }
         self.stop(None).await?;
-        self.report(pod).await?;
+        // With finalizers, this can run again after the containers are gone.
+        if !["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"])) {
+            self.report(pod).await?;
+        }
         self.clean_up().await?;
 
         let (registry, identity) = (self.node.registry.clone(), self.identity.clone());

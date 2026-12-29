@@ -140,6 +140,15 @@ pub(super) fn not_negative(document: &Value, key: &str, field: &str, causes: &mu
     }
 }
 
+/// Check an optional number that must be positive.
+pub(super) fn at_least_one(document: &Value, key: &str, field: &str, causes: &mut Vec<Cause>) {
+    let value = &document[key];
+    if value.as_i64().is_some_and(|number| number < 1) {
+        let detail = "must be greater than 0";
+        causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
+    }
+}
+
 /// Check an optional field against the allowed values.
 pub(super) fn one_of(
     document: &Value,

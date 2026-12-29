@@ -149,6 +149,9 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
 
 /// The names and images of the containers, for tables.
 pub(super) fn containers(workload: &Value) -> [String; 2] {
+    // CronJobs contain a template for Jobs, which contains the template for Pods.
+    let inner = at(workload, &["spec", "jobTemplate"]);
+    let workload = if inner.is_null() { workload } else { inner };
     let containers = items(at(workload, &["spec", "template", "spec", "containers"]));
     ["name", "image"].map(|key| {
         let values: Vec<_> = containers.iter().map(|item| text(item, &[key])).collect();

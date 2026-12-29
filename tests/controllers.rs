@@ -1,8 +1,8 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
 use konex::api::{
-    DEPLOYMENTS, DeleteOptions, EVENTS, FieldValidation, Filter, NODES, PODS, Part, PatchType,
-    Propagation, REPLICA_SETS, Registry, Resource, Scope,
+    CRON_JOBS, DEPLOYMENTS, DeleteOptions, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS,
+    Part, PatchType, Propagation, REPLICA_SETS, Registry, Resource, Scope,
 };
 use konex::controllers::reconcile;
 use konex::datastore::Store;
@@ -616,4 +616,447 @@ fn pods_are_spread_over_nodes() {
         .iter()
         .filter(|pod| pod["spec"]["nodeName"] == "node-1");
     assert_eq!(on_first.count(), 2);
+}
+
+const TRACKING: &str = "batch.kubernetes.io/job-tracking";
+
+fn job(spec: Value) -> Value {
+    let mut job = json!({
+        "metadata": {"name": "work"},
+        "spec": {"template": {"spec": {
+            "restartPolicy": "Never",
+            "containers": [{"name": "main", "image": "tool:1"}],
+        }}},
+    });
+    for (key, value) in spec.as_object().expect("object") {
+        job["spec"][key] = value.clone();
+    }
+    job
+}
+
+impl Cluster {
+    fn work_status(&self) -> Value {
+        self.get(&JOBS, "work")["status"].clone()
+    }
+
+    fn work_conditions(&self) -> Vec<String> {
+        let status = self.work_status();
+        let conditions = status["conditions"].as_array().into_iter().flatten();
+        conditions
+            .filter(|condition| condition["status"] == "True")
+            .map(|condition| {
+                let text = |key: &str| condition[key].as_str().expect("text").to_owned();
+                format!("{} {}", text("type"), text("reason"))
+            })
+            .collect()
+    }
+
+    /// The names of Pods that have not ended.
+    fn unfinished(&self) -> Vec<String> {
+        let pods = self.list(&PODS).into_iter();
+        pods.filter(|pod| {
+            ["Pending", "Running"].contains(&pod["status"]["phase"].as_str().unwrap())
+        })
+        .map(|pod| name(&pod).to_owned())
+        .collect()
+    }
+
+    /// End a Pod with an exit code at the current time.
+    fn end(&self, pod: &str, code: i64) {
+        let phase = if code == 0 { "Succeeded" } else { "Failed" };
+        let time = self.now.replace_nanosecond(0).expect("time");
+        let end = json!({"exitCode": code, "finishedAt": time.format(&Rfc3339).expect("format")});
+        let container = json!({
+            "name": "main", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+            "state": {"terminated": end},
+        });
+        let status = json!({"status": {"phase": phase, "containerStatuses": [container]}});
+        self.patch(&PODS, pod, Part::Status, status);
+    }
+
+    /// End one Pod, and let the controllers handle it.
+    fn end_one(&self, code: i64) {
+        self.end(&self.unfinished()[0], code);
+        self.settle();
+    }
+}
+
+#[test]
+fn a_job_runs_pods_until_enough_succeed() {
+    let cluster = Cluster::new();
+    let created = cluster.create(&JOBS, job(json!({"completions": 3, "parallelism": 2})));
+    cluster.run(|_| {});
+    let pods = cluster.list(&PODS);
+    assert_eq!(pods.len(), 2);
+    for pod in &pods {
+        assert_eq!(pod["metadata"]["finalizers"], json!([TRACKING]));
+        let labels = &pod["metadata"]["labels"];
+        assert_eq!(labels["job-name"], "work");
+        assert_eq!(
+            labels["batch.kubernetes.io/controller-uid"],
+            created["metadata"]["uid"]
+        );
+    }
+    let status = cluster.work_status();
+    assert_eq!(
+        (&status["active"], &status["ready"]),
+        (&json!(2), &json!(2))
+    );
+    assert!(status["startTime"].is_string());
+
+    cluster.end_one(0);
+    assert_eq!(cluster.unfinished().len(), 2);
+    cluster.end_one(0);
+    // Only one is still missing.
+    assert_eq!(cluster.unfinished().len(), 1);
+    assert_eq!(cluster.work_status()["succeeded"], 2);
+    cluster.end_one(0);
+    let status = cluster.work_status();
+    assert_eq!(
+        (&status["active"], &status["succeeded"]),
+        (&json!(0), &json!(3))
+    );
+    assert!(status["completionTime"].is_string());
+    let conditions = cluster.work_conditions();
+    let expected = [
+        "SuccessCriteriaMet CompletionsReached",
+        "Complete CompletionsReached",
+    ];
+    assert_eq!(conditions, expected);
+    let pods = cluster.list(&PODS);
+    assert!(
+        pods.len() == 3
+            && pods
+                .iter()
+                .all(|pod| pod["metadata"]["finalizers"].is_null()
+                    || pod["metadata"]["finalizers"] == json!([]))
+    );
+    assert!(cluster.reasons().iter().any(|reason| reason == "Completed"));
+
+    cluster.delete(&JOBS, "work", Propagation::Background);
+    cluster.settle();
+    assert!(cluster.list(&PODS).is_empty());
+}
+
+#[test]
+fn failed_pods_are_replaced_after_a_growing_delay() {
+    let mut cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({"backoffLimit": 2})));
+    cluster.settle();
+    for seconds in [10, 20] {
+        cluster.end_one(1);
+        assert!(cluster.unfinished().is_empty());
+        cluster.now += Duration::seconds(seconds - 2);
+        assert!(cluster.settle().is_some() && cluster.unfinished().is_empty());
+        cluster.now += Duration::seconds(3);
+        cluster.settle();
+        assert_eq!(cluster.unfinished().len(), 1);
+    }
+    cluster.end_one(1);
+    let expected = [
+        "FailureTarget BackoffLimitExceeded",
+        "Failed BackoffLimitExceeded",
+    ];
+    assert_eq!(cluster.work_conditions(), expected);
+    let status = cluster.work_status();
+    assert_eq!(
+        (&status["failed"], &status["succeeded"]),
+        (&json!(3), &json!(0))
+    );
+    assert!(status["completionTime"].is_null());
+}
+
+#[test]
+fn results_are_counted_once() {
+    let cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({"completions": 2, "parallelism": 2})));
+    cluster.settle();
+    let pods = cluster.unfinished();
+    // Deleting a finished Pod right away does not lose its result.
+    cluster.end(&pods[0], 0);
+    cluster.delete(&PODS, &pods[0], Propagation::Background);
+    cluster.settle();
+    assert_eq!(cluster.work_status()["succeeded"], 1);
+    assert_eq!(cluster.unfinished(), [pods[1].clone()]);
+    assert_eq!(cluster.list(&PODS).len(), 1);
+
+    // The server stopped after it removed the finalizer, but before it changed the counter.
+    let pod = cluster.get(&PODS, &pods[1]);
+    let list = json!({"succeeded": [pod["metadata"]["uid"]], "failed": []});
+    cluster.end(&pods[1], 0);
+    let patch = json!({"status": {"uncountedTerminatedPods": list}});
+    cluster.patch(&JOBS, "work", Part::Status, patch);
+    let patch = json!({"metadata": {"finalizers": null}});
+    cluster.patch(&PODS, &pods[1], Part::Main, patch);
+    cluster.settle();
+    assert_eq!(cluster.work_status()["succeeded"], 2);
+    assert_eq!(cluster.work_conditions().len(), 2);
+}
+
+#[test]
+fn deleted_pods_count_as_failed() {
+    let mut cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({})));
+    cluster.run(|_| {});
+    let pod = cluster.unfinished().remove(0);
+    cluster.delete(&PODS, &pod, Propagation::Background);
+    cluster.settle();
+    assert_eq!(cluster.work_status()["failed"], 1);
+    cluster.now += Duration::seconds(11);
+    cluster.run(|_| {});
+    let pods = cluster.unfinished();
+    assert!(pods.len() == 1 && pods[0] != pod);
+}
+
+#[test]
+fn indexed_jobs_run_every_index() {
+    let mut cluster = Cluster::new();
+    let spec = json!({"completions": 4, "parallelism": 4, "completionMode": "Indexed"});
+    cluster.create(&JOBS, job(spec));
+    cluster.settle();
+    let index = |pod: &Value| {
+        let index = &pod["metadata"]["annotations"]["batch.kubernetes.io/job-completion-index"];
+        index.as_str().expect("index").to_owned()
+    };
+    let mut pods = cluster.list(&PODS);
+    pods.sort_by_key(index);
+    assert_eq!(
+        pods.iter().map(index).collect::<Vec<_>>(),
+        ["0", "1", "2", "3"]
+    );
+    assert_eq!(pods[2]["spec"]["hostname"], "work-2");
+    assert!(name(&pods[2]).starts_with("work-2-"));
+    let variable = &pods[2]["spec"]["containers"][0]["env"][0];
+    assert_eq!(variable["name"], "JOB_COMPLETION_INDEX");
+
+    for (pod, code) in pods.iter().zip([0, 0, 1, 0]) {
+        cluster.end(name(pod), code);
+    }
+    cluster.settle();
+    assert_eq!(cluster.work_status()["completedIndexes"], "0,1,3");
+    cluster.now += Duration::seconds(11);
+    cluster.settle();
+    let retry = cluster.unfinished();
+    assert!(retry.len() == 1 && retry[0].starts_with("work-2-"));
+
+    // The Job can become smaller, so that the rest is not needed any more.
+    let smaller = json!({"spec": {"completions": 2, "parallelism": 2}});
+    cluster.patch(&JOBS, "work", Part::Main, smaller);
+    cluster.run(|_| {});
+    let status = cluster.work_status();
+    assert_eq!(
+        (&status["completedIndexes"], &status["succeeded"]),
+        (&json!("0,1"), &json!(2))
+    );
+    assert_eq!(cluster.work_conditions().len(), 2);
+}
+
+#[test]
+fn work_queues_end_after_the_first_success() {
+    let cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({"parallelism": 3})));
+    cluster.settle();
+    cluster.end_one(0);
+    assert_eq!(cluster.unfinished().len(), 2);
+    assert!(cluster.work_conditions().is_empty());
+    cluster.end_one(0);
+    cluster.end_one(0);
+    assert_eq!(cluster.work_conditions().len(), 2);
+}
+
+#[test]
+fn jobs_can_be_suspended() {
+    let cluster = Cluster::new();
+    cluster.create(
+        &JOBS,
+        job(json!({"suspend": true, "parallelism": 2, "completions": 2})),
+    );
+    cluster.run(|_| {});
+    assert!(cluster.list(&PODS).is_empty());
+    assert_eq!(cluster.work_conditions(), ["Suspended JobSuspended"]);
+    let suspend = |value: bool| {
+        let patch = json!({"spec": {"suspend": value}});
+        cluster.patch(&JOBS, "work", Part::Main, patch);
+        cluster.run(|_| {});
+    };
+    suspend(false);
+    assert_eq!(cluster.unfinished().len(), 2);
+    assert!(cluster.work_conditions().is_empty());
+    suspend(true);
+    let status = cluster.work_status();
+    assert!(cluster.list(&PODS).is_empty() && status["startTime"].is_null());
+    // The Pods did nothing wrong.
+    assert_eq!(status["failed"], 0);
+}
+
+#[test]
+fn jobs_have_a_deadline_and_an_expiry() {
+    let mut cluster = Cluster::new();
+    let spec = json!({"activeDeadlineSeconds": 60, "ttlSecondsAfterFinished": 100});
+    cluster.create(&JOBS, job(spec));
+    cluster.run(|_| {});
+    assert!(cluster.settle().is_some());
+    cluster.now += Duration::seconds(61);
+    cluster.run(|_| {});
+    assert!(cluster.unfinished().is_empty());
+    let expected = ["FailureTarget DeadlineExceeded", "Failed DeadlineExceeded"];
+    assert_eq!(cluster.work_conditions(), expected);
+    cluster.now += Duration::seconds(110);
+    cluster.settle();
+    assert!(cluster.list(&JOBS).is_empty());
+}
+
+#[test]
+fn a_policy_decides_what_failures_mean() {
+    let policy = json!({"podFailurePolicy": {"rules": [
+        {"action": "FailJob", "onExitCodes": {"operator": "In", "values": [42]}},
+        {"action": "Ignore", "onExitCodes": {
+            "containerName": "main", "operator": "NotIn", "values": [1, 42],
+        }},
+    ]}, "backoffLimit": 1});
+    let mut cluster = Cluster::new();
+    cluster.create(&JOBS, job(policy));
+    cluster.settle();
+    for (code, failed) in [(7, 0), (1, 1)] {
+        cluster.end_one(code);
+        assert_eq!(cluster.work_status()["failed"], failed);
+        cluster.now += Duration::seconds(30);
+        cluster.settle();
+        assert_eq!(cluster.unfinished().len(), 1);
+    }
+    cluster.end_one(42);
+    let expected = ["FailureTarget PodFailurePolicy", "Failed PodFailurePolicy"];
+    assert_eq!(cluster.work_conditions(), expected);
+}
+
+fn cron_job(spec: Value) -> Value {
+    let mut cron_job = json!({
+        "metadata": {"name": "tick"},
+        "spec": {
+            "schedule": "0 * * * *",
+            "timeZone": "Etc/UTC",
+            "jobTemplate": {"metadata": {"labels": {"app": "tick"}}, "spec": job(json!({}))["spec"]},
+        },
+    });
+    for (key, value) in spec.as_object().expect("object") {
+        cron_job["spec"][key] = value.clone();
+    }
+    cron_job
+}
+
+impl Cluster {
+    /// Create a CronJob, and move the clock to a few seconds after its first time.
+    fn with_cron_job(spec: Value) -> Self {
+        let mut cluster = Self::new();
+        cluster.create(&CRON_JOBS, cron_job(spec));
+        let wake = cluster.settle();
+        assert!(cluster.list(&JOBS).is_empty());
+        cluster.now = wake.expect("time") + Duration::seconds(5);
+        cluster.settle();
+        cluster
+    }
+
+    fn next_hour(&mut self) {
+        self.now += Duration::hours(1);
+        self.settle();
+    }
+
+    fn cron_status(&self) -> Value {
+        self.get(&CRON_JOBS, "tick")["status"].clone()
+    }
+
+    fn jobs(&self) -> Vec<String> {
+        let jobs = self.list(&JOBS).into_iter();
+        jobs.map(|job| name(&job).to_owned()).collect()
+    }
+}
+
+#[test]
+fn cron_jobs_start_jobs_on_time() {
+    let mut cluster = Cluster::with_cron_job(json!({}));
+    let jobs = cluster.list(&JOBS);
+    assert_eq!(jobs.len(), 1);
+    let time = cluster.now - Duration::seconds(5);
+    assert_eq!(
+        name(&jobs[0]),
+        format!("tick-{}", time.unix_timestamp() / 60)
+    );
+    let metadata = &jobs[0]["metadata"];
+    assert_eq!(metadata["labels"]["app"], "tick");
+    assert_eq!(metadata["ownerReferences"][0]["kind"], "CronJob");
+    let scheduled = &metadata["annotations"]["batch.kubernetes.io/cronjob-scheduled-timestamp"];
+    assert!(scheduled.as_str().expect("time").ends_with("+00:00"));
+    let status = cluster.cron_status();
+    assert_eq!(
+        status["lastScheduleTime"],
+        time.format(&Rfc3339).expect("format")
+    );
+    assert_eq!(status["active"][0]["name"], metadata["name"]);
+    assert_eq!(cluster.unfinished().len(), 1);
+
+    // Missed times lead to a single Job.
+    cluster.now += Duration::hours(5);
+    cluster.settle();
+    assert_eq!(cluster.jobs().len(), 2);
+
+    for pod in cluster.unfinished() {
+        cluster.end(&pod, 0);
+    }
+    cluster.settle();
+    let status = cluster.cron_status();
+    assert_eq!(status["active"], json!([]));
+    assert!(status["lastSuccessfulTime"].is_string());
+
+    cluster.delete(&CRON_JOBS, "tick", Propagation::Background);
+    cluster.run(|_| {});
+    assert!(cluster.jobs().is_empty() && cluster.list(&PODS).is_empty());
+}
+
+#[test]
+fn cron_jobs_keep_a_limited_history() {
+    let mut cluster = Cluster::with_cron_job(json!({"successfulJobsHistoryLimit": 2}));
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        all.extend(cluster.jobs().into_iter().last());
+        cluster.end_one(0);
+        cluster.next_hour();
+    }
+    // Two finished ones and the one that runs.
+    let jobs = cluster.jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[..2], all[2..]);
+    assert_eq!(cluster.unfinished().len(), 1);
+}
+
+#[test]
+fn cron_jobs_can_avoid_overlaps() {
+    let mut cluster = Cluster::with_cron_job(json!({"concurrencyPolicy": "Forbid"}));
+    let first = cluster.jobs();
+    cluster.next_hour();
+    assert_eq!(cluster.jobs(), first);
+    // The Job that had to wait starts now.
+    cluster.end_one(0);
+    assert_eq!(cluster.jobs().len(), 2);
+
+    let mut cluster = Cluster::with_cron_job(json!({"concurrencyPolicy": "Replace"}));
+    let first = cluster.jobs();
+    cluster.next_hour();
+    let jobs = cluster.jobs();
+    assert!(jobs.len() == 1 && jobs != first);
+}
+
+#[test]
+fn cron_jobs_can_skip_late_starts() {
+    let mut cluster = Cluster::with_cron_job(json!({"startingDeadlineSeconds": 60}));
+    assert_eq!(cluster.jobs().len(), 1);
+    cluster.now += Duration::minutes(90);
+    cluster.settle();
+    assert_eq!(cluster.jobs().len(), 1);
+
+    let suspend = json!({"spec": {"suspend": true}});
+    cluster.patch(&CRON_JOBS, "tick", Part::Main, suspend);
+    assert!(cluster.settle().is_none());
+    cluster.now += Duration::minutes(30);
+    cluster.settle();
+    assert_eq!(cluster.jobs().len(), 1);
 }

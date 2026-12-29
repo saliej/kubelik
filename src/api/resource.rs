@@ -1,6 +1,7 @@
 //! The resource types that the API serves.
 
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{ConfigMap, Event, Namespace, Node, Pod, Secret};
 use serde::Serialize;
@@ -8,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::error::Cause;
-use super::{configuration, event, lease, namespace, node, pod, workload};
+use super::{batch, configuration, event, lease, namespace, node, pod, workload};
 
 /// The only version of all groups so far.
 pub const API_VERSION: &str = "v1";
@@ -186,6 +187,36 @@ pub static REPLICA_SETS: Resource = Resource {
     ..BASE
 };
 
+pub static CRON_JOBS: Resource = Resource {
+    group: "batch",
+    kind: "CronJob",
+    plural: "cronjobs",
+    singular: "cronjob",
+    short_names: &["cj"],
+    categories: &["all"],
+    decode: decode::<CronJob>,
+    prepare: |cron_job| cron_job["status"] = json!({}),
+    set_defaults: batch::set_cron_job_defaults,
+    validate: batch::validate_cron_job,
+    has_generation: true,
+    ..BASE
+};
+
+pub static JOBS: Resource = Resource {
+    group: "batch",
+    kind: "Job",
+    plural: "jobs",
+    singular: "job",
+    categories: &["all"],
+    decode: decode::<Job>,
+    prepare: batch::prepare_job,
+    set_defaults: batch::set_job_defaults,
+    validate: batch::validate_job,
+    validate_update: batch::validate_job_update,
+    has_generation: true,
+    ..BASE
+};
+
 pub static LEASES: Resource = Resource {
     group: "coordination.k8s.io",
     kind: "Lease",
@@ -198,7 +229,7 @@ pub static LEASES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 9] = [
+pub static RESOURCES: [&Resource; 11] = [
     &CONFIG_MAPS,
     &EVENTS,
     &NAMESPACES,
@@ -207,6 +238,8 @@ pub static RESOURCES: [&Resource; 9] = [
     &SECRETS,
     &DEPLOYMENTS,
     &REPLICA_SETS,
+    &CRON_JOBS,
+    &JOBS,
     &LEASES,
 ];
 

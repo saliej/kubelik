@@ -938,3 +938,176 @@ fn probes_and_hooks_are_checked() {
         })
     );
 }
+
+fn job(spec: Value) -> Value {
+    let mut job = json!({"metadata": {"name": "work"}, "spec": {"template": {"spec": {
+        "restartPolicy": "Never",
+        "containers": [{"name": "main", "image": "tool:1"}],
+    }}}});
+    for (key, value) in spec.as_object().expect("object") {
+        job["spec"][key] = value.clone();
+    }
+    job
+}
+
+#[test]
+fn jobs_have_defaults_and_rules() {
+    let fixture = Fixture::new();
+    let jobs = scope("jobs", Some("default"));
+    let created = fixture.create(&jobs, job(json!({})));
+    let spec = &created["spec"];
+    assert_eq!(
+        (&spec["completions"], &spec["parallelism"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(spec["backoffLimit"], 6);
+    let uid = &created["metadata"]["uid"];
+    let selector = json!({"matchLabels": {"batch.kubernetes.io/controller-uid": uid}});
+    assert_eq!(spec["selector"], selector);
+    assert_eq!(spec["template"]["metadata"]["labels"]["job-name"], "work");
+
+    for (patch, field) in [
+        (json!({"completions": 2}), "spec.completions"),
+        (json!({"completionMode": "Indexed"}), "spec.completionMode"),
+        (
+            json!({"template": {"metadata": {"labels": {"a": "b"}}}}),
+            "spec.template",
+        ),
+    ] {
+        let error = fixture.merge(&jobs, "work", &json!({"spec": patch}));
+        assert_eq!(fields(&error.expect_err("immutable")), [field]);
+    }
+    let patch = json!({"spec": {"parallelism": 3, "suspend": true}});
+    fixture.merge(&jobs, "work", &patch).expect("change");
+
+    let codes = |operator: &str, values: Value| {
+        json!({"podFailurePolicy": {"rules": [
+            {"action": "FailJob", "onExitCodes": {"operator": operator, "values": values}},
+        ]}})
+    };
+    for (spec, field) in [
+        (json!({"completions": -1}), "spec.completions"),
+        (
+            json!({"completionMode": "Indexed", "parallelism": 1}),
+            "spec.completions",
+        ),
+        (
+            json!({"successPolicy": {"rules": [{"succeededCount": 1}]}}),
+            "spec.successPolicy",
+        ),
+        (
+            json!({"selector": {"matchLabels": {"a": "b"}}}),
+            "spec.selector",
+        ),
+        (
+            codes("In", json!([0])),
+            "spec.podFailurePolicy.rules[0].onExitCodes.values",
+        ),
+        (
+            codes("Is", json!([1])),
+            "spec.podFailurePolicy.rules[0].onExitCodes.operator",
+        ),
+        (
+            json!({"podFailurePolicy": {"rules": [{"action": "Ignore"}]}}),
+            "spec.podFailurePolicy.rules[0]",
+        ),
+    ] {
+        let mut document = job(spec);
+        document["metadata"]["name"] = "other".into();
+        let error = fixture.try_create(&jobs, document).expect_err("invalid");
+        assert_eq!(fields(&error), [field]);
+    }
+    let mut document = job(json!({}));
+    document["metadata"]["name"] = "other".into();
+    document["spec"]["template"]["spec"]["restartPolicy"] = Value::Null;
+    let error = fixture.try_create(&jobs, document).expect_err("invalid");
+    assert_eq!(fields(&error), ["spec.template.spec.restartPolicy"]);
+}
+
+#[test]
+fn cron_jobs_have_defaults_and_rules() {
+    let fixture = Fixture::new();
+    let cron_jobs = scope("cronjobs", Some("default"));
+    let cron_job = |name: &str, change: Value| {
+        let mut document = json!({"metadata": {"name": name}, "spec": {
+            "schedule": "*/5 * * * *",
+            "jobTemplate": {"spec": job(json!({}))["spec"]},
+        }});
+        for (key, value) in change.as_object().expect("object") {
+            document["spec"][key] = value.clone();
+        }
+        document
+    };
+    let change = json!({"timeZone": "Europe/Berlin"});
+    let created = fixture.create(&cron_jobs, cron_job("tick", change));
+    let spec = &created["spec"];
+    assert_eq!(spec["concurrencyPolicy"], "Allow");
+    assert_eq!(spec["jobTemplate"]["spec"]["backoffLimit"], 6);
+    assert!(spec["jobTemplate"]["spec"]["selector"].is_null());
+
+    let mut with_selector = job(json!({"manualSelector": true}));
+    with_selector["spec"]["selector"] = json!({"matchLabels": {"a": "b"}});
+    let template = json!({"spec": with_selector["spec"]});
+    for (change, expected) in [
+        (json!({"schedule": "* * * *"}), &["spec.schedule"][..]),
+        (json!({"schedule": "TZ=UTC * * * * *"}), &["spec.schedule"]),
+        (json!({"timeZone": "Nowhere"}), &["spec.timeZone"]),
+        (
+            json!({"concurrencyPolicy": "Maybe"}),
+            &["spec.concurrencyPolicy"],
+        ),
+        (
+            json!({"jobTemplate": template}),
+            &[
+                "spec.jobTemplate.spec.selector",
+                "spec.jobTemplate.spec.manualSelector",
+            ],
+        ),
+    ] {
+        let error = fixture.try_create(&cron_jobs, cron_job("other", change));
+        assert_eq!(fields(&error.expect_err("invalid")), expected);
+    }
+    let error = fixture.try_create(&cron_jobs, cron_job(&"a".repeat(53), json!({})));
+    assert_eq!(fields(&error.expect_err("too long")), ["metadata.name"]);
+
+    let cells = |scope: &Scope, object: &Value| {
+        let objects = [object.clone()];
+        let table = table(scope.resource, &objects, json!({}), RowObject::Nothing);
+        let cells = table["rows"][0]["cells"].as_array().expect("cells").clone();
+        assert_eq!(
+            cells.len(),
+            table["columnDefinitions"]
+                .as_array()
+                .expect("columns")
+                .len()
+        );
+        cells
+    };
+    let actual = cells(&cron_jobs, &created);
+    let expected = [
+        json!("tick"),
+        json!("*/5 * * * *"),
+        json!("Europe/Berlin"),
+        json!(false),
+        json!(0),
+        json!("<none>"),
+    ];
+    assert_eq!(actual[..6], expected);
+    assert_eq!(
+        actual[7..],
+        [json!("main"), json!("tool:1"), json!("<none>")]
+    );
+
+    let mut finished = job(json!({"completions": 2}));
+    finished["status"] = json!({
+        "succeeded": 2,
+        "startTime": "2026-12-29T10:00:00Z",
+        "completionTime": "2026-12-29T10:00:42Z",
+        "conditions": [{"type": "Complete", "status": "True"}],
+    });
+    let actual = cells(&scope("jobs", Some("default")), &finished);
+    assert_eq!(
+        actual[..4],
+        ["work", "Complete", "2/2", "42s"].map(Value::from)
+    );
+}
