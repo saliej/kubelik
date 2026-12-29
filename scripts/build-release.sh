@@ -96,6 +96,10 @@ for arch in "$@"; do
     build_flags+=(--target "${targets[$arch]}")
 done
 
+# The container runtime becomes part of the binaries.
+scripts/build-payload.sh "$@"
+export KONEX_PAYLOAD_DIR=$root/target/payload
+
 # One invocation builds the targets in parallel.
 cargo build --release --locked --bin knx "${build_flags[@]}"
 

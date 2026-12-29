@@ -4,6 +4,7 @@
 //! `knx` binary. Control-plane, agent, and networking modules will be added as the
 //! implementation phases land.
 
+pub mod agent;
 pub mod api;
 pub mod cli;
 pub mod config;
