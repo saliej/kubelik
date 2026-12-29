@@ -4,18 +4,21 @@ use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::StatusCode;
-use axum::middleware::{Next, from_fn};
+use axum::http::header::AUTHORIZATION;
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
-use super::tls::Identity;
-use super::{openapi, resources};
+use super::{openapi, resources, reviews};
 use crate::agent::Access;
-use crate::api::{API_VERSION, ApiError, Registry, Resource};
+use crate::api::{API_VERSION, ApiError, Registry, Resource, Review};
+use crate::auth::tokens::ISSUER;
+use crate::auth::{Authority, Identity};
 use crate::datastore::ResourceKey;
 use crate::{KUBERNETES_VERSION, VERSION, architecture};
 
@@ -27,6 +30,7 @@ const MAX_BODY: usize = 3 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct AppState {
     pub(super) registry: Arc<Registry>,
+    pub(super) authority: Authority,
     /// Becomes true when the server stops.
     pub(super) stopping: watch::Receiver<bool>,
     /// Missing if this server does not run Pods.
@@ -52,28 +56,42 @@ pub(super) fn router(state: AppState) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(from_fn(authorize))
+        .layer(from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
 
-/// Check permissions and log the request.
+/// Find out who sends a request, check permissions, and log the request.
 async fn authorize(
+    State(state): State<AppState>,
     Extension(identity): Extension<Arc<Identity>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    // A client certificate takes precedence over a token.
+    let identity = match bearer_token(&request) {
+        Some(token) if identity.is_anonymous() => match identify(&state, token).await {
+            Ok(Some(identity)) => Arc::new(identity),
+            Ok(None) => {
+                debug!(%method, path, "invalid token");
+                return unauthorized();
+            }
+            Err(error) => return error.into_response(),
+        },
+        _ => identity,
+    };
+    request.extensions_mut().insert(identity.clone());
     let response = if is_allowed(&identity, &path) {
         next.run(request).await
-    } else if identity.is_in("system:authenticated") {
+    } else if !identity.is_anonymous() {
         let message = format!(
             "forbidden: user {:?} cannot use path {path:?}",
             identity.user
         );
         ApiError::new(403, "Forbidden", message).into_response()
     } else {
-        ApiError::new(401, "Unauthorized", "Unauthorized").into_response()
+        unauthorized()
     };
     debug!(
         user = identity.user,
@@ -85,11 +103,32 @@ async fn authorize(
     response
 }
 
+fn unauthorized() -> Response {
+    ApiError::new(401, "Unauthorized", "Unauthorized").into_response()
+}
+
+fn bearer_token(request: &Request) -> Option<String> {
+    let value = request.headers().get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_owned())
+}
+
+async fn identify(state: &AppState, token: String) -> Result<Option<Identity>, ApiError> {
+    let (registry, tokens) = (state.registry.clone(), state.authority.tokens.clone());
+    blocking(move || {
+        let audiences = [ISSUER.to_owned()];
+        let found = tokens.identify(&registry, &token, &audiences, OffsetDateTime::now_utc())?;
+        Ok(found.map(|(identity, _)| identity))
+    })
+    .await
+}
+
 /// Fixed rules until RBAC is implemented.
 fn is_allowed(identity: &Identity, path: &str) -> bool {
     PUBLIC_PATHS.contains(&path)
         || identity.is_in("system:masters")
-        || (identity.is_in("system:authenticated") && is_discovery(path))
+        || (!identity.is_anonymous() && (is_discovery(path) || path == reviews::WHO_AM_I))
 }
 
 /// Every authenticated client may find out what the server offers.
@@ -154,6 +193,7 @@ async fn group_resources(Path(group): Path<String>) -> Result<Json<Value>, ApiEr
 fn resource_list(group: &str) -> Value {
     let resources: Vec<_> = Resource::in_group(group)
         .flat_map(Resource::discovery)
+        .chain(Review::in_group(group).map(Review::discovery))
         .collect();
     json!({
         "kind": "APIResourceList",

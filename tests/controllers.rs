@@ -1,12 +1,15 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
 use konex::api::{
-    CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
-    ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS, Part, PatchType, Propagation,
-    REPLICA_SETS, Registry, Resource, SERVICES, STATEFUL_SETS, Scope,
+    CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions,
+    ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS, Part,
+    PatchType, Propagation, REPLICA_SETS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES,
+    STATEFUL_SETS, Scope,
 };
+use konex::auth::{Authority, Issuer};
 use konex::controllers::reconcile;
 use konex::datastore::Store;
+use konex::pki;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
@@ -17,6 +20,7 @@ const MAX_PASSES: usize = 200;
 
 struct Cluster {
     registry: Registry,
+    authority: Authority,
     now: OffsetDateTime,
     _dir: TempDir,
 }
@@ -62,8 +66,13 @@ impl Cluster {
     fn empty() -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
         let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let (_, key) = pki::token_key(dir.path()).expect("create key");
         Self {
             registry: Registry::new(store).expect("create registry"),
+            authority: Authority {
+                ca_certificate: "authority".into(),
+                tokens: Issuer::from_pem(&key).expect("create issuer").into(),
+            },
             now: OffsetDateTime::now_utc(),
             _dir: dir,
         }
@@ -139,7 +148,7 @@ impl Cluster {
     fn settle(&self) -> Option<OffsetDateTime> {
         for _ in 0..MAX_PASSES {
             let before = self.registry.store().revision();
-            let wake = reconcile(&self.registry, self.now).expect("reconcile");
+            let wake = reconcile(&self.registry, &self.authority, self.now).expect("reconcile");
             if self.registry.store().revision() == before {
                 return wake;
             }
@@ -1527,4 +1536,60 @@ fn many_endpoints_need_several_slices() {
         .collect();
     counts.sort_unstable();
     assert_eq!(counts, [50, 100, 100]);
+}
+
+#[test]
+fn namespaces_are_prepared_for_service_accounts() {
+    let cluster = Cluster::new();
+    cluster.settle();
+    let map = cluster.get(&CONFIG_MAPS, "kube-root-ca.crt");
+    assert_eq!(map["data"]["ca.crt"], "authority");
+    let uid = cluster.get(&SERVICE_ACCOUNTS, "default")["metadata"]["uid"].clone();
+
+    let change = json!({"data": {"ca.crt": "other"}});
+    cluster.patch(&CONFIG_MAPS, "kube-root-ca.crt", Part::Main, change);
+    cluster.delete(&SERVICE_ACCOUNTS, "default", Propagation::Background);
+    cluster.settle();
+    let map = cluster.get(&CONFIG_MAPS, "kube-root-ca.crt");
+    assert_eq!(map["data"]["ca.crt"], "authority");
+    assert_ne!(
+        cluster.get(&SERVICE_ACCOUNTS, "default")["metadata"]["uid"],
+        uid
+    );
+}
+
+#[test]
+fn secrets_get_tokens_and_end_with_their_account() {
+    let cluster = Cluster::new();
+    let secret = json!({
+        "metadata": {
+            "name": "token",
+            "annotations": {"kubernetes.io/service-account.name": "builder"},
+        },
+        "type": "kubernetes.io/service-account-token",
+    });
+    cluster.create(&SECRETS, secret);
+    cluster.settle();
+    // The account can come later.
+    assert!(cluster.get(&SECRETS, "token")["data"].is_null());
+    let account = json!({"metadata": {"name": "builder"}});
+    cluster.create(&SERVICE_ACCOUNTS, account.clone());
+    cluster.settle();
+    let filled = cluster.get(&SECRETS, "token");
+    assert_eq!(filled["data"]["ca.crt"], "YXV0aG9yaXR5");
+    assert_eq!(filled["data"]["namespace"], "ZGVmYXVsdA==");
+    let token = filled["data"]["token"].as_str().expect("token");
+    assert!(token.len() > 100);
+
+    let change = json!({"data": {"token": "YnJva2Vu"}});
+    cluster.patch(&SECRETS, "token", Part::Main, change);
+    cluster.settle();
+    let repaired = cluster.get(&SECRETS, "token")["data"]["token"].clone();
+    assert!(repaired.as_str().is_some_and(|token| token.len() > 100));
+
+    // An account with the same name is not the same account.
+    cluster.delete(&SERVICE_ACCOUNTS, "builder", Propagation::Background);
+    cluster.create(&SERVICE_ACCOUNTS, account);
+    cluster.settle();
+    assert!(cluster.list(&SECRETS).is_empty());
 }

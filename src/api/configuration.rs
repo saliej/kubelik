@@ -13,7 +13,10 @@ use super::error::Cause;
 const MAX_SIZE: usize = 1024 * 1024;
 const KEY_RULE: &str = "must consist of at most 253 alphanumeric characters, '-', '_' or '.', and \
                         must not be '.' or start with '..'";
-const SECRET_TOKEN: &str = "kubernetes.io/service-account-token";
+/// The type of Secrets that get a token.
+pub(crate) const SECRET_TOKEN: &str = "kubernetes.io/service-account-token";
+/// The annotation that names the ServiceAccount of such a Secret.
+pub(crate) const SECRET_TOKEN_ACCOUNT: &str = "kubernetes.io/service-account.name";
 
 /// Whether `key` can name an entry. Keys become file names in volumes.
 pub(super) fn is_key(key: &str) -> bool {
@@ -129,7 +132,7 @@ pub(super) fn validate_secret(secret: &Value, causes: &mut Vec<Cause>) {
             return;
         }
         SECRET_TOKEN => {
-            let name = "kubernetes.io/service-account.name";
+            let name = SECRET_TOKEN_ACCOUNT;
             if text(secret, &["metadata", "annotations", name]).is_empty() {
                 let field = format!("metadata.annotations[{name}]");
                 causes.push(Cause::required(field, ""));

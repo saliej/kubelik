@@ -157,6 +157,11 @@ pub fn table(
             ("Data", "integer", 0),
             ("Age", "string", 0),
         ],
+        "ServiceAccount" => &[
+            ("Name", "string", 0),
+            ("Secrets", "integer", 0),
+            ("Age", "string", 0),
+        ],
         "Secret" => &[
             ("Name", "string", 0),
             ("Type", "string", 0),
@@ -196,6 +201,9 @@ pub fn table(
                     json!([name(object), text(object, &["status", "phase"]), age])
                 }
                 "ConfigMap" => json!([name(object), count(object), age]),
+                "ServiceAccount" => {
+                    json!([name(object), items(&object["secrets"]).len(), age])
+                }
                 "Secret" => json!([name(object), object["type"], count(object), age]),
                 _ => json!([name(object), age]),
             };

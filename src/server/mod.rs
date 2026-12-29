@@ -3,7 +3,9 @@
 mod http;
 mod notify;
 mod openapi;
+mod protobuf;
 mod resources;
+mod reviews;
 mod streams;
 mod tls;
 mod watch;
@@ -34,6 +36,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::api::{ApiError, Registry, is_dns_subdomain};
+use crate::auth::tokens::KeyError;
+use crate::auth::{Authority, Issuer};
 use crate::config::{EffectiveConfig, LogLevel, Mode};
 use crate::datastore::{self, Store, StoreError};
 use crate::pki::{self, PkiError};
@@ -71,6 +75,12 @@ pub enum ServerError {
     Runtime(#[source] io::Error),
     #[error(transparent)]
     Pki(#[from] PkiError),
+    #[error("{path}: {source}")]
+    TokenKey {
+        path: PathBuf,
+        #[source]
+        source: KeyError,
+    },
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("cannot prepare the API: {}", .0.message)]
@@ -106,6 +116,12 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     if !pki.issued.is_empty() {
         info!("issued certificates: {}", pki.issued.join(", "));
     }
+    let (path, key) = pki::token_key(&data_dir.join("pki"))?;
+    let tokens = Issuer::from_pem(&key).map_err(|source| ServerError::TokenKey { path, source })?;
+    let authority = Authority {
+        ca_certificate: pki.ca_certificate.as_str().into(),
+        tokens: Arc::new(tokens),
+    };
     let registry = Arc::new(Registry::new(store.clone()).map_err(ServerError::Api)?);
     let tls = TlsAcceptor::from(Arc::new(tls::server_config(&pki)?));
 
@@ -129,15 +145,19 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             notify::send("READY=1");
 
             let cleaning = tokio::spawn(clean_regularly(registry.clone()));
-            let controllers = tokio::spawn(controllers::run(registry.clone()));
+            let controllers = tokio::spawn(controllers::run(registry.clone(), authority.clone()));
             let stopping = watch_channel::Sender::new(false);
             let settings = agent_settings(config, node_name);
             let access = settings.as_ref().map(agent::Access::new);
             let agent = settings
-                .map(|settings| agent::run(registry.clone(), settings, stopping.subscribe()))
+                .map(|settings| {
+                    let tokens = authority.tokens.clone();
+                    agent::run(registry.clone(), tokens, settings, stopping.subscribe())
+                })
                 .map(tokio::spawn);
             let router = http::router(http::AppState {
                 registry,
+                authority,
                 stopping: stopping.subscribe(),
                 access,
             });

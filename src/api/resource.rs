@@ -6,7 +6,7 @@ use k8s_openapi::api::apps::v1::{
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Endpoints, Event, Namespace, Node, Pod, Secret, Service,
+    ConfigMap, Endpoints, Event, Namespace, Node, Pod, Secret, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use serde::Serialize;
@@ -159,6 +159,16 @@ pub static SERVICES: Resource = Resource {
     validate: service::validate,
     validate_update: service::validate_update,
     selectable_fields: &["spec.clusterIP", "spec.type"],
+    ..BASE
+};
+
+pub static SERVICE_ACCOUNTS: Resource = Resource {
+    kind: "ServiceAccount",
+    plural: "serviceaccounts",
+    singular: "serviceaccount",
+    short_names: &["sa"],
+    has_status: false,
+    decode: decode::<ServiceAccount>,
     ..BASE
 };
 
@@ -322,7 +332,7 @@ pub static ENDPOINT_SLICES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 17] = [
+pub static RESOURCES: [&Resource; 18] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -330,6 +340,7 @@ pub static RESOURCES: [&Resource; 17] = [
     &NODES,
     &PODS,
     &SECRETS,
+    &SERVICE_ACCOUNTS,
     &SERVICES,
     &CONTROLLER_REVISIONS,
     &DAEMON_SETS,
@@ -341,6 +352,43 @@ pub static RESOURCES: [&Resource; 17] = [
     &LEASES,
     &ENDPOINT_SLICES,
 ];
+
+/// A question to the server. It is answered immediately and not stored.
+pub struct Review {
+    pub group: &'static str,
+    pub kind: &'static str,
+    pub plural: &'static str,
+}
+
+pub static REVIEWS: [Review; 2] = [
+    Review {
+        group: "authentication.k8s.io",
+        kind: "SelfSubjectReview",
+        plural: "selfsubjectreviews",
+    },
+    Review {
+        group: "authentication.k8s.io",
+        kind: "TokenReview",
+        plural: "tokenreviews",
+    },
+];
+
+impl Review {
+    pub fn in_group(group: &str) -> impl Iterator<Item = &'static Review> {
+        REVIEWS.iter().filter(move |review| review.group == group)
+    }
+
+    /// The entry for the discovery document of the group.
+    pub fn discovery(&self) -> Value {
+        json!({
+            "name": self.plural,
+            "singularName": self.kind.to_lowercase(),
+            "namespaced": false,
+            "kind": self.kind,
+            "verbs": ["create"],
+        })
+    }
+}
 
 impl Resource {
     pub fn find(group: &str, plural: &str) -> Option<&'static Resource> {
@@ -358,8 +406,10 @@ impl Resource {
         let mut groups: Vec<_> = RESOURCES
             .iter()
             .map(|resource| resource.group)
+            .chain(REVIEWS.iter().map(|review| review.group))
             .filter(|group| !group.is_empty())
             .collect();
+        groups.sort_unstable();
         groups.dedup();
         groups
     }
@@ -415,6 +465,17 @@ impl Resource {
                 "namespaced": self.namespaced,
                 "kind": self.kind,
                 "verbs": ["get", "patch", "update"],
+            }));
+        }
+        if self.kind == "ServiceAccount" {
+            entries.push(json!({
+                "name": "serviceaccounts/token",
+                "singularName": "",
+                "namespaced": true,
+                "group": "authentication.k8s.io",
+                "version": "v1",
+                "kind": "TokenRequest",
+                "verbs": ["create"],
             }));
         }
         if self.kind == "Pod" {

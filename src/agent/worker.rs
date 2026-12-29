@@ -205,10 +205,11 @@ impl Worker {
             },
             namespace: self.node.namespace.as_ref(),
             objects,
+            tokens: self.node.tokens.clone(),
         }
     }
 
-    /// Get the ConfigMaps and Secrets that the Pod uses.
+    /// Get the objects that the Pod uses.
     async fn objects(&self, pod: &Value) -> Result<Objects, Error> {
         let (registry, pod) = (self.node.registry.clone(), pod.clone());
         blocking(move || Objects::load(&registry, &pod)).await
@@ -251,7 +252,7 @@ impl Worker {
         }
     }
 
-    /// Update the files that come from ConfigMaps, Secrets, and the Pod itself.
+    /// Update the files that come from API objects and the Pod itself, and tokens that expire soon.
     async fn refresh(&self, pod: &Value, observed: &Observed) -> Result<(), Error> {
         let mut containers = observed.containers.iter();
         let is_running = containers

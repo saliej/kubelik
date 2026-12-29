@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::http::check_group;
 use crate::VERSION;
-use crate::api::{API_VERSION, ApiError, Resource};
+use crate::api::{API_VERSION, ApiError, Resource, Review};
 
 pub(super) async fn index() -> Json<Value> {
     let mut paths = Map::new();
@@ -54,17 +54,21 @@ fn document(group: &str) -> Value {
             collection,
             json!({
                 "parameters": path_parameters(resource, false),
-                "post": operation(resource, "post"),
+                "post": operation(group, resource.kind, "post"),
             }),
         );
         paths.insert(
             object,
             json!({
                 "parameters": path_parameters(resource, true),
-                "put": operation(resource, "put"),
-                "patch": operation(resource, "patch"),
+                "put": operation(group, resource.kind, "put"),
+                "patch": operation(group, resource.kind, "patch"),
             }),
         );
+    }
+    for review in Review::in_group(group) {
+        let post = operation(group, review.kind, "post");
+        paths.insert(format!("{root}/{}", review.plural), json!({"post": post}));
     }
     json!({
         "openapi": "3.0.0",
@@ -90,13 +94,13 @@ fn path_parameters(resource: &Resource, has_name: bool) -> Vec<Value> {
 
 /// Request bodies are left out. If they listed strategic merge patches, kubectl would look for a
 /// schema. Without them it uses what it knows about the built-in types.
-fn operation(resource: &Resource, action: &str) -> Value {
+fn operation(group: &str, kind: &str, action: &str) -> Value {
     json!({
         "x-kubernetes-action": action,
         "x-kubernetes-group-version-kind": {
-            "group": resource.group,
+            "group": group,
             "version": API_VERSION,
-            "kind": resource.kind,
+            "kind": kind,
         },
         "parameters": [{
             "name": "fieldValidation",

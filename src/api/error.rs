@@ -30,7 +30,7 @@ impl Cause {
         }
     }
 
-    pub(super) fn invalid(field: impl Into<String>, value: &Value, detail: &str) -> Self {
+    pub(crate) fn invalid(field: impl Into<String>, value: &Value, detail: &str) -> Self {
         Self {
             field: field.into(),
             reason: "FieldValueInvalid",
@@ -112,7 +112,7 @@ impl ApiError {
         Self::about(resource, name, 409, "AlreadyExists", "already exists")
     }
 
-    pub(super) fn conflict(resource: &Resource, name: &str, detail: &str) -> Self {
+    pub(crate) fn conflict(resource: &Resource, name: &str, detail: &str) -> Self {
         let mut error = Self::about(resource, name, 409, "Conflict", "");
         error.message = format!(
             "Operation cannot be fulfilled on {} {name:?}: {detail}",
@@ -139,7 +139,7 @@ impl ApiError {
         error
     }
 
-    pub(super) fn invalid(resource: &Resource, name: &str, causes: Vec<Cause>) -> Self {
+    pub(crate) fn invalid(resource: &Resource, name: &str, causes: Vec<Cause>) -> Self {
         let text: Vec<_> = causes
             .iter()
             .map(|cause| format!("{}: {}", cause.field, cause.message))

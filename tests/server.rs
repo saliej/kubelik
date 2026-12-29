@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use konex::pki;
 use serde_json::{Value, json};
@@ -76,7 +76,10 @@ impl Setup {
         let socket_path = self.dir.path().join("notify");
         let _ = fs::remove_file(&socket_path);
         let socket = UnixDatagram::bind(&socket_path).expect("bind notify socket");
-        socket.set_read_timeout(Some(LIMIT)).expect("set timeout");
+        let interval = Duration::from_millis(100);
+        socket
+            .set_read_timeout(Some(interval))
+            .expect("set timeout");
         let process = self
             .command()
             .env("NOTIFY_SOCKET", &socket_path)
@@ -89,7 +92,17 @@ impl Setup {
             address: self.address.clone(),
             pki: self.data_dir().join("pki"),
         };
-        let state = server.next_state();
+        let start = Instant::now();
+        let mut state = server.next_state();
+        // A server that has stopped never becomes ready.
+        while state != "READY=1"
+            && start.elapsed() < LIMIT
+            && matches!(server.process.try_wait(), Ok(None))
+        {
+            state = server.next_state();
+        }
+        let timeout = server.socket.set_read_timeout(Some(LIMIT));
+        timeout.expect("set timeout");
         if state != "READY=1" {
             let _ = server.process.kill();
             panic!("server is not ready: {state}");
@@ -349,6 +362,7 @@ fn discovery_lists_the_resources() {
             "nodes",
             "pods",
             "secrets",
+            "serviceaccounts",
             "services"
         ]
     );
@@ -363,9 +377,10 @@ fn discovery_lists_the_resources() {
     assert_eq!(patch["parameters"][0]["name"], "fieldValidation");
     let groups = get("/apis")["groups"].clone();
     assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
-    assert_eq!(groups[1]["name"], "batch");
-    assert_eq!(groups[2]["name"], "coordination.k8s.io");
-    assert_eq!(groups[3]["name"], "discovery.k8s.io");
+    assert_eq!(groups[1]["name"], "authentication.k8s.io");
+    assert_eq!(groups[2]["name"], "batch");
+    assert_eq!(groups[3]["name"], "coordination.k8s.io");
+    assert_eq!(groups[4]["name"], "discovery.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],
@@ -788,4 +803,96 @@ fn requests_for_containers_are_checked() {
     }
     let response = server.request(Some("node"), "GET", &format!("{PODS}/web/log"));
     assert_eq!(response.status, 403);
+}
+
+#[test]
+fn tokens_identify_service_accounts() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let account = json!({"metadata": {"name": "builder"}});
+    let accounts = "/api/v1/namespaces/default/serviceaccounts";
+    assert_eq!(server.create(accounts, &account).status, 201);
+    let request_token = |request: Value| {
+        let path = format!("{accounts}/builder/token");
+        server.create(&path, &request)
+    };
+    let bearer = |token: &str| format!("{JSON}Authorization: Bearer {token}\r\n");
+
+    let answer = request_token(json!({}));
+    assert_eq!(answer.status, 201, "{}", answer.body);
+    let answer = answer.json();
+    assert_eq!(answer["spec"]["expirationSeconds"], 3600);
+    let token = answer["status"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+
+    let reviews = "/apis/authentication.k8s.io/v1";
+    let who = format!("{reviews}/selfsubjectreviews");
+    let user = "system:serviceaccount:default:builder";
+    let response = server.send(None, "POST", &who, &bearer(&token), "{}");
+    assert_eq!(response.status, 201, "{}", response.body);
+    let info = response.json()["status"]["userInfo"].clone();
+    assert_eq!(info["username"], user);
+    assert_eq!(info["groups"][1], "system:serviceaccounts:default");
+
+    // A token gives access to discovery, and a broken one not even to public paths.
+    for (token, path, status) in [
+        (token.as_str(), "/api", 200),
+        (&token, "/api/v1/pods", 403),
+        (&token, "/version", 200),
+        ("broken", "/api", 401),
+        ("broken", "/version", 401),
+    ] {
+        let response = server.send(None, "GET", path, &bearer(token), "");
+        assert_eq!(response.status, status, "{path}");
+    }
+    // The client certificate counts if there are both.
+    let response = server.send(Some("admin"), "POST", &who, &bearer(&token), "{}");
+    let info = response.json()["status"]["userInfo"].clone();
+    assert_eq!(info["username"], "konex-admin");
+
+    let review = |token: &str, audiences: Value| {
+        let spec = json!({"token": token, "audiences": audiences});
+        let path = format!("{reviews}/tokenreviews");
+        server.create(&path, &json!({"spec": spec})).json()["status"].clone()
+    };
+    assert_eq!(review(&token, json!([]))["user"]["username"], user);
+    assert!(review(&token, json!(["vault"]))["authenticated"].is_null());
+    let other = request_token(json!({"spec": {"audiences": ["vault"]}})).json();
+    let other = other["status"]["token"].as_str().expect("token");
+    assert_eq!(review(other, json!(["vault"]))["authenticated"], true);
+    let response = server.send(None, "GET", "/api", &bearer(other), "");
+    assert_eq!(response.status, 401);
+
+    for (spec, status) in [
+        (json!({"expirationSeconds": 60}), 422),
+        (
+            json!({"boundObjectRef": {"kind": "Service", "name": "web"}}),
+            422,
+        ),
+        (
+            json!({"boundObjectRef": {"kind": "Pod", "name": "web"}}),
+            404,
+        ),
+    ] {
+        assert_eq!(request_token(json!({"spec": spec})).status, status);
+    }
+
+    // Deleting the bound object or the account ends a token.
+    let secrets = "/api/v1/namespaces/default/secrets";
+    let secret = json!({"metadata": {"name": "session"}});
+    assert_eq!(server.create(secrets, &secret).status, 201);
+    let reference = json!({"kind": "Secret", "apiVersion": "v1", "name": "session"});
+    let bound = request_token(json!({"spec": {"boundObjectRef": reference}})).json();
+    let bound = bound["status"]["token"].as_str().expect("token");
+    for (token, path) in [
+        (bound, format!("{secrets}/session")),
+        (&token, format!("{accounts}/builder")),
+    ] {
+        let headers = bearer(token);
+        assert_eq!(server.send(None, "GET", "/api", &headers, "").status, 200);
+        assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
+        assert_eq!(server.send(None, "GET", "/api", &headers, "").status, 401);
+    }
 }

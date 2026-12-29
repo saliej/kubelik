@@ -130,6 +130,13 @@ fn set_volume_defaults(volume: &mut Value) {
             set_default(source, "defaultMode", 420);
         }
     }
+    if let Some(projected) = volume.get_mut("projected") {
+        for source in list_mut(projected, "sources") {
+            if let Some(token) = source.get_mut("serviceAccountToken") {
+                set_default(token, "expirationSeconds", 3600);
+            }
+        }
+    }
     if let Some(path) = volume.get_mut("hostPath") {
         set_default(path, "type", "");
     }
@@ -219,6 +226,40 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
             let field = format!("{field}.sources[{index}].{kind}");
             validate_file_source(&source[kind], &field, name, causes);
         }
+        let token = &source["serviceAccountToken"];
+        if token.is_null() {
+            continue;
+        }
+        let field = format!("{field}.sources[{index}].serviceAccountToken");
+        validate_path(token, &field, causes);
+        validate_lifetime(token, &field, causes);
+    }
+}
+
+/// Check how long a token should be valid.
+pub(crate) fn validate_lifetime(token: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let seconds = &token["expirationSeconds"];
+    let detail = match seconds.as_i64() {
+        Some(..600) => "may not specify a duration less than 10 minutes",
+        Some(value) if value > 1 << 32 => "may not specify a duration larger than 2^32 seconds",
+        _ => return,
+    };
+    causes.push(Cause::invalid(
+        format!("{field}.expirationSeconds"),
+        seconds,
+        detail,
+    ));
+}
+
+/// Check where a file appears in a volume.
+fn validate_path(item: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let field = format!("{field}.path");
+    let path = text(item, &["path"]);
+    if path.is_empty() {
+        causes.push(Cause::required(field, ""));
+    } else if !is_inner_path(path) {
+        let detail = "must be a relative path without '..'";
+        causes.push(Cause::invalid(field, &item["path"], detail));
     }
 }
 
@@ -236,17 +277,7 @@ fn validate_file_source(source: &Value, field: &str, name: &str, causes: &mut Ve
         if !name.is_empty() {
             check_key(&item["key"], format!("{field}.key"), causes);
         }
-        let path = text(item, &["path"]);
-        if path.is_empty() {
-            causes.push(Cause::required(format!("{field}.path"), ""));
-        } else if !is_inner_path(path) {
-            let detail = "must be a relative path without '..'";
-            causes.push(Cause::invalid(
-                format!("{field}.path"),
-                &item["path"],
-                detail,
-            ));
-        }
+        validate_path(item, &field, causes);
         validate_mode(item, "mode", &field, causes);
     }
 }

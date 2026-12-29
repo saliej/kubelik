@@ -12,11 +12,13 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use serde_json::Value;
+use time::{Duration, OffsetDateTime};
 
 use super::spec::{self, Context};
 use crate::api::configuration::{entries, entry};
 use crate::api::document::{at, items, text};
-use crate::api::{ApiError, CONFIG_MAPS, Registry, Resource, SECRETS, Scope};
+use crate::api::{ApiError, CONFIG_MAPS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, Scope};
+use crate::auth::tokens::Grant;
 
 /// The link to the current version.
 const CURRENT: &str = "..data";
@@ -35,7 +37,7 @@ pub(super) fn generated(pod: &Value) -> impl Iterator<Item = &Value> {
     volumes.filter(|volume| is_generated(volume))
 }
 
-/// The ConfigMaps and Secrets that a Pod refers to, as far as they exist.
+/// The objects that a Pod needs, as far as they exist.
 #[derive(Default)]
 pub(super) struct Objects(HashMap<(&'static str, String), Value>);
 
@@ -139,7 +141,13 @@ fn references(pod: &Value) -> impl Iterator<Item = (&'static Resource, String)> 
     }
     let maps = maps.into_iter().map(|name| (&CONFIG_MAPS, name));
     let secrets = secrets.into_iter().map(|name| (&SECRETS, name));
-    maps.chain(secrets).filter(|(_, name)| !name.is_empty())
+    let account = text(pod, &["spec", "serviceAccountName"]).to_owned();
+    let has_token = generated(pod)
+        .flat_map(|volume| items(at(volume, &["projected", "sources"])))
+        .any(|source| !source["serviceAccountToken"].is_null());
+    let account = has_token.then_some((&SERVICE_ACCOUNTS, account));
+    let all = maps.chain(secrets).chain(account);
+    all.filter(|(_, name)| !name.is_empty())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -169,6 +177,7 @@ pub(super) fn write(context: &Context, volume: &Value) -> io::Result<()> {
 /// Collect the files of a volume.
 fn files(context: &Context, volume: &Value) -> Result<Files, String> {
     let mut files = Files::new();
+    let directory = spec::volume_directory(context, text(volume, &["name"]));
     for kind in KINDS {
         let source = &volume[kind];
         if source.is_null() {
@@ -182,6 +191,12 @@ fn files(context: &Context, volume: &Value) -> Result<Files, String> {
         for source in items(&source["sources"]) {
             let kinds = source.as_object().into_iter().flatten();
             for (kind, source) in kinds.filter(|(_, source)| !source.is_null()) {
+                if kind == "serviceAccountToken" {
+                    let path = text(source, &["path"]);
+                    let contents = token(context, source, &directory.join(path))?.into_bytes();
+                    files.insert(path.to_owned(), File { contents, mode });
+                    continue;
+                }
                 add_source(context, &mut files, kind, source, mode)?;
             }
         }
@@ -243,6 +258,31 @@ fn add_source(
         }
     }
     Ok(())
+}
+
+/// The token in `file`, or a new one if that is missing or too old.
+fn token(context: &Context, source: &Value, file: &Path) -> Result<String, String> {
+    let name = text(context.pod, &["spec", "serviceAccountName"]);
+    let account = context.objects.find(&SERVICE_ACCOUNTS, name, source)?;
+    let audience = text(source, &["audience"]);
+    let grant = Grant {
+        account: account.unwrap_or(&Value::Null),
+        bound: Some(context.pod),
+        audiences: match audience {
+            "" => Vec::new(),
+            audience => vec![audience.to_owned()],
+        },
+        lifetime: source["expirationSeconds"].as_i64().map(Duration::seconds),
+    };
+    let now = OffsetDateTime::now_utc();
+    let existing = fs::read_to_string(file).ok();
+    match existing.filter(|token| context.tokens.is_fresh(token, &grant, now)) {
+        Some(token) => Ok(token),
+        None => context
+            .tokens
+            .issue(&grant, now)
+            .map_err(|error| error.message),
+    }
 }
 
 /// The contents of a file that describes the Pod.
@@ -358,10 +398,12 @@ fn read(directory: &Path) -> io::Result<Files> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use serde_json::json;
 
     use super::*;
+    use crate::auth::Issuer;
 
     fn objects() -> Objects {
         let map = json!({"kind": "ConfigMap", "data": {"app.conf": "a=1", "mode": "fast"}});
@@ -379,6 +421,7 @@ mod tests {
             resolver: String::new(),
             namespace: None,
             objects: objects(),
+            tokens: Arc::new(Issuer::random()),
         }
     }
 
@@ -520,5 +563,33 @@ mod tests {
         assert_eq!(names, expected);
         let mode = fs::metadata(directory.join("a")).expect("metadata");
         assert_eq!(mode.permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn tokens_stay_until_they_are_old() {
+        let directory = tempfile::tempdir().expect("directory");
+        let metadata = json!({"name": "web", "namespace": "demo", "uid": "1"});
+        let spec = json!({"serviceAccountName": "default"});
+        let pod = json!({"kind": "Pod", "metadata": metadata, "spec": spec});
+        let account = json!({"kind": "ServiceAccount", "metadata": metadata});
+        let mut context = context(&pod, directory.path());
+        context.objects = Objects::from([("ServiceAccount", "default", account)]);
+        let source = json!({"path": "token", "expirationSeconds": 600});
+        let sources = json!([{"serviceAccountToken": source}]);
+        let volume = json!({"name": "access", "projected": {"sources": sources}});
+        let read = || {
+            write(&context, &volume).expect("write");
+            let file = directory.path().join("volumes/access/token");
+            fs::read_to_string(file).expect("token")
+        };
+        let token = read();
+        assert_eq!(token.split('.').count(), 3);
+        assert_eq!(read(), token);
+
+        // Tokens of another key are not valid any more.
+        context.tokens = Arc::new(Issuer::random());
+        write(&context, &volume).expect("write");
+        let file = directory.path().join("volumes/access/token");
+        assert_ne!(fs::read_to_string(file).expect("token"), token);
     }
 }

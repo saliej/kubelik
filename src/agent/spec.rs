@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -15,6 +16,7 @@ use super::volumes::{self, Objects};
 use crate::api::configuration::entries;
 use crate::api::document::{at, items, name, text};
 use crate::api::{CONFIG_MAPS, SECRETS, quantity};
+use crate::auth::Issuer;
 
 /// Paths that show information about the host.
 const MASKED_PATHS: [&str; 11] = [
@@ -52,6 +54,7 @@ pub(super) struct Context<'a> {
     pub(super) resolver: String,
     pub(super) namespace: Option<&'a Namespace>,
     pub(super) objects: Objects,
+    pub(super) tokens: Arc<Issuer>,
 }
 
 impl Context<'_> {
@@ -803,6 +806,7 @@ mod tests {
             resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
             namespace: None,
             objects: Objects::default(),
+            tokens: Arc::new(Issuer::random()),
         }
     }
 

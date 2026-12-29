@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{streams, watch};
+use super::{protobuf, reviews, streams, watch};
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
     Propagation, Resource, RowObject, Scope, Written, table,
@@ -40,6 +40,9 @@ pub(super) async fn handle(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    if let Some(review) = reviews::find(request.uri().path()) {
+        return reviews::respond(state, review, request).await;
+    }
     // These need the connection itself.
     if let Some(Target {
         scope,
@@ -94,6 +97,15 @@ async fn handle_objects(
             let binding = parse_json(&headers, &body)?;
             blocking(move || state.registry.bind(&scope, &name, &binding)).await?;
             return Ok((StatusCode::CREATED, Json(success(None))).into_response());
+        }
+        Some("token") if scope.resource.kind == "ServiceAccount" => {
+            if method != Method::POST {
+                return Err(ApiError::method_not_allowed());
+            }
+            let request = parse(&headers, &body, "TokenRequest")?;
+            let name = name.unwrap_or_default();
+            let answer = blocking(move || reviews::issue(&state, &scope, &name, &request)).await?;
+            return Ok((StatusCode::CREATED, Json(answer)).into_response());
         }
         Some(_) => return Err(ApiError::unknown_path()),
     };
@@ -342,6 +354,21 @@ fn parse_json(headers: &HeaderMap, body: &[u8]) -> Result<Value, ApiError> {
     match media_type(headers) {
         "" | "application/json" => parse_body(body),
         other => Err(unsupported_media_type(other, "application/json")),
+    }
+}
+
+/// Parse a request for which kubectl uses Protobuf.
+pub(super) fn parse(headers: &HeaderMap, body: &[u8], kind: &str) -> Result<Value, ApiError> {
+    if media_type(headers) == protobuf::MEDIA_TYPE {
+        return protobuf::decode(body, kind);
+    }
+    let document = parse_json(headers, body)?;
+    match document["kind"].as_str() {
+        None => Ok(document),
+        Some(actual) if actual == kind => Ok(document),
+        Some(actual) => Err(ApiError::bad_request(format!(
+            "the object has kind {actual:?}, but the request needs {kind:?}"
+        ))),
     }
 }
 

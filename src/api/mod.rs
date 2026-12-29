@@ -12,10 +12,11 @@ mod lease;
 mod namespace;
 mod node;
 mod patch;
-mod pod;
+pub(crate) mod pod;
 mod resource;
 mod selector;
 mod service;
+pub(crate) mod service_account;
 mod table;
 mod validation;
 mod workload;
@@ -30,7 +31,7 @@ pub use error::{ApiError, Cause};
 pub use resource::{
     API_VERSION, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
     ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS,
-    RESOURCES, Resource, SECRETS, SERVICES, STATEFUL_SETS,
+    RESOURCES, REVIEWS, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
@@ -223,6 +224,10 @@ impl Registry {
         set_metadata(&mut document, "creationTimestamp", now_timestamp());
         if resource.has_generation {
             set_metadata(&mut document, "generation", 1);
+        }
+
+        if resource.kind == PODS.kind {
+            self.apply_service_account(scope, &mut document)?;
         }
 
         // Held until the object is stored, so that the namespace cannot disappear in between.
@@ -598,6 +603,42 @@ impl Registry {
                 Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    /// Give a new Pod the settings and the token of its ServiceAccount. Without it, the Pod is
+    /// refused.
+    fn apply_service_account(&self, scope: &Scope, pod: &mut Value) -> Result<(), ApiError> {
+        let account_name = service_account::name_of(pod).to_owned();
+        let accounts = Scope {
+            resource: &SERVICE_ACCOUNTS,
+            namespace: scope.namespace.clone(),
+        };
+        let mut account = self.get(&accounts, &account_name);
+        if matches!(&account, Err(error) if error.code == 404)
+            && account_name == service_account::DEFAULT
+        {
+            // The controller did not have time yet to prepare the namespace.
+            let document = json!({"metadata": {"name": account_name}});
+            account = match self.create(&accounts, document, FieldValidation::Ignore) {
+                Err(error) if error.reason == "AlreadyExists" => self.get(&accounts, &account_name),
+                result => result.map(|written| written.object),
+            };
+        }
+        match account {
+            Ok(account) => {
+                service_account::apply(pod, &account);
+                Ok(())
+            }
+            Err(error) if error.code == 404 && account_name != service_account::DEFAULT => {
+                let namespace = scope.namespace.as_deref().unwrap_or_default();
+                let detail = format!(
+                    "error looking up service account {namespace}/{account_name}: {}",
+                    error.message
+                );
+                Err(ApiError::forbidden(&PODS, name(pod), &detail))
+            }
+            Err(error) => Err(error),
         }
     }
 

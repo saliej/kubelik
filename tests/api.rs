@@ -1423,3 +1423,84 @@ fn service_rules_are_checked() {
     let cells = row("endpoints", json!({"subsets": [subset]}));
     assert_eq!(cells, ["10.42.0.1:80,10.42.0.2:80"]);
 }
+
+#[test]
+fn pods_get_the_settings_of_their_service_account() {
+    let fixture = Fixture::new();
+    let accounts = scope("serviceaccounts", Some("default"));
+    let mount = |pod: &Value| pod["spec"]["containers"][0]["volumeMounts"][0].clone();
+
+    // The default account does not have to exist yet.
+    let created = fixture.create(&pods("default"), pod("plain"));
+    assert_eq!(created["spec"]["serviceAccountName"], "default");
+    assert_eq!(created["spec"]["serviceAccount"], "default");
+    assert!(fixture.exists(&accounts, "default"));
+    let path = "/var/run/secrets/kubernetes.io/serviceaccount";
+    assert_eq!(mount(&created)["mountPath"], path);
+    assert_eq!(mount(&created)["readOnly"], true);
+    let volume = &created["spec"]["volumes"][0];
+    assert_eq!(volume["name"], mount(&created)["name"]);
+    let token = &volume["projected"]["sources"][0]["serviceAccountToken"];
+    assert_eq!(*token, json!({"path": "token", "expirationSeconds": 3607}));
+
+    let mut other = pod("other");
+    other["spec"]["serviceAccountName"] = "builder".into();
+    let error = fixture
+        .try_create(&pods("default"), other.clone())
+        .expect_err("missing account");
+    assert_eq!(error.code, 403);
+    let account = json!({
+        "metadata": {"name": "builder"},
+        "automountServiceAccountToken": false,
+        "imagePullSecrets": [{"name": "registry"}],
+    });
+    fixture.create(&accounts, account);
+    let created = fixture.create(&pods("default"), other.clone());
+    let secrets = json!([{"name": "registry"}]);
+    assert_eq!(created["spec"]["imagePullSecrets"], secrets);
+    assert!(mount(&created).is_null());
+
+    // The Pod decides if both say something.
+    other["metadata"]["name"] = "third".into();
+    other["spec"]["automountServiceAccountToken"] = true.into();
+    other["spec"]["imagePullSecrets"] = json!([{"name": "own"}]);
+    let created = fixture.create(&pods("default"), other);
+    assert_eq!(created["spec"]["imagePullSecrets"][0]["name"], "own");
+    assert_eq!(mount(&created)["mountPath"], path);
+
+    // Somebody who mounts something else there does not want the token.
+    let mut own = pod("own");
+    own["spec"]["volumes"] = json!([{"name": "mine", "emptyDir": {}}]);
+    own["spec"]["containers"][0]["volumeMounts"] = json!([{"name": "mine", "mountPath": path}]);
+    let created = fixture.create(&pods("default"), own);
+    assert_eq!(created["spec"]["volumes"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn token_volumes_are_checked() {
+    let fixture = Fixture::new();
+    let create = |name: &str, token: Value| {
+        let mut pod = pod(name);
+        let projected = json!({"sources": [{"serviceAccountToken": token}]});
+        pod["spec"]["volumes"] = json!([{"name": "token", "projected": projected}]);
+        fixture.try_create(&pods("default"), pod)
+    };
+    let source = |pod: &Value| {
+        pod["spec"]["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"].clone()
+    };
+    let created = create("web", json!({"path": "token"})).expect("valid");
+    assert_eq!(source(&created)["expirationSeconds"], 3600);
+
+    let field = "spec.volumes[0].projected.sources[0].serviceAccountToken";
+    for (token, name) in [
+        (json!({"path": ""}), "path"),
+        (json!({"path": "../token"}), "path"),
+        (
+            json!({"path": "t", "expirationSeconds": 599}),
+            "expirationSeconds",
+        ),
+    ] {
+        let error = create("bad", token).expect_err("invalid");
+        assert_eq!(fields(&error), [format!("{field}.{name}")]);
+    }
+}

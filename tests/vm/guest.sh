@@ -519,6 +519,19 @@ MANIFEST
     return 1
 }
 
+# tokens_work: check that a token in a Pod proves the identity of the Pod.
+tokens_work() {
+    local directory=/var/run/secrets/kubernetes.io/serviceaccount token review
+    token=$(admin exec web -- cat "$directory/token") || return 1
+    admin exec web -- cat "$directory/ca.crt" | cmp - /var/lib/konex/pki/ca.crt || return 1
+    review=$(printf '{"apiVersion": "%s", "kind": "TokenReview", "spec": {"token": "%s"}}' \
+        authentication.k8s.io/v1 "$token" |
+        admin create --raw /apis/authentication.k8s.io/v1/tokenreviews -f -) || return 1
+    echo "$review" | grep '"username":"system:serviceaccount:default:default"' &&
+        admin create token default --duration 10m >/dev/null &&
+        ! admin create token missing
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -648,6 +661,7 @@ kill $!
 check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
+check "tokens identify Pods" tokens_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

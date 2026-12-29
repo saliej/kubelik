@@ -22,6 +22,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
+use crate::auth::tokens::new_key;
 use crate::files::write_atomically;
 
 const CA_NAME: &str = "konex-ca";
@@ -161,6 +162,18 @@ pub fn ensure(
         node,
         issued,
     })
+}
+
+/// Load the key that signs the tokens of ServiceAccounts, creating it if it is missing. Returns its
+/// path and its PEM form.
+pub fn token_key(directory: &Path) -> Result<(PathBuf, String), PkiError> {
+    let path = directory.join("service-account.key");
+    if let Some(key) = read_key(&path)? {
+        return Ok((path, key));
+    }
+    let key = new_key().map_err(issue_error("service-account"))?;
+    write(&path, &key, 0o600)?;
+    Ok((path, key))
 }
 
 struct Ca {

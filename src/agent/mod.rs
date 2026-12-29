@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 
 use crate::api::document::text;
 use crate::api::{ApiError, CONFIG_MAPS, Filter, PODS, Registry, SECRETS, Scope};
+use crate::auth::Issuer;
 use crate::controllers::changed_since;
 use crate::datastore::StoreError;
 pub use access::{Access, Session, Streams};
@@ -61,6 +62,8 @@ pub struct Settings {
 struct Node {
     registry: Arc<Registry>,
     client: Client,
+    /// Issues the tokens of Pods.
+    tokens: Arc<Issuer>,
     address: IpAddr,
     /// Contains a directory for each Pod.
     pods: PathBuf,
@@ -83,7 +86,12 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Run Pods until the server stops. Their containers continue without the agent.
-pub async fn run(registry: Arc<Registry>, settings: Settings, stopping: watch::Receiver<bool>) {
+pub async fn run(
+    registry: Arc<Registry>,
+    tokens: Arc<Issuer>,
+    settings: Settings,
+    stopping: watch::Receiver<bool>,
+) {
     let mut end = stopping.clone();
     let mut supervisor = None;
     let work = async {
@@ -98,7 +106,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings, stopping: watch::R
         supervisor = Some(tokio::spawn(runtime.clone().supervise(stopping)));
         // Workers have no state that matters, so that starting again is always possible.
         loop {
-            let Err(error) = work(registry.clone(), &settings, &runtime).await;
+            let Err(error) = work(registry.clone(), tokens.clone(), &settings, &runtime).await;
             error!("the agent has to start again: {error}");
             report_failure(&registry, &settings, &error).await;
             sleep(RETRY).await;
@@ -132,6 +140,7 @@ async fn prepare(registry: &Arc<Registry>, settings: &Settings) -> Result<Runtim
 /// Manage Pods until something unexpected happens.
 async fn work(
     registry: Arc<Registry>,
+    tokens: Arc<Issuer>,
     settings: &Settings,
     runtime: &Runtime,
 ) -> Result<Infallible, Error> {
@@ -152,6 +161,7 @@ async fn work(
     let node = Arc::new(Node {
         registry: registry.clone(),
         client: client.clone(),
+        tokens,
         address,
         pods: runtime.data.join("pods"),
         systemd: runtime.uses_systemd(),

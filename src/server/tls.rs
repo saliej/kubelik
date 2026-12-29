@@ -1,4 +1,4 @@
-//! TLS setup and client identities.
+//! TLS setup and the identities in client certificates.
 
 use std::sync::Arc;
 
@@ -9,27 +9,8 @@ use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{Error, RootCertStore, ServerConfig, ServerConnection};
 use x509_parser::parse_x509_certificate;
 
+use crate::auth::{AUTHENTICATED, Identity};
 use crate::pki::Pki;
-
-/// The user of a connection, taken from its client certificate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Identity {
-    pub(super) user: String,
-    pub(super) groups: Vec<String>,
-}
-
-impl Identity {
-    fn anonymous() -> Self {
-        Self {
-            user: "system:anonymous".to_owned(),
-            groups: vec!["system:unauthenticated".to_owned()],
-        }
-    }
-
-    pub(super) fn is_in(&self, group: &str) -> bool {
-        self.groups.iter().any(|name| name == group)
-    }
-}
 
 /// Accept clients without a certificate, but reject certificates of other authorities.
 pub(super) fn server_config(pki: &Pki) -> Result<ServerConfig, Error> {
@@ -72,8 +53,8 @@ fn certificate_identity(certificate: &CertificateDer<'_>) -> Option<Identity> {
     let groups = subject
         .iter_organization()
         .filter_map(|name| name.as_str().ok())
-        .chain(["system:authenticated"])
+        .chain([AUTHENTICATED])
         .map(str::to_owned)
         .collect();
-    Some(Identity { user, groups })
+    Some(Identity::new(user, groups))
 }
