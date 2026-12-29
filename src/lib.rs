@@ -15,6 +15,7 @@ mod files;
 pub mod kubeconfig;
 pub mod pki;
 pub mod server;
+mod tree;
 
 /// The Konex package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -17,7 +17,6 @@ mod spec;
 mod state;
 mod storage;
 mod sub_path;
-mod tree;
 mod volumes;
 mod worker;
 

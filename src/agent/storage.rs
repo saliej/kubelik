@@ -13,11 +13,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
-use super::{Error, Node, RETRY, blocking, tree};
+use super::{Error, Node, RETRY, blocking};
 use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::storage::{USED_ANNOTATION, VOLUME_FINALIZER, requested};
 use crate::api::{
@@ -28,7 +29,7 @@ use crate::controllers::{
     EventKind, NODE_ANNOTATION, PROVISIONED_ANNOTATION, PROVISIONER_ANNOTATION, changed_since,
     record, record_once,
 };
-use crate::files;
+use crate::{files, tree};
 
 /// The name in StorageClasses.
 const PROVISIONER: &str = "konex.dev/local-path";
@@ -267,11 +268,24 @@ impl Node {
         if !path.is_dir() {
             return Err(format!("the directory {path:?} does not exist"));
         }
+        // Without its disk, this directory would still exist.
+        if is_mount_point(&path).map_err(|error| format!("cannot use {path:?}: {error}"))? {
+            return Err(format!(
+                "the path {path:?} is a mount point, use a directory inside of it"
+            ));
+        }
         Ok(path)
     }
 
     /// Remove the directory of a volume that nobody can use anymore, unless it should stay.
     fn remove_volume(&self, volume: &Value) -> Result<(), String> {
+        // Removing other volumes takes time, in which somebody can have decided to keep this one.
+        let scope = scope_of(&PERSISTENT_VOLUMES, volume);
+        let volume = &match self.registry.get(&scope, name(volume)) {
+            Ok(current) if uid(&current) == uid(volume) => current,
+            Err(error) if error.code != 404 => return Err(error.message),
+            _ => return Ok(()),
+        };
         let finalizers = items(at(volume, &["metadata", "finalizers"]));
         let has = |finalizer: &str| finalizers.iter().any(|entry| entry == finalizer);
         if has(VOLUME_FINALIZER) || !has(FINALIZER) {
@@ -287,7 +301,8 @@ impl Node {
             .iter()
             .filter(|entry| *entry != FINALIZER)
             .collect();
-        let change = json!({"metadata": {"finalizers": others}});
+        let version = &volume["metadata"]["resourceVersion"];
+        let change = json!({"metadata": {"finalizers": others, "resourceVersion": version}});
         match patch(
             &self.registry,
             &PERSISTENT_VOLUMES,
@@ -295,7 +310,8 @@ impl Node {
             Part::Main,
             change,
         ) {
-            Err(error) if error.code != 404 => Err(error.message),
+            // A change in the meantime causes another pass.
+            Err(error) if ![404, 409].contains(&error.code) => Err(error.message),
             _ => Ok(()),
         }
     }
@@ -327,6 +343,11 @@ impl Node {
             None => files::remove_tree(path),
         }
     }
+}
+
+fn is_mount_point(path: &Path) -> io::Result<bool> {
+    let status = statx(CWD, path, AtFlags::empty(), StatxFlags::empty())?;
+    Ok(status.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
 }
 
 /// Create the directory of a volume, which containers with any user can use.
@@ -444,11 +465,15 @@ impl Node {
                 }
             };
             let result = show_usage(registry, claim, volume, used);
-            // The claim can be gone by now.
+            // The claim can be gone or replaced by now.
             if let Err(error) = result
-                && error.code != 404
+                && ![404, 409].contains(&error.code)
             {
-                return Err(error);
+                warn!(
+                    "cannot show the size of volume {}: {}",
+                    name(volume),
+                    error.message
+                );
             }
         }
         Ok(())
@@ -510,6 +535,13 @@ mod tests {
         ] {
             assert_eq!(size_text(bytes), expected);
         }
+    }
+
+    #[test]
+    fn mount_points_are_recognized() {
+        let directory = tempfile::tempdir().expect("create temp directory");
+        assert!(!is_mount_point(directory.path()).expect("status"));
+        assert!(is_mount_point(Path::new("/proc")).expect("status"));
     }
 
     #[test]

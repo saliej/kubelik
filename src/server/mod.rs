@@ -53,6 +53,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the agent may take to stop containerd during shutdown.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long operations on files may take to finish during shutdown.
+const BLOCKING_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the agent may take to stop all Pods when the machine shuts down.
 const HALT_TIMEOUT: Duration = Duration::from_secs(75);
 /// Watch history is kept for one to two of these intervals.
@@ -132,75 +134,77 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     let tls = TlsAcceptor::from(Arc::new(tls::server_config(&pki)?));
 
     let address = SocketAddr::new(config.api.bind_address, config.api.port);
-    tokio::runtime::Runtime::new()
-        .map_err(ServerError::Runtime)?
-        .block_on(async {
-            let mut signals = Signals::new().map_err(ServerError::Runtime)?;
-            let listener = TcpListener::bind(address)
-                .await
-                .map_err(|source| ServerError::Listen { address, source })?;
+    let runtime = tokio::runtime::Runtime::new().map_err(ServerError::Runtime)?;
+    let result = runtime.block_on(async {
+        let mut signals = Signals::new().map_err(ServerError::Runtime)?;
+        let listener = TcpListener::bind(address)
+            .await
+            .map_err(|source| ServerError::Listen { address, source })?;
 
-            let url = kubeconfig::server_url(address.ip(), address.port());
-            let kubeconfig_path = data_dir.join("admin.kubeconfig");
-            kubeconfig::write(&kubeconfig_path, &kubeconfig::render(&url, &pki))
-                .map_err(io_error(&kubeconfig_path))?;
-            info!(
-                "serving the API at {url}; administrator kubeconfig: {}",
-                kubeconfig_path.display()
-            );
-            notify::send("READY=1");
+        let url = kubeconfig::server_url(address.ip(), address.port());
+        let kubeconfig_path = data_dir.join("admin.kubeconfig");
+        kubeconfig::write(&kubeconfig_path, &kubeconfig::render(&url, &pki))
+            .map_err(io_error(&kubeconfig_path))?;
+        info!(
+            "serving the API at {url}; administrator kubeconfig: {}",
+            kubeconfig_path.display()
+        );
+        notify::send("READY=1");
 
-            let cleaning = tokio::spawn(clean_regularly(registry.clone()));
-            let stopping = watch_channel::Sender::new(false);
-            let settings = agent_settings(config, node_name);
-            let controllers = tokio::spawn(controllers::run(
-                registry.clone(),
-                controllers::Settings {
-                    authority: authority.clone(),
-                    api_port: config.api.port,
-                    // They run in Pods.
-                    addons: settings.is_some().then_some(config.addons),
-                },
-            ));
-            let access = settings.as_ref().map(agent::Access::new);
-            let (halt, halting) = oneshot::channel();
-            let (sockets, incoming) = mpsc::channel(1);
-            let listeners = Listeners {
-                main: listener,
-                inside: None,
-                incoming,
-            };
-            let agent = settings
-                .map(|settings| {
-                    let tokens = authority.tokens.clone();
-                    agent::run(
-                        registry.clone(),
-                        tokens,
-                        settings,
-                        sockets,
-                        halting,
-                        stopping.subscribe(),
-                    )
-                })
-                .map(tokio::spawn);
-            let router = http::router(http::AppState {
-                registry,
-                authority,
-                authorizer: Arc::default(),
-                stopping: stopping.subscribe(),
-                access,
-            });
-            serve(listeners, tls, router, &mut signals, &stopping, halt).await;
-            cleaning.abort();
-            controllers.abort();
-            if let Some(agent) = agent
-                && timeout(AGENT_TIMEOUT, agent).await.is_err()
-            {
-                warn!("the agent does not stop");
-            }
-            info!("stopped");
-            Ok(())
-        })
+        let cleaning = tokio::spawn(clean_regularly(registry.clone()));
+        let stopping = watch_channel::Sender::new(false);
+        let settings = agent_settings(config, node_name);
+        let controllers = tokio::spawn(controllers::run(
+            registry.clone(),
+            controllers::Settings {
+                authority: authority.clone(),
+                api_port: config.api.port,
+                // They run in Pods.
+                addons: settings.is_some().then_some(config.addons),
+            },
+        ));
+        let access = settings.as_ref().map(agent::Access::new);
+        let (halt, halting) = oneshot::channel();
+        let (sockets, incoming) = mpsc::channel(1);
+        let listeners = Listeners {
+            main: listener,
+            inside: None,
+            incoming,
+        };
+        let agent = settings
+            .map(|settings| {
+                let tokens = authority.tokens.clone();
+                agent::run(
+                    registry.clone(),
+                    tokens,
+                    settings,
+                    sockets,
+                    halting,
+                    stopping.subscribe(),
+                )
+            })
+            .map(tokio::spawn);
+        let router = http::router(http::AppState {
+            registry,
+            authority,
+            authorizer: Arc::default(),
+            stopping: stopping.subscribe(),
+            access,
+        });
+        serve(listeners, tls, router, &mut signals, &stopping, halt).await;
+        cleaning.abort();
+        controllers.abort();
+        if let Some(agent) = agent
+            && timeout(AGENT_TIMEOUT, agent).await.is_err()
+        {
+            warn!("the agent does not stop");
+        }
+        info!("stopped");
+        Ok(())
+    });
+    // Work on the files of a volume can take much longer. The next start repeats it.
+    runtime.shutdown_timeout(BLOCKING_TIMEOUT);
+    result
 }
 
 /// Delete all containers and the state of the server. Returns files in the data directory that

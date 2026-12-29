@@ -252,7 +252,9 @@ impl Worker {
         let address = address.map_err(|error| error.to_string())?;
         let objects = self.objects(pod).await.map_err(|error| error.to_string())?;
         let context = self.context(pod, &address, objects);
-        spec::prepare(&context).map_err(|error| error.to_string())?;
+        // Volumes with many files take a while, in which everything else has to go on.
+        tokio::task::block_in_place(|| spec::prepare(&context))
+            .map_err(|error| error.to_string())?;
         spec::environment(&context, container)?;
         Ok(context)
     }

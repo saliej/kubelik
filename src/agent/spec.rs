@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::cri::v1::{self, NamespaceMode, Protocol};
 use super::cri::{CONTAINER_NAME, POD_NAME, POD_NAMESPACE, POD_UID};
 use super::namespace::{self, Namespace, Port};
+use super::sub_path;
 use super::volumes::{self, Objects};
-use super::{sub_path, tree};
 use crate::api::configuration::entries;
 use crate::api::document::{at, items, name, text};
 use crate::api::service::API_ADDRESS;
@@ -21,6 +21,7 @@ use crate::api::{CONFIG_MAPS, SECRETS, check_sub_path, quantity};
 use crate::auth::Issuer;
 use crate::controllers::{is_everywhere, short_hash};
 use crate::files::SUB_PATHS;
+use crate::tree;
 
 /// Paths that show information about the host.
 const MASKED_PATHS: [&str; 11] = [

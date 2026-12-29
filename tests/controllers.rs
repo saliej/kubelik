@@ -2365,6 +2365,25 @@ fn volumes_are_provisioned_when_a_pod_needs_them() {
 }
 
 #[test]
+fn an_exclusive_claim_has_one_user() {
+    let cluster = Cluster::new();
+    let mut document = claim("a", "1Gi");
+    document["spec"]["accessModes"] = json!(["ReadWriteOncePod"]);
+    document["spec"]["storageClassName"] = "".into();
+    let mut disk = volume("disk", "1Gi");
+    disk["spec"]["accessModes"] = json!(["ReadWriteOncePod"]);
+    cluster.create(&PERSISTENT_VOLUMES, disk);
+    document["spec"]["volumeName"] = "disk".into();
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, document);
+    // Both wait for a node in the same pass.
+    cluster.create(&PODS, pod("one", &uses_claim("a")));
+    cluster.create(&PODS, pod("two", &uses_claim("a")));
+    cluster.settle();
+    let assigned = |name: &str| cluster.get(&PODS, name)["spec"]["nodeName"].is_string();
+    assert!(assigned("one") != assigned("two"));
+}
+
+#[test]
 fn pods_follow_their_volumes() {
     let cluster = Cluster::new();
     cluster.add_node(

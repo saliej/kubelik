@@ -35,7 +35,8 @@ The value is up to ten minutes old. Claims can become larger, but not smaller.
 ## Other disks, and volumes that stay
 
 Create another class. The directory in `path` must exist, and in rootless mode it must belong to your
-user. With `Retain`, files stay when the claim is deleted:
+user. It cannot be the mount point of the disk itself, because Konex could then not notice that the
+disk is missing. With `Retain`, files stay when the claim is deleted:
 
 ```yaml
 apiVersion: storage.k8s.io/v1

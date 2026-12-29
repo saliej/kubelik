@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
+use crate::tree;
+
 /// Marks the file systems that Konex mounts for volumes, so that it only unmounts its own.
 const MEMORY: &str = "konex-volume";
 /// Contains the mounted parts of volumes in the directory of a Pod.
@@ -62,7 +64,7 @@ pub(crate) fn remove_tree(directory: &Path) -> io::Result<()> {
         let message = format!("not removed, because {} is still mounted", mount.display());
         return Err(io::Error::other(message));
     }
-    fs::remove_dir_all(directory)
+    tree::remove(&directory)
 }
 
 /// Mount a file system in memory at an existing directory unless there already is one. Returns

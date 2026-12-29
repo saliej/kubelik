@@ -83,9 +83,10 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
 
     let has_claims = waiting.iter().any(|pod| claims_of(pod).next().is_some());
     let storage = has_claims.then(|| Storage::load(pass)).transpose()?;
+    let mut assigned = Vec::new();
     for pod in waiting {
         let claims = match &storage {
-            Some(storage) => Claims::of(pod, storage, &pods),
+            Some(storage) => Claims::of(pod, storage, &pods, &assigned),
             None => Ok(Claims::default()),
         };
         let claims = match claims {
@@ -114,6 +115,7 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
             let node = nodes[index].document;
             // The Pod has to wait for its volumes, which can depend on the node.
             let result = if claims.unbound.is_empty() {
+                assigned.push(pod);
                 assign(pass, pod, node)
             } else {
                 let mut unbound = claims.unbound.iter();
@@ -150,8 +152,14 @@ struct Claims<'a> {
 }
 
 impl<'a> Claims<'a> {
-    /// The error explains why no node is possible yet.
-    fn of(pod: &Value, storage: &'a Storage, pods: &[Value]) -> Result<Self, String> {
+    /// `assigned` has the Pods that only got their node after `pods` was loaded. The error explains
+    /// why no node is possible yet.
+    fn of(
+        pod: &Value,
+        storage: &'a Storage,
+        pods: &[Value],
+        assigned: &[&Value],
+    ) -> Result<Self, String> {
         let mut claims = Self {
             storage: Some(storage),
             ..Self::default()
@@ -183,13 +191,15 @@ impl<'a> Claims<'a> {
             let is_exclusive = items(at(claim, &["spec", "accessModes"]))
                 .iter()
                 .any(|mode| mode == "ReadWriteOncePod");
+            let has_node = |other: &&Value| {
+                !text(other, &["spec", "nodeName"]).is_empty() && !is_finished(other)
+            };
+            let mut users = pods.iter().filter(has_node).chain(assigned.iter().copied());
             let is_used = |other: &Value| {
                 namespace(other) == namespace(pod)
-                    && !text(other, &["spec", "nodeName"]).is_empty()
-                    && !is_finished(other)
                     && claims_of(other).any(|(used, _)| used == claim_name)
             };
-            if is_exclusive && pods.iter().any(is_used) {
+            if is_exclusive && users.any(is_used) {
                 return Err(
                     "node has pod using PersistentVolumeClaim with the same name and \
                      ReadWriteOncePod access mode"

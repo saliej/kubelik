@@ -39,8 +39,9 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::proxy::{self, Rules};
-use super::{Error, sub_path, tree};
+use super::{Error, sub_path};
 use crate::files;
+use crate::tree;
 
 pub(super) const SCOPE: &str = "konex-pods.scope";
 /// Connects the namespace to the host. The default of slirp4netns is also the network of virtual
