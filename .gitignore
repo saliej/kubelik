@@ -1,0 +1,20 @@
+# Build output
+/bin/
+/dist/
+/build/
+
+# Test and coverage artifacts
+*.test
+*.out
+coverage.*
+
+# Local configuration and state
+*.local.yaml
+.env
+.env.*
+
+# Editor and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
