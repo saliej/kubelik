@@ -1,0 +1,22 @@
+# VM tests
+
+These tests boot a clean Debian 13 VM with systemd and check a release archive in it, both as
+root and as a regular user. They take about 30 seconds after the first run, which downloads a
+330 MB image.
+
+```sh
+scripts/build-release.sh amd64
+tests/vm/run.sh
+```
+
+- QEMU and `genisoimage` are taken from the host if installed, otherwise from a Docker image
+  built from the `Dockerfile` here.
+- KVM is used when `/dev/kvm` is accessible. Without it, emulation is much slower; raise
+  `VM_TIMEOUT` (seconds, default 180).
+- The Debian image is pinned by build and checksum in `run.sh` and stored in `target/vm/`. It is
+  never modified.
+- The guest has no internet access, so tests also prove that Konex works offline.
+- On failure the VM console log is kept in `target/vm/console.log`.
+
+Add checks to `guest.sh`. Only amd64 is covered; arm64 needs an arm64 image, UEFI firmware, and
+emulation or a native runner.

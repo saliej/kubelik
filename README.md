@@ -10,7 +10,7 @@ The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [
 
 ## Build and test
 
-Requires Rust stable with edition 2024 support.
+Requires `rustup`, which installs the Rust version pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo build --release
@@ -19,7 +19,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --check
 ```
 
-The release binary is `target/release/knx`.
+The release binary is `target/release/knx`. For static release archives, see [building a release](docs/releasing.md).
 
 ## Quick start
 
@@ -61,5 +61,6 @@ Precedence is flags > `KNX_*` environment > config file > profile defaults > bui
 
 - [Implementation plan](docs/implementation-plan.md)
 - [Configuration reference](docs/configuration.md)
+- [Running with systemd](docs/systemd.md)
 - [Architecture decision records](docs/decisions/)
 - [Example configuration](config.example.json)

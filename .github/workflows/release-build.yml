@@ -1,0 +1,23 @@
+name: Release build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the version pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: scripts/build-release.sh
+      - run: target/x86_64-unknown-linux-musl/release/knx version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: knx-unsigned
+          path: dist/
+          if-no-files-found: error

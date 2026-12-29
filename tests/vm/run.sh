@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Boot a clean Debian VM and run tests/vm/guest.sh in it, as root and as a regular user.
+#
+# Usage: tests/vm/run.sh [ARCHIVE]    (default: dist/knx-VERSION-linux-amd64.tar.gz)
+#
+# Uses QEMU from the host if it is installed, otherwise from a Docker image.
+# VM_TIMEOUT sets the time limit in seconds (default: 180).
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+root=$PWD
+work=$root/target/vm
+timeout=${VM_TIMEOUT:-180}
+
+image_build=20261217-2695
+image=debian-13-genericcloud-amd64-$image_build.qcow2
+image_url=https://cloud.debian.org/images/cloud/trixie/$image_build/$image
+image_sha512=95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
+
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
+if [ ! -f "$archive" ]; then
+    echo "error: $archive not found; run scripts/build-release.sh amd64 first" >&2
+    exit 2
+fi
+
+mkdir -p "$work/images"
+if [ ! -f "$work/images/$image" ]; then
+    echo "Downloading $image"
+    curl --fail --location --silent --show-error --output "$work/images/$image.part" "$image_url"
+    mv "$work/images/$image.part" "$work/images/$image"
+fi
+echo "$image_sha512  $work/images/$image" | sha512sum --check --quiet
+
+run=$(mktemp -d "$work/run.XXXXXX")
+trap 'rm -rf "$run"' EXIT
+
+# The cloud-init seed disk also carries the files under test.
+seed=$run/seed
+mkdir "$seed"
+cp "$archive" "$seed/knx.tar.gz"
+cp tests/vm/guest.sh "$seed/guest.sh"
+cp packaging/systemd/system/konex.service "$seed/system.service"
+cp packaging/systemd/user/konex.service "$seed/user.service"
+echo "$version" >"$seed/version"
+echo "instance-id: konex-test" >"$seed/meta-data"
+cat >"$seed/user-data" <<'USERDATA'
+#cloud-config
+users:
+  - name: tester
+    shell: /bin/bash
+runcmd:
+  - mkdir -p /mnt/seed
+  - mount -o ro /dev/disk/by-label/cidata /mnt/seed
+  - bash /mnt/seed/guest.sh >/dev/ttyS1 2>&1
+power_state:
+  mode: poweroff
+USERDATA
+
+: >"$run/console.log"
+: >"$run/result.log"
+
+cat >"$run/boot.sh" <<'BOOT'
+set -eu
+cd "$1"
+genisoimage -quiet -output seed.iso -volid cidata -joliet -rational-rock seed
+# The image stays read-only: snapshot=on sends writes to a temporary file in TMPDIR.
+# restrict=on gives the guest a network link without access to the host or the internet.
+TMPDIR=$1 exec timeout "$3" qemu-system-x86_64 \
+    -accel kvm -accel tcg -cpu max -smp 2 -m 1024 \
+    -drive "file=$2,format=qcow2,if=virtio,snapshot=on" \
+    -drive file=seed.iso,format=raw,if=virtio,readonly=on \
+    -nic user,model=virtio-net-pci,restrict=on \
+    -display none -monitor none -no-reboot \
+    -serial file:console.log -serial file:result.log
+BOOT
+
+status=0
+if command -v qemu-system-x86_64 >/dev/null && command -v genisoimage >/dev/null; then
+    sh "$run/boot.sh" "$run" "$work/images/$image" "$timeout" || status=$?
+else
+    docker build --quiet --tag konex-vm-test tests/vm >/dev/null
+    devices=()
+    if [ -e /dev/kvm ]; then
+        devices=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)")
+    fi
+    docker run --rm --init --network none --user "$(id -u):$(id -g)" "${devices[@]}" \
+        --volume "$work:$work" konex-vm-test \
+        sh "$run/boot.sh" "$run" "$work/images/$image" "$timeout" || status=$?
+fi
+
+tr -d '\r' <"$run/result.log"
+if [ "$status" -eq 0 ] && grep --quiet '^RESULT: pass' "$run/result.log"; then
+    exit 0
+fi
+
+cp "$run/console.log" "$work/console.log"
+echo "error: VM test failed (QEMU exit status $status, 124 means timeout)" >&2
+echo "Console log: $work/console.log" >&2
+exit 1

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Build static release archives and checksums into dist/.
+#
+# Usage: scripts/build-release.sh [amd64] [arm64]    (default: both)
+#
+# Set MINISIGN_SECRET_KEY to a minisign secret key file to sign the checksums.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+root=$PWD
+dist=$root/dist
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+export SOURCE_DATE_EPOCH
+
+if [ "$#" -eq 0 ]; then
+    set -- amd64 arm64
+fi
+
+# The linker shipped with Rust links pure Rust musl binaries for both targets.
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+
+# Keep local paths out of the binaries so builds do not depend on who builds them or where.
+# With the rust-src component installed, standard library paths point into the toolchain.
+rust_source=$(rustc --print sysroot)/lib/rustlib/src/rust
+rust_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+RUSTFLAGS="--remap-path-prefix=$root=/konex"
+RUSTFLAGS+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+RUSTFLAGS+=" --remap-path-prefix=$rust_source=/rustc/$rust_commit"
+export RUSTFLAGS
+
+stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-release.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$dist"
+rm -f "$dist"/SHA256SUMS "$dist"/SHA256SUMS.minisig "$dist"/knx-*.tar.gz
+
+for arch in "$@"; do
+    case $arch in
+        amd64) target=x86_64-unknown-linux-musl ;;
+        arm64) target=aarch64-unknown-linux-musl ;;
+        *)
+            echo "error: unsupported architecture '$arch' (expected amd64 or arm64)" >&2
+            exit 2
+            ;;
+    esac
+
+    cargo build --release --locked --target "$target" --bin knx
+    binary=${CARGO_TARGET_DIR:-$root/target}/$target/release/knx
+
+    headers=$(readelf --program-headers "$binary")
+    if [[ $headers == *INTERP* ]]; then
+        echo "error: $binary is dynamically linked" >&2
+        exit 1
+    fi
+
+    if grep --quiet --text --fixed-strings "$HOME/" "$binary"; then
+        echo "error: $binary contains paths from $HOME" >&2
+        exit 1
+    fi
+
+    name=knx-$version-linux-$arch
+    install -d -m 0755 "$stage/$name"
+    install -m 0755 "$binary" "$stage/$name/knx"
+    install -m 0644 README.md config.example.json "$stage/$name/"
+    tar --create --directory "$stage" --sort=name --owner=0 --group=0 --numeric-owner \
+        --mtime="@$SOURCE_DATE_EPOCH" "$name" | gzip --no-name --best >"$dist/$name.tar.gz"
+done
+
+cd "$dist"
+sha256sum knx-*.tar.gz >SHA256SUMS
+
+if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
+    minisign -S -s "$MINISIGN_SECRET_KEY" -m SHA256SUMS -t "konex $version"
+fi
+
+cat SHA256SUMS
