@@ -30,7 +30,8 @@ All other failures come from features that do not exist yet:
 
 - API objects: certificate requests and trust bundles (`certificates.k8s.io`), and devices
   (`resource.k8s.io`). Lists ignore `limit` and always return everything.
-- Pods: changing resources in place, and images as volumes.
+- Pods: changing resources in place, images as volumes, and user namespaces. Pods with
+  `hostUsers: false` do not start, because they would have more rights than expected.
 - Storage: CSI drivers, block volumes, and snapshots. The tests for them are not part of conformance.
 - StatefulSets: the update strategy `Recreate`, which is not enabled by default in upstream either.
 - The test of the architecture needs two nodes, which Konex does not support.
