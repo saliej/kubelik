@@ -1,17 +1,21 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
+use std::sync::Arc;
+
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
-    DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES,
-    PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES,
-    Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry,
-    Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
+    DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter,
+    HORIZONTAL_POD_AUTOSCALERS, JOBS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
+    POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
+    SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::config::AddonsConfig;
-use konex::controllers::{Settings, reconcile};
+use konex::controllers::{Autoscaling, Settings, reconcile};
 use konex::datastore::Store;
 use konex::pki;
+use konex::usage::{ContainerCounter, Counter, Meter, Reading};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
@@ -23,6 +27,7 @@ const MAX_PASSES: usize = 200;
 struct Cluster {
     registry: Registry,
     settings: Settings,
+    meter: Arc<Meter>,
     now: OffsetDateTime,
     _dir: TempDir,
 }
@@ -69,6 +74,7 @@ impl Cluster {
         let dir = tempfile::tempdir().expect("create temp directory");
         let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
         let (_, key) = pki::token_key(dir.path()).expect("create key");
+        let meter = Arc::new(Meter::default());
         Self {
             registry: Registry::new(store).expect("create registry"),
             settings: Settings {
@@ -78,7 +84,9 @@ impl Cluster {
                 },
                 api_port: 6443,
                 addons: None,
+                autoscaling: Autoscaling::new(meter.clone()),
             },
+            meter,
             now: OffsetDateTime::now_utc(),
             _dir: dir,
         }
@@ -224,7 +232,11 @@ impl Cluster {
     fn set_ready(&self, pod: &str) {
         let since = self.now.format(&Rfc3339).expect("format");
         let ready = json!({"type": "Ready", "status": "True", "lastTransitionTime": since});
-        let status = json!({"status": {"phase": "Running", "conditions": [ready]}});
+        let status = json!({"status": {
+            "phase": "Running",
+            "startTime": since,
+            "conditions": [ready],
+        }});
         self.patch(&PODS, pod, Part::Status, status);
     }
 
@@ -2656,4 +2668,157 @@ fn roles_can_select_each_other() {
         let rules = cluster.get(&CLUSTER_ROLES, name)["rules"].clone();
         assert_eq!(rules.as_array().map(Vec::len), Some(2), "{rules}");
     }
+}
+
+/// Let some time pass in which every container needs `cpu` thousandths of a CPU.
+fn measure(cluster: &mut Cluster, minutes: i64, cpu: u64) {
+    cluster.now += Duration::minutes(minutes);
+    let pods = cluster.list(&PODS);
+    let read = |seconds: u64| {
+        let containers = pods.iter().map(|pod| {
+            let uid = pod["metadata"]["uid"].as_str().expect("uid");
+            ContainerCounter {
+                id: format!("{uid}-main"),
+                pod: uid.to_owned(),
+                name: "main".to_owned(),
+                counter: Counter {
+                    time: i64::try_from(seconds * 1_000_000_000).expect("time"),
+                    cpu: seconds * cpu * 1_000_000,
+                    memory: 64 << 20,
+                },
+            }
+        });
+        Reading {
+            node: None,
+            containers: containers.collect(),
+        }
+    };
+    let window = Duration::seconds(15);
+    cluster.meter.record(cluster.now - window, read(0));
+    cluster.meter.record(cluster.now, read(15));
+    cluster.run(|_| {});
+}
+
+fn autoscaled(spec: Value) -> Cluster {
+    let mut cluster = Cluster::new();
+    let mut web = deployment(2, "nginx:1");
+    web["spec"]["template"]["spec"]["containers"][0]["resources"] =
+        json!({"requests": {"cpu": "100m", "memory": "32Mi"}});
+    cluster.create(&DEPLOYMENTS, web);
+    let mut autoscaler = json!({
+        "metadata": {"name": "web"},
+        "spec": {
+            "maxReplicas": 7,
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "metrics": [{"type": "Resource", "resource": {
+                "name": "cpu",
+                "target": {"type": "Utilization", "averageUtilization": 50},
+            }}],
+        },
+    });
+    for (key, value) in spec.as_object().expect("spec") {
+        autoscaler["spec"][key] = value.clone();
+    }
+    cluster.create(&HORIZONTAL_POD_AUTOSCALERS, autoscaler);
+    cluster.run(|_| {});
+    // New Pods do not count immediately.
+    cluster.now += Duration::minutes(1);
+    cluster
+}
+
+fn autoscaler_condition(cluster: &Cluster, kind: &str) -> (String, String) {
+    let autoscaler = cluster.get(&HORIZONTAL_POD_AUTOSCALERS, "web");
+    let conditions = autoscaler["status"]["conditions"].as_array().cloned();
+    let conditions = conditions.expect("conditions");
+    let found = conditions.iter().find(|entry| entry["type"] == kind);
+    let found = found.expect("condition");
+    let field = |key: &str| found[key].as_str().expect("text").to_owned();
+    (field("status"), field("reason"))
+}
+
+fn is_condition(cluster: &Cluster, kind: &str, status: &str, reason: &str) {
+    let found = autoscaler_condition(cluster, kind);
+    assert_eq!((found.0.as_str(), found.1.as_str()), (status, reason));
+}
+
+#[test]
+fn autoscalers_follow_the_usage_of_pods() {
+    let size = |cluster: &Cluster| cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"].clone();
+    let mut cluster = autoscaled(json!({}));
+    is_condition(
+        &cluster,
+        "ScalingActive",
+        "False",
+        "FailedGetResourceMetric",
+    );
+    assert_eq!(size(&cluster), 2);
+
+    // Close enough to the target.
+    measure(&mut cluster, 1, 54);
+    assert_eq!(size(&cluster), 2);
+    is_condition(&cluster, "AbleToScale", "True", "ReadyForNewScale");
+    is_condition(&cluster, "ScalingActive", "True", "ValidMetricFound");
+    let status = cluster.get(&HORIZONTAL_POD_AUTOSCALERS, "web")["status"].clone();
+    assert_eq!(status["currentReplicas"], 2);
+    assert_eq!(
+        status["currentMetrics"][0]["resource"]["current"],
+        json!({"averageUtilization": 54, "averageValue": "54m"})
+    );
+
+    measure(&mut cluster, 1, 90);
+    assert_eq!(size(&cluster), 4);
+    is_condition(&cluster, "AbleToScale", "True", "SucceededRescale");
+    assert!(cluster.reasons().contains(&"SuccessfulRescale".to_owned()));
+
+    measure(&mut cluster, 1, 500);
+    assert_eq!(size(&cluster), 7);
+    is_condition(&cluster, "ScalingLimited", "True", "TooManyReplicas");
+
+    // Shrinking waits, in case the load comes back.
+    measure(&mut cluster, 1, 1);
+    assert_eq!(size(&cluster), 7);
+    is_condition(&cluster, "AbleToScale", "True", "ScaleDownStabilized");
+    measure(&mut cluster, 6, 1);
+    assert_eq!(size(&cluster), 1);
+}
+
+#[test]
+fn autoscalers_respect_their_limits() {
+    let size = |cluster: &Cluster| cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"].clone();
+    let one_at_a_time = json!({"policies": [{"type": "Pods", "value": 1, "periodSeconds": 60}]});
+    let mut cluster = autoscaled(json!({
+        "minReplicas": 3,
+        "behavior": {"scaleUp": one_at_a_time, "scaleDown": {"selectPolicy": "Disabled"}},
+    }));
+    // The minimum does not need a measurement.
+    assert_eq!(size(&cluster), 3);
+    measure(&mut cluster, 2, 500);
+    assert_eq!(size(&cluster), 4);
+    is_condition(&cluster, "ScalingLimited", "True", "ScaleUpLimit");
+    // The changes within the period count together.
+    cluster.now += Duration::seconds(20);
+    measure(&mut cluster, 0, 500);
+    assert_eq!(size(&cluster), 4);
+    measure(&mut cluster, 10, 1);
+    assert_eq!(size(&cluster), 4);
+
+    cluster.change(json!({"spec": {"replicas": 9}}));
+    measure(&mut cluster, 1, 1);
+    assert_eq!(size(&cluster), 7);
+    cluster.change(json!({"spec": {"replicas": 0}}));
+    measure(&mut cluster, 1, 1);
+    assert_eq!(size(&cluster), 0);
+    is_condition(&cluster, "ScalingActive", "False", "ScalingDisabled");
+}
+
+#[test]
+fn two_autoscalers_for_the_same_pods_do_nothing() {
+    let mut cluster = autoscaled(json!({}));
+    let mut other = cluster.get(&HORIZONTAL_POD_AUTOSCALERS, "web");
+    other["metadata"] = json!({"name": "other"});
+    other["status"] = Value::Null;
+    cluster.create(&HORIZONTAL_POD_AUTOSCALERS, other);
+    measure(&mut cluster, 2, 500);
+    is_condition(&cluster, "ScalingActive", "False", "AmbiguousSelector");
+    assert_eq!(cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"], 2);
 }

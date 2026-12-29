@@ -3,6 +3,7 @@
 use k8s_openapi::api::apps::v1::{
     ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet,
 };
+use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
@@ -27,8 +28,8 @@ use serde_json::{Value, json};
 
 use super::error::Cause;
 use super::{
-    batch, configuration, disruption, event, lease, limits, namespace, networking, node, pod,
-    priority, quota, rbac, runtime_class, service, storage, workload,
+    autoscaling, batch, configuration, disruption, event, lease, limits, namespace, networking,
+    node, pod, priority, quota, rbac, runtime_class, service, storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -557,6 +558,20 @@ pub static PRIORITY_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static HORIZONTAL_POD_AUTOSCALERS: Resource = Resource {
+    group: autoscaling::GROUP,
+    kind: "HorizontalPodAutoscaler",
+    plural: "horizontalpodautoscalers",
+    singular: "horizontalpodautoscaler",
+    short_names: &["hpa"],
+    categories: &["all"],
+    decode: decode::<HorizontalPodAutoscaler>,
+    set_defaults: autoscaling::set_defaults,
+    validate: autoscaling::validate,
+    has_generation: true,
+    ..BASE
+};
+
 pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
     group: "policy",
     kind: "PodDisruptionBudget",
@@ -677,7 +692,7 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 42] = [
+pub static RESOURCES: [&Resource; 43] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -698,6 +713,7 @@ pub static RESOURCES: [&Resource; 42] = [
     &DEPLOYMENTS,
     &REPLICA_SETS,
     &STATEFUL_SETS,
+    &HORIZONTAL_POD_AUTOSCALERS,
     &CRON_JOBS,
     &JOBS,
     &LEASES,
@@ -824,6 +840,7 @@ impl Resource {
     /// The version of a group. All groups have exactly one.
     pub fn version(group: &str) -> &'static str {
         match group {
+            autoscaling::GROUP => "v2",
             USAGE_GROUP => "v1beta1",
             _ => "v1",
         }

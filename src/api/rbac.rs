@@ -286,6 +286,14 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             &READ
         ),
         rule(
+            "autoscaling",
+            &[
+                "horizontalpodautoscalers",
+                "horizontalpodautoscalers/status",
+            ],
+            &READ
+        ),
+        rule(
             "batch",
             &["cronjobs", "cronjobs/status", "jobs", "jobs/status"],
             &READ
@@ -335,6 +343,7 @@ pub(super) fn cluster_roles() -> Vec<Value> {
         ),
         rule("", &["pods/eviction", "serviceaccounts/token"], &["create"]),
         rule("apps", &workloads, &WRITE),
+        rule("autoscaling", &["horizontalpodautoscalers"], &WRITE),
         rule("batch", &["cronjobs", "jobs"], &WRITE),
         rule(
             "coordination.k8s.io",

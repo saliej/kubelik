@@ -399,6 +399,7 @@ fn discovery_lists_the_resources() {
             "apps",
             "authentication.k8s.io",
             "authorization.k8s.io",
+            "autoscaling",
             "batch",
             "coordination.k8s.io",
             "discovery.k8s.io",

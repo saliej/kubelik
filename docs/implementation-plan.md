@@ -40,7 +40,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - ResourceQuotas and LimitRanges (ADR 0025).
 - Networking (ADR 0027), cluster DNS (ADR 0028), Ingresses (ADR 0029), and NetworkPolicies (ADR 0030).
 - PersistentVolumes, and a provisioner for local directories (ADR 0031, [storage](storage.md)).
-- Usage of nodes and Pods for `kubectl top` (ADR 0032).
+- Usage of nodes and Pods for `kubectl top` (ADR 0032), and HorizontalPodAutoscalers (ADR 0033).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, Helm, metrics, security, and lifecycle commands.
@@ -260,7 +260,7 @@ disk-usage accounting is visible in status. All of this is met.
 
 - Embedded add-on charts; Helm controller; managed labels, ownership visibility, drift reporting.
 - Done: `kubectl top`, without the metrics-server (ADR 0032).
-- Basic HPA.
+- Done: HorizontalPodAutoscalers for CPU and memory (ADR 0033).
 - `knx status` with component and add-on health; `/metrics`, event aggregation, structured logs.
 - Report on whether Helm rendering stays a bundled CLI or moves to a Rust implementation.
 

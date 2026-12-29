@@ -164,6 +164,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
                 api_port: config.api.port,
                 // They run in Pods.
                 addons: settings.is_some().then_some(config.addons),
+                autoscaling: controllers::Autoscaling::new(meter.clone()),
             },
         ));
         let access = settings.as_ref().map(agent::Access::new);

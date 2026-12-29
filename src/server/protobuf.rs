@@ -198,8 +198,14 @@ fn message_name(api_version: &str, kind: &str) -> Result<String, String> {
         "" => "core",
         package => package,
     };
-    let name = format!("{package}.{kind}");
-    if version != Resource::version(group) || !SCHEMA.contains_key(name.as_str()) {
+    let is_known = version == Resource::version(group);
+    let name = match (api_version, kind) {
+        // The only type of the older version that is still in use.
+        ("autoscaling/v1", "Scale") => "autoscaling.Scale".to_owned(),
+        _ if version == "v1" => format!("{package}.{kind}"),
+        _ => format!("{package}{version}.{kind}"),
+    };
+    if !(is_known || name == "autoscaling.Scale") || !SCHEMA.contains_key(name.as_str()) {
         return Err(format!("the type {kind:?} in {api_version:?} is unknown"));
     }
     Ok(name)
@@ -453,6 +459,16 @@ mod tests {
 
     #[test]
     fn damaged_bodies_are_refused() {
+        let hpa = body(
+            "autoscaling/v2",
+            "HorizontalPodAutoscaler",
+            &bytes(2, number(3, 5)),
+        );
+        assert_eq!(decode(&hpa).expect("autoscaler")["spec"]["maxReplicas"], 5);
+        let scale = body("autoscaling/v1", "Scale", &bytes(2, number(1, 5)));
+        assert_eq!(decode(&scale).expect("scale")["spec"]["replicas"], 5);
+        assert!(decode(&body("autoscaling/v1", "HorizontalPodAutoscaler", &[])).is_err());
+
         let good = body("v1", "Pod", &bytes(1, bytes(1, "web")));
         assert!(decode(&good).is_ok());
         assert!(decode(&good[1..]).is_err());

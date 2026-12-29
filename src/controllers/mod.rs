@@ -5,6 +5,7 @@
 //! do does not write, which ends the sequence of passes that a change causes.
 
 mod api_service;
+mod autoscaler;
 mod cluster_role;
 mod cron_job;
 mod daemon_set;
@@ -34,6 +35,7 @@ use time::{Duration, OffsetDateTime};
 use tokio::time::sleep;
 use tracing::{error, warn};
 
+pub use autoscaler::Autoscaling;
 pub(crate) use recorder::{EventKind, record, record_once};
 pub(crate) use revisions::short_hash;
 pub(crate) use scheduler::{host_ports, is_everywhere};
@@ -75,6 +77,7 @@ pub struct Settings {
     pub api_port: u16,
     /// `None` if add-ons cannot run here. They stay as they are.
     pub addons: Option<AddonsConfig>,
+    pub autoscaling: Autoscaling,
 }
 
 /// Collects when the next pass is necessary even if nothing changes.
@@ -138,7 +141,7 @@ impl Pass<'_> {
 type Controller = fn(&mut Pass, &Settings) -> Result<(), ApiError>;
 
 /// All controllers, in the order in which they run.
-const CONTROLLERS: [(&str, Controller); 16] = [
+const CONTROLLERS: [(&str, Controller); 17] = [
     ("garbage", |pass, _| garbage::collect(pass)),
     // Before Pods can start, because they need the certificate authority.
     ("service accounts", |pass, settings| {
@@ -158,6 +161,9 @@ const CONTROLLERS: [(&str, Controller); 16] = [
     ("cluster roles", |pass, _| cluster_role::reconcile(pass)),
     ("cron jobs", |pass, _| cron_job::reconcile(pass)),
     ("jobs", |pass, _| job::reconcile(pass)),
+    ("autoscalers", |pass, settings| {
+        autoscaler::reconcile(pass, &settings.autoscaling)
+    }),
     ("deployments", |pass, _| deployment::reconcile(pass)),
     ("replica sets", |pass, _| replica_set::reconcile(pass)),
     ("stateful sets", |pass, _| stateful_set::reconcile(pass)),

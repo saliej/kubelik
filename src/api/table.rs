@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use super::autoscaling::describe_metrics;
 use super::configuration::count;
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
 use super::networking::is_default_class;
@@ -157,6 +158,15 @@ pub fn table(
         "ConfigMap" => &[
             ("Name", "string", 0),
             ("Data", "integer", 0),
+            ("Age", "string", 0),
+        ],
+        "HorizontalPodAutoscaler" => &[
+            ("Name", "string", 0),
+            ("Reference", "string", 0),
+            ("Targets", "string", 0),
+            ("MinPods", "string", 0),
+            ("MaxPods", "string", 0),
+            ("Replicas", "string", 0),
             ("Age", "string", 0),
         ],
         "PodDisruptionBudget" => &[
@@ -337,6 +347,21 @@ pub fn table(
                     json!([name(object), text(object, &["status", "phase"]), age])
                 }
                 "ConfigMap" => json!([name(object), count(object), age]),
+                "HorizontalPodAutoscaler" => {
+                    let spec = &object["spec"];
+                    let target = |key: &str| text(spec, &["scaleTargetRef", key]);
+                    json!([
+                        name(object),
+                        format!("{}/{}", target("kind"), target("name")),
+                        describe_metrics(object),
+                        spec["minReplicas"].to_string(),
+                        spec["maxReplicas"],
+                        at(object, &["status", "currentReplicas"])
+                            .as_i64()
+                            .unwrap_or(0),
+                        age,
+                    ])
+                }
                 "PodDisruptionBudget" => {
                     let limit = |key: &str| match at(object, &["spec", key]) {
                         Value::Null => "N/A".to_owned(),

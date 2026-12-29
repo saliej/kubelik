@@ -17,6 +17,7 @@ PACKAGES = [
     "authentication",
     "authorization",
     "autoscaling",
+    "autoscaling/v2",
     "batch",
     "certificates",
     "coordination",
@@ -69,7 +70,11 @@ def package_of(path):
 
 def main():
     api, machinery = map(pathlib.Path, sys.argv[1:])
-    files = {package: api / package / "v1" / "types.go" for package in PACKAGES}
+    files = {}
+    for package in PACKAGES:
+        name, _, version = package.partition("/")
+        # Only packages with several versions need the version in their name.
+        files[name + version] = api / name / (version or "v1") / "types.go"
     files["meta"] = machinery / "pkg/apis/meta/v1/types.go"
     structs, aliases = {}, {}
     for package, path in files.items():

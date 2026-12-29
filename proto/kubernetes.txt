@@ -55,6 +55,29 @@ autoscaling.HorizontalPodAutoscalerStatus 1:observedGeneration:pointer:one:int 2
 autoscaling.Scale 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:autoscaling.ScaleSpec 3:status:omitempty:one:autoscaling.ScaleStatus
 autoscaling.ScaleSpec 1:replicas:omitempty:one:int
 autoscaling.ScaleStatus 1:replicas:always:one:int 2:selector:omitempty:one:string
+autoscalingv2.ContainerResourceMetricSource 1:name:always:one:string 2:target:always:one:autoscalingv2.MetricTarget 3:container:always:one:string
+autoscalingv2.ContainerResourceMetricStatus 1:name:always:one:string 2:current:always:one:autoscalingv2.MetricValueStatus 3:container:always:one:string
+autoscalingv2.CrossVersionObjectReference 1:kind:always:one:string 2:name:always:one:string 3:apiVersion:omitempty:one:string
+autoscalingv2.ExternalMetricSource 1:metric:always:one:autoscalingv2.MetricIdentifier 2:target:always:one:autoscalingv2.MetricTarget
+autoscalingv2.ExternalMetricStatus 1:metric:always:one:autoscalingv2.MetricIdentifier 2:current:always:one:autoscalingv2.MetricValueStatus
+autoscalingv2.HPAScalingPolicy 1:type:always:one:string 2:value:always:one:int 3:periodSeconds:always:one:int
+autoscalingv2.HPAScalingRules 3:stabilizationWindowSeconds:pointer:one:int 1:selectPolicy:pointer:one:string 2:policies:omitempty:list:autoscalingv2.HPAScalingPolicy 4:tolerance:pointer:one:quantity
+autoscalingv2.HorizontalPodAutoscaler 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:autoscalingv2.HorizontalPodAutoscalerSpec 3:status:omitempty:one:autoscalingv2.HorizontalPodAutoscalerStatus
+autoscalingv2.HorizontalPodAutoscalerBehavior 1:scaleUp:pointer:one:autoscalingv2.HPAScalingRules 2:scaleDown:pointer:one:autoscalingv2.HPAScalingRules
+autoscalingv2.HorizontalPodAutoscalerCondition 1:type:always:one:string 2:status:always:one:string 3:lastTransitionTime:omitempty:one:time 4:reason:omitempty:one:string 5:message:omitempty:one:string 6:observedGeneration:pointer:one:int
+autoscalingv2.HorizontalPodAutoscalerSpec 1:scaleTargetRef:always:one:autoscalingv2.CrossVersionObjectReference 2:minReplicas:pointer:one:int 3:maxReplicas:always:one:int 4:metrics:omitempty:list:autoscalingv2.MetricSpec 5:behavior:pointer:one:autoscalingv2.HorizontalPodAutoscalerBehavior
+autoscalingv2.HorizontalPodAutoscalerStatus 1:observedGeneration:pointer:one:int 2:lastScaleTime:pointer:one:time 3:currentReplicas:omitempty:one:int 4:desiredReplicas:always:one:int 5:currentMetrics:always:list:autoscalingv2.MetricStatus 6:conditions:omitempty:list:autoscalingv2.HorizontalPodAutoscalerCondition
+autoscalingv2.MetricIdentifier 1:name:always:one:string 2:selector:pointer:one:meta.LabelSelector
+autoscalingv2.MetricSpec 1:type:always:one:string 2:object:pointer:one:autoscalingv2.ObjectMetricSource 3:pods:pointer:one:autoscalingv2.PodsMetricSource 4:resource:pointer:one:autoscalingv2.ResourceMetricSource 7:containerResource:pointer:one:autoscalingv2.ContainerResourceMetricSource 5:external:pointer:one:autoscalingv2.ExternalMetricSource
+autoscalingv2.MetricStatus 1:type:always:one:string 2:object:pointer:one:autoscalingv2.ObjectMetricStatus 3:pods:pointer:one:autoscalingv2.PodsMetricStatus 4:resource:pointer:one:autoscalingv2.ResourceMetricStatus 7:containerResource:pointer:one:autoscalingv2.ContainerResourceMetricStatus 5:external:pointer:one:autoscalingv2.ExternalMetricStatus
+autoscalingv2.MetricTarget 1:type:always:one:string 2:value:pointer:one:quantity 3:averageValue:pointer:one:quantity 4:averageUtilization:pointer:one:int
+autoscalingv2.MetricValueStatus 1:value:pointer:one:quantity 2:averageValue:pointer:one:quantity 3:averageUtilization:pointer:one:int
+autoscalingv2.ObjectMetricSource 1:describedObject:always:one:autoscalingv2.CrossVersionObjectReference 2:target:always:one:autoscalingv2.MetricTarget 3:metric:always:one:autoscalingv2.MetricIdentifier
+autoscalingv2.ObjectMetricStatus 1:metric:always:one:autoscalingv2.MetricIdentifier 2:current:always:one:autoscalingv2.MetricValueStatus 3:describedObject:always:one:autoscalingv2.CrossVersionObjectReference
+autoscalingv2.PodsMetricSource 1:metric:always:one:autoscalingv2.MetricIdentifier 2:target:always:one:autoscalingv2.MetricTarget
+autoscalingv2.PodsMetricStatus 1:metric:always:one:autoscalingv2.MetricIdentifier 2:current:always:one:autoscalingv2.MetricValueStatus
+autoscalingv2.ResourceMetricSource 1:name:always:one:string 2:target:always:one:autoscalingv2.MetricTarget
+autoscalingv2.ResourceMetricStatus 1:name:always:one:string 2:current:always:one:autoscalingv2.MetricValueStatus
 batch.CronJob 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:batch.CronJobSpec 3:status:omitempty:one:batch.CronJobStatus
 batch.CronJobSpec 1:schedule:always:one:string 8:timeZone:pointer:one:string 2:startingDeadlineSeconds:pointer:one:int 3:concurrencyPolicy:omitempty:one:string 4:suspend:pointer:one:bool 5:jobTemplate:always:one:batch.JobTemplateSpec 6:successfulJobsHistoryLimit:pointer:one:int 7:failedJobsHistoryLimit:pointer:one:int
 batch.CronJobStatus 1:active:omitempty:list:core.ObjectReference 4:lastScheduleTime:pointer:one:time 5:lastSuccessfulTime:pointer:one:time
