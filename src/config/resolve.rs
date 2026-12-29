@@ -1,0 +1,353 @@
+use std::collections::BTreeMap;
+use std::env::VarError;
+use std::fmt::Display;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+
+use super::error::ConfigError;
+use super::model::{
+    ApiConfig, ConfigFile, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogLevel, Mode,
+    Profile, ResolvedConfig, Source,
+};
+use super::{
+    CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_API_PORT,
+    DEFAULT_DATASTORE_SNAPSHOT_INTERVAL_MINUTES, DEFAULT_DATASTORE_SNAPSHOT_RETENTION, EnvMap,
+    SCHEMA_VERSION, SYSTEM_DATA_DIR,
+};
+
+const ENV_KEYS: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "KNX_API_BIND",
+    "KNX_API_PORT",
+    "KNX_CONFIG",
+    "KNX_DATA_DIR",
+    "KNX_LOG_LEVEL",
+    "KNX_MODE",
+    "KNX_PROFILE",
+    "KNX_SNAPSHOT_INTERVAL_MINUTES",
+    "KNX_SNAPSHOT_RETENTION",
+];
+
+/// Capture the supported process environment without touching unrelated variables.
+pub fn process_environment() -> Result<EnvMap, ConfigError> {
+    let mut environment = BTreeMap::new();
+    for &key in ENV_KEYS {
+        match std::env::var(key) {
+            Ok(value) => {
+                environment.insert(key.to_owned(), value);
+            }
+            Err(VarError::NotPresent) => {}
+            Err(VarError::NotUnicode(_)) => {
+                return Err(ConfigError::Env {
+                    key,
+                    message: "value is not valid UTF-8".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(environment)
+}
+
+/// Resolve configuration from flags, environment, file, profile defaults, and built-ins.
+pub fn resolve_config(
+    overrides: &ConfigOverrides,
+    env: &EnvMap,
+) -> Result<ResolvedConfig, ConfigError> {
+    let config_file = discover_config_file(overrides, env)?;
+    let file = match &config_file {
+        Some(path) => load_config_file(path)?,
+        None => ConfigFile::default(),
+    };
+    let ConfigFile {
+        schema_version: file_schema_version,
+        profile: file_profile,
+        mode: file_mode,
+        data_dir: file_data_dir,
+        log_level: file_log_level,
+        api: file_api,
+        datastore: file_datastore,
+    } = file;
+    let api = file_api.unwrap_or_default();
+    let datastore = file_datastore.unwrap_or_default();
+
+    let (schema_version, schema_source) = match file_schema_version {
+        Some(version) => (version, Source::File),
+        None => (SCHEMA_VERSION, Source::Builtin),
+    };
+
+    let (profile, profile_source) = select(
+        overrides.profile,
+        parse_env::<Profile>(env, "KNX_PROFILE")?,
+        file_profile,
+        Profile::Home,
+        Source::Builtin,
+    );
+    let defaults = profile.defaults();
+    let (mode, mode_source) = select(
+        overrides.mode,
+        parse_env::<Mode>(env, "KNX_MODE")?,
+        file_mode,
+        defaults.mode,
+        Source::Profile,
+    );
+    let (log_level, log_level_source) = select(
+        overrides.log_level,
+        parse_env::<LogLevel>(env, "KNX_LOG_LEVEL")?,
+        file_log_level,
+        defaults.log_level,
+        Source::Profile,
+    );
+    let (bind_address, bind_source) = select(
+        overrides.api_bind_address,
+        parse_env::<IpAddr>(env, "KNX_API_BIND")?,
+        api.bind_address,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Source::Builtin,
+    );
+    let (port, port_source) = select(
+        overrides.api_port,
+        parse_env::<u16>(env, "KNX_API_PORT")?,
+        api.port,
+        DEFAULT_API_PORT,
+        Source::Builtin,
+    );
+    let (snapshot_interval_minutes, snapshot_interval_source) = select(
+        overrides.snapshot_interval_minutes,
+        parse_env::<u32>(env, "KNX_SNAPSHOT_INTERVAL_MINUTES")?,
+        datastore.snapshot_interval_minutes,
+        DEFAULT_DATASTORE_SNAPSHOT_INTERVAL_MINUTES,
+        Source::Builtin,
+    );
+    let (snapshot_retention, snapshot_retention_source) = select(
+        overrides.snapshot_retention,
+        parse_env::<u32>(env, "KNX_SNAPSHOT_RETENTION")?,
+        datastore.snapshot_retention,
+        DEFAULT_DATASTORE_SNAPSHOT_RETENTION,
+        Source::Builtin,
+    );
+
+    let (data_dir, data_dir_source) = if let Some(path) = &overrides.data_dir {
+        (path.clone(), Source::Flag)
+    } else if let Some(path) = env.get("KNX_DATA_DIR") {
+        (PathBuf::from(path.as_str()), Source::Env)
+    } else if let Some(path) = file_data_dir {
+        (path, Source::File)
+    } else {
+        (derive_data_dir(mode, env)?, Source::Derived)
+    };
+
+    validate(
+        &schema_version,
+        &data_dir,
+        port,
+        snapshot_interval_minutes,
+        snapshot_retention,
+    )?;
+
+    let mut sources = BTreeMap::new();
+    sources.insert("schemaVersion".to_owned(), schema_source);
+    sources.insert("profile".to_owned(), profile_source);
+    sources.insert("mode".to_owned(), mode_source);
+    sources.insert("dataDir".to_owned(), data_dir_source);
+    sources.insert("logLevel".to_owned(), log_level_source);
+    sources.insert("api.bindAddress".to_owned(), bind_source);
+    sources.insert("api.port".to_owned(), port_source);
+    sources.insert(
+        "datastore.snapshotIntervalMinutes".to_owned(),
+        snapshot_interval_source,
+    );
+    sources.insert(
+        "datastore.snapshotRetention".to_owned(),
+        snapshot_retention_source,
+    );
+
+    let effective = EffectiveConfig {
+        schema_version,
+        profile,
+        mode,
+        data_dir,
+        log_level,
+        api: ApiConfig { bind_address, port },
+        datastore: DatastoreConfig {
+            snapshot_interval_minutes,
+            snapshot_retention,
+        },
+    };
+
+    Ok(ResolvedConfig {
+        effective,
+        sources,
+        config_file,
+    })
+}
+
+fn select<T>(
+    flag: Option<T>,
+    env: Option<T>,
+    file: Option<T>,
+    fallback: T,
+    fallback_source: Source,
+) -> (T, Source) {
+    if let Some(value) = flag {
+        return (value, Source::Flag);
+    }
+    if let Some(value) = env {
+        return (value, Source::Env);
+    }
+    if let Some(value) = file {
+        return (value, Source::File);
+    }
+    (fallback, fallback_source)
+}
+
+fn parse_env<T>(env: &EnvMap, key: &'static str) -> Result<Option<T>, ConfigError>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    env.get(key)
+        .map(|raw| {
+            raw.parse::<T>().map_err(|error| ConfigError::Env {
+                key,
+                message: format!("invalid value {raw:?}: {error}"),
+            })
+        })
+        .transpose()
+}
+
+fn discover_config_file(
+    overrides: &ConfigOverrides,
+    env: &EnvMap,
+) -> Result<Option<PathBuf>, ConfigError> {
+    if let Some(path) = &overrides.config_path {
+        return Ok(Some(path.clone()));
+    }
+    if let Some(raw) = env.get("KNX_CONFIG") {
+        if raw.is_empty() {
+            return Err(ConfigError::Env {
+                key: "KNX_CONFIG",
+                message: "must not be empty".to_owned(),
+            });
+        }
+        return Ok(Some(PathBuf::from(raw.as_str())));
+    }
+    let Some(base) = xdg_base(env, "XDG_CONFIG_HOME", ".config")? else {
+        return Ok(None);
+    };
+    let candidate = base.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME);
+    if candidate.exists() {
+        Ok(Some(candidate))
+    } else {
+        Ok(None)
+    }
+}
+
+fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn derive_data_dir(mode: Mode, env: &EnvMap) -> Result<PathBuf, ConfigError> {
+    match mode {
+        Mode::Rootful => Ok(PathBuf::from(SYSTEM_DATA_DIR)),
+        Mode::Rootless => match xdg_base(env, "XDG_DATA_HOME", ".local/share")? {
+            Some(base) => Ok(base.join(CONFIG_DIR_NAME)),
+            None => Err(ConfigError::RootlessDataDir),
+        },
+    }
+}
+
+fn xdg_base(
+    env: &EnvMap,
+    variable: &'static str,
+    home_suffix: &str,
+) -> Result<Option<PathBuf>, ConfigError> {
+    if let Some(raw) = env.get(variable).filter(|raw| !raw.is_empty()) {
+        let path = PathBuf::from(raw.as_str());
+        if !path.is_absolute() {
+            return Err(ConfigError::Env {
+                key: variable,
+                message: "must be an absolute path".to_owned(),
+            });
+        }
+        return Ok(Some(path));
+    }
+    if let Some(raw) = env.get("HOME").filter(|raw| !raw.is_empty()) {
+        let home = PathBuf::from(raw.as_str());
+        if !home.is_absolute() {
+            return Err(ConfigError::Env {
+                key: "HOME",
+                message: "must be an absolute path".to_owned(),
+            });
+        }
+        return Ok(Some(home.join(home_suffix)));
+    }
+    Ok(None)
+}
+
+fn validate(
+    schema_version: &u32,
+    data_dir: &Path,
+    port: u16,
+    snapshot_interval_minutes: u32,
+    snapshot_retention: u32,
+) -> Result<(), ConfigError> {
+    let mut issues = Vec::new();
+    if *schema_version != SCHEMA_VERSION {
+        issues.push(format!(
+            "schemaVersion: unsupported version {schema_version}; supported version is {SCHEMA_VERSION}"
+        ));
+    }
+    validate_data_dir(data_dir, &mut issues);
+    if port == 0 {
+        issues.push("api.port: must be at least 1".to_owned());
+    }
+    if snapshot_interval_minutes == 0 {
+        issues.push("datastore.snapshotIntervalMinutes: must be at least 1".to_owned());
+    }
+    if snapshot_retention == 0 {
+        issues.push("datastore.snapshotRetention: must be at least 1".to_owned());
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid(issues))
+    }
+}
+
+fn validate_data_dir(path: &Path, issues: &mut Vec<String>) {
+    if !path.is_absolute() {
+        issues.push(format!(
+            "dataDir: must be an absolute path (got {})",
+            path.display()
+        ));
+        return;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        issues.push(format!(
+            "dataDir: must not contain '..' components (got {})",
+            path.display()
+        ));
+    }
+    if !path
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)))
+    {
+        issues.push(format!(
+            "dataDir: must not be the filesystem root (got {})",
+            path.display()
+        ));
+    }
+}

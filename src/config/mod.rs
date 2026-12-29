@@ -1,0 +1,35 @@
+//! JSON configuration loading, discovery, validation, and resolution.
+
+mod error;
+mod model;
+mod resolve;
+
+use std::collections::BTreeMap;
+
+pub use error::ConfigError;
+pub use model::{
+    ApiConfig, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogLevel, Mode, Profile,
+    ResolvedConfig, SCHEMA_VERSION, Source,
+};
+pub use resolve::{process_environment, resolve_config};
+
+/// Environment values used during configuration resolution.
+pub type EnvMap = BTreeMap<String, String>;
+
+/// Directory name used for Konex configuration and state under XDG base directories.
+pub const CONFIG_DIR_NAME: &str = "konex";
+
+/// Default configuration file name.
+pub const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Default state directory when running rootful.
+pub const SYSTEM_DATA_DIR: &str = "/var/lib/konex";
+
+/// Default API server port.
+pub const DEFAULT_API_PORT: u16 = 6443;
+
+/// Default datastore snapshot interval, in minutes.
+pub const DEFAULT_DATASTORE_SNAPSHOT_INTERVAL_MINUTES: u32 = 60;
+
+/// Default number of datastore snapshots retained.
+pub const DEFAULT_DATASTORE_SNAPSHOT_RETENTION: u32 = 24;

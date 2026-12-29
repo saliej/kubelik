@@ -1,0 +1,197 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+use thiserror::Error;
+
+use crate::VERSION;
+use crate::config::{
+    ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, Source,
+    process_environment, resolve_config,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "knx",
+    version,
+    about = "Konex — a lightweight Kubernetes distribution for your own machine",
+    arg_required_else_help = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    #[command(flatten)]
+    overrides: GlobalOverrides,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print the knx version
+    Version,
+    /// Inspect or validate configuration
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the effective configuration as JSON
+    Show {
+        /// Include the source of each setting and the loaded config file
+        #[arg(long)]
+        sources: bool,
+    },
+    /// Validate the effective configuration
+    Validate,
+}
+
+#[derive(Debug, Args, Default)]
+struct GlobalOverrides {
+    /// Path to the JSON configuration file (overrides KNX_CONFIG and discovery)
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Configuration profile: dev, home, or edge
+    #[arg(long, global = true, value_enum)]
+    profile: Option<Profile>,
+
+    /// Run mode: rootless or rootful
+    #[arg(long, global = true, value_enum)]
+    mode: Option<Mode>,
+
+    /// State directory (must be absolute)
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+
+    /// Log level: error, warn, info, debug, or trace
+    #[arg(long, global = true, value_enum)]
+    log_level: Option<LogLevel>,
+
+    /// API server bind address
+    #[arg(long, global = true, value_name = "ADDRESS")]
+    api_bind: Option<IpAddr>,
+
+    /// API server port
+    #[arg(long, global = true, value_name = "PORT")]
+    api_port: Option<u16>,
+
+    /// Datastore snapshot interval in minutes
+    #[arg(long, global = true, value_name = "MINUTES")]
+    snapshot_interval: Option<u32>,
+
+    /// Number of datastore snapshots to retain
+    #[arg(long, global = true, value_name = "COUNT")]
+    snapshot_retention: Option<u32>,
+}
+
+impl From<GlobalOverrides> for ConfigOverrides {
+    fn from(value: GlobalOverrides) -> Self {
+        Self {
+            config_path: value.config,
+            profile: value.profile,
+            mode: value.mode,
+            data_dir: value.data_dir,
+            log_level: value.log_level,
+            api_bind_address: value.api_bind,
+            api_port: value.api_port,
+            snapshot_interval_minutes: value.snapshot_interval,
+            snapshot_retention: value.snapshot_retention,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+enum CliError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShowOutput<'a> {
+    config: &'a EffectiveConfig,
+    config_file: Option<&'a Path>,
+    sources: &'a BTreeMap<String, Source>,
+}
+
+/// Run the `knx` command line with the provided arguments.
+pub fn run<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            return ExitCode::from(code as u8);
+        }
+    };
+
+    match execute(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "error: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<(), CliError> {
+    match cli.command {
+        Command::Version => {
+            write_stdout(format!("knx {VERSION}\n").as_bytes())?;
+        }
+        Command::Config { command } => {
+            let env = process_environment()?;
+            let overrides = ConfigOverrides::from(cli.overrides);
+            let resolved = resolve_config(&overrides, &env)?;
+
+            match command {
+                ConfigCommand::Show { sources } => {
+                    if sources {
+                        let output = ShowOutput {
+                            config: &resolved.effective,
+                            config_file: resolved.config_file.as_deref(),
+                            sources: &resolved.sources,
+                        };
+                        write_json(&output)?;
+                    } else {
+                        write_json(&resolved.effective)?;
+                    }
+                }
+                ConfigCommand::Validate => {
+                    write_stdout(b"configuration is valid\n")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_json<T: Serialize>(value: &T) -> Result<(), CliError> {
+    let mut buffer = Vec::new();
+    serde_json::to_writer_pretty(&mut buffer, value)?;
+    buffer.push(b'\n');
+    write_stdout(&buffer)?;
+    Ok(())
+}
+
+fn write_stdout(bytes: &[u8]) -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(bytes)?;
+    lock.flush()
+}

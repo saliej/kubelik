@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "profile": "home",
+  "mode": "rootless",
+  "logLevel": "info",
+  "api": {
+    "bindAddress": "127.0.0.1",
+    "port": 6443
+  },
+  "datastore": {
+    "snapshotIntervalMinutes": 60,
+    "snapshotRetention": 24
+  }
+}

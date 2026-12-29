@@ -1,4 +1,5 @@
 # Build output
+/target/
 /bin/
 /dist/
 /build/
@@ -9,7 +10,7 @@
 coverage.*
 
 # Local configuration and state
-*.local.yaml
+*.local.json
 .env
 .env.*
 
