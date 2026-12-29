@@ -19,6 +19,7 @@ use crate::api::document::{at, items, name, text};
 use crate::api::service::API_ADDRESS;
 use crate::api::{CONFIG_MAPS, SECRETS, check_sub_path, quantity};
 use crate::auth::Issuer;
+use crate::controllers::{is_everywhere, short_hash};
 use crate::files::SUB_PATHS;
 
 /// Paths that show information about the host.
@@ -125,26 +126,50 @@ const CLUSTER_DOMAIN: &str = "cluster.local";
 /// The Service of the DNS server, in the namespace `kube-system`. Programs expect this name.
 const DNS_SERVICE: &str = "kube-dns";
 
-/// Get the ports of the host that a sandbox uses. In the namespace of a regular user, requests
-/// arrive at another address than on the host, so that it must not be a condition there.
+/// Get the ports of the host that a sandbox uses, which have to lead to the namespace of a regular
+/// user. All requests arrive at the same address there. Several Pods can use one port at different
+/// addresses of the host, so such ports lead to another one of the namespace.
 pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
-    let mappings = config.port_mappings.iter_mut();
-    mappings
-        .filter(|mapping| mapping.host_port > 0)
-        .map(|mapping| Port {
+    let mut ports = Vec::new();
+    let mut moved = Vec::new();
+    for mapping in &mut config.port_mappings {
+        let is_everywhere = is_everywhere(&mapping.host_ip);
+        let mut port = Port {
             protocol: match mapping.protocol() {
                 Protocol::Tcp => "tcp".to_owned(),
                 Protocol::Udp => "udp".to_owned(),
                 Protocol::Sctp => "sctp".to_owned(),
             },
             address: match std::mem::take(&mut mapping.host_ip) {
-                address if address.is_empty() => "0.0.0.0".to_owned(),
+                _ if is_everywhere => "0.0.0.0".to_owned(),
                 address => address,
             },
             number: mapping.host_port,
             target: None,
-        })
-        .collect()
+        };
+        if !is_everywhere {
+            // Pods in the namespace can use the port at its address without the detour.
+            mapping.host_ip.clone_from(&port.address);
+            let target = moved_port(&port.address, port.number);
+            port.target = Some(target);
+            moved.push(v1::PortMapping {
+                host_port: target,
+                host_ip: String::new(),
+                ..mapping.clone()
+            });
+        }
+        ports.push(port);
+    }
+    config.port_mappings.extend(moved);
+    ports
+}
+
+/// Select a port that neither Services nor outgoing connections use.
+fn moved_port(address: &str, number: i32) -> i32 {
+    const FIRST: i32 = 61_000;
+    let hash = short_hash(&format!("{address}:{number}"));
+    let hash = i32::from_str_radix(&hash[..6], 16).unwrap_or_default();
+    FIRST + hash % (i32::from(u16::MAX) - FIRST)
 }
 
 /// Select the Services that a Pod finds in its environment: those of its namespace, unless it does
@@ -1246,9 +1271,26 @@ mod tests {
             protocol: "tcp".to_owned(),
             address: "127.0.0.1".to_owned(),
             number: 8080,
-            target: None,
+            target: Some(moved_port("127.0.0.1", 8080)),
         };
-        assert_eq!(take_host_ports(&mut namespaced), [port]);
+        assert_eq!(
+            take_host_ports(&mut namespaced),
+            std::slice::from_ref(&port)
+        );
+        let [direct, moved] = &namespaced.port_mappings[..] else {
+            panic!("two mappings are necessary");
+        };
+        assert_eq!(
+            (direct.host_ip.as_str(), direct.host_port),
+            ("127.0.0.1", 8080)
+        );
+        assert_eq!((moved.host_ip.as_str(), moved.container_port), ("", 80));
+        assert_eq!(Some(moved.host_port), port.target);
+        assert!((61_000..65_535).contains(&moved.host_port));
+
+        let mut namespaced = config.clone();
+        namespaced.port_mappings[0].host_ip = "0.0.0.0".to_owned();
+        assert_eq!(take_host_ports(&mut namespaced)[0].target, None);
         assert_eq!(namespaced.port_mappings, config.port_mappings);
         let dns = config.dns_config.expect("dns");
         assert_eq!(dns.servers, ["1.1.1.1", "9.9.9.9"]);

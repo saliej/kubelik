@@ -495,8 +495,11 @@ impl Snapshot {
             .iter()
             .filter(|pod| !is_finished(pod))
             .flat_map(host_ports)
-            .filter_map(|(protocol, port)| {
-                Some((protocol.to_lowercase(), u16::try_from(port).ok()?))
+            .filter_map(|port| {
+                Some((
+                    port.protocol.to_lowercase(),
+                    u16::try_from(port.number).ok()?,
+                ))
             })
             .collect();
         let mut services = list(&SERVICES, "")?;

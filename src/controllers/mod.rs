@@ -33,7 +33,7 @@ use tracing::{error, warn};
 
 pub(crate) use recorder::{EventKind, record};
 pub(crate) use revisions::short_hash;
-pub(crate) use scheduler::host_ports;
+pub(crate) use scheduler::{host_ports, is_everywhere};
 
 use crate::addons;
 use crate::api::document::{at, items, name, parse_timestamp, text};

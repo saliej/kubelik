@@ -1,7 +1,7 @@
 //! Assigns Pods to nodes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
@@ -19,7 +19,7 @@ struct Node<'a> {
     document: &'a Value,
     pods: Vec<&'a Value>,
     requested: HashMap<String, f64>,
-    host_ports: HashSet<(String, i64)>,
+    host_ports: Vec<HostPort>,
 }
 
 impl<'a> Node<'a> {
@@ -28,7 +28,7 @@ impl<'a> Node<'a> {
             document,
             pods: Vec::new(),
             requested: HashMap::new(),
-            host_ports: HashSet::new(),
+            host_ports: Vec::new(),
         };
         pods.into_iter().for_each(|pod| node.add(pod));
         node
@@ -308,7 +308,11 @@ fn obstacle(pod: &Value, node: &Node) -> Option<String> {
     if !is_selected(pod, document) {
         return Some("node(s) didn't match Pod's node affinity/selector".to_owned());
     }
-    if host_ports(pod).any(|port| node.host_ports.contains(&port)) {
+    let is_used = |port: HostPort| {
+        let mut used = node.host_ports.iter();
+        used.any(|used| used.conflicts_with(&port))
+    };
+    if host_ports(pod).any(is_used) {
         return Some("node(s) didn't have free ports for the requested pod ports".to_owned());
     }
     let allocatable = at(document, &["status", "allocatable"]);
@@ -401,13 +405,41 @@ fn is_fulfilled(expression: &Value, value: Option<&str>) -> bool {
     }
 }
 
-/// The protocols and numbers of the ports of the host that a Pod uses.
-pub(crate) fn host_ports(pod: &Value) -> impl Iterator<Item = (String, i64)> {
+/// A port of the host that a Pod uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostPort {
+    pub(crate) protocol: String,
+    /// `None` stands for all addresses of the host.
+    address: Option<String>,
+    pub(crate) number: i64,
+}
+
+impl HostPort {
+    /// Whether two Pods cannot have these ports at the same time.
+    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
+        let is_everywhere = self.address.is_none() || other.address.is_none();
+        self.number == other.number
+            && self.protocol == other.protocol
+            && (is_everywhere || self.address == other.address)
+    }
+}
+
+/// Whether an address of a port stands for all addresses of the host.
+pub(crate) fn is_everywhere(address: &str) -> bool {
+    ["", "0.0.0.0", "::"].contains(&address)
+}
+
+/// The ports of the host that a Pod uses.
+pub(crate) fn host_ports(pod: &Value) -> impl Iterator<Item = HostPort> {
     items(at(pod, &["spec", "containers"]))
         .iter()
         .flat_map(|container| items(&container["ports"]))
         .filter_map(|port| {
-            let number = port["hostPort"].as_i64().filter(|number| *number > 0)?;
-            Some((text(port, &["protocol"]).to_owned(), number))
+            let address = text(port, &["hostIP"]);
+            Some(HostPort {
+                protocol: text(port, &["protocol"]).to_owned(),
+                address: (!is_everywhere(address)).then(|| address.to_owned()),
+                number: port["hostPort"].as_i64().filter(|number| *number > 0)?,
+            })
         })
 }

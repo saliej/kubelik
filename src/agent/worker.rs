@@ -472,7 +472,7 @@ impl Worker {
     /// Whether another Pod uses the same port of the host. The scheduler avoids this, but Pods can
     /// be assigned without it.
     async fn has_port_conflict(&self, pod: &Value) -> Result<bool, Error> {
-        let ports: HashSet<_> = host_ports(pod).collect();
+        let ports: Vec<_> = host_ports(pod).collect();
         if ports.is_empty() {
             return Ok(false);
         }
@@ -490,7 +490,7 @@ impl Worker {
         Ok(others.iter().any(|other| {
             spec::uid(other) != self.identity.uid
                 && !["Succeeded", "Failed"].contains(&text(other, &["status", "phase"]))
-                && host_ports(other).any(|port| ports.contains(&port))
+                && host_ports(other).any(|port| ports.iter().any(|own| own.conflicts_with(&port)))
                 && has_priority(other)
         }))
     }

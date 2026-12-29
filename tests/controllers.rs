@@ -756,6 +756,27 @@ fn waiting_pods_start_when_resources_become_free() {
 }
 
 #[test]
+fn pods_share_a_port_at_different_addresses() {
+    let cluster = Cluster::empty();
+    cluster.add_node("node-1", json!({}));
+    let start = |name: &str, address: &str, protocol: &str| {
+        let port = json!({
+            "containerPort": 80, "hostPort": 80, "hostIP": address, "protocol": protocol,
+        });
+        let spec = json!({"containers": [{"name": "main", "image": "nginx:1", "ports": [port]}]});
+        cluster.create(&PODS, pod(name, &spec));
+        cluster.settle();
+        cluster.get(&PODS, name)["spec"]["nodeName"].is_string()
+    };
+    assert!(start("local", "127.0.0.1", "TCP"));
+    assert!(start("public", "192.0.2.1", "TCP"));
+    assert!(start("datagrams", "0.0.0.0", "UDP"));
+    assert!(!start("same", "127.0.0.1", "TCP"));
+    assert!(!start("everywhere", "", "TCP"));
+    assert!(!start("other-datagrams", "127.0.0.1", "UDP"));
+}
+
+#[test]
 fn pods_are_spread_over_nodes() {
     let cluster = Cluster::new();
     cluster.add_node("node-2", json!({}));
