@@ -20,6 +20,9 @@ use crate::api::{ApiError, DeleteOptions, JOBS, PODS, Part, Propagation};
 const COMPONENT: &str = "job-controller";
 const FINALIZER: &str = "batch.kubernetes.io/job-tracking";
 const INDEX: &str = "batch.kubernetes.io/job-completion-index";
+/// How often an index failed before a Pod was created, and how many failures did not count.
+const FAILURES: &str = "batch.kubernetes.io/job-index-failure-count";
+const IGNORED: &str = "batch.kubernetes.io/job-index-ignored-failure-count";
 const INDEX_VARIABLE: &str = "JOB_COMPLETION_INDEX";
 const MANAGER: &str = "kubernetes.io/job-controller";
 /// The delay after the first failure. It doubles with every further one.
@@ -143,7 +146,10 @@ fn reconcile_one(pass: &mut Pass, job: &Value, own: &[&Value]) -> Result<(), Api
     let is_ending = is_true(&job, "FailureTarget") || is_true(&job, "SuccessCriteriaMet");
     let is_suspended = at(&job, &["spec", "suspend"]) == true;
     let mut failure = None;
-    if is_ending && active.is_empty() && stopping.is_empty() {
+    // The next pass counts what waited for a replacement.
+    let is_uncounted = |pod: &&Value| is_tracked(pod) && pods::is_finished(pod);
+    let waits = limit_per_index(&job).is_some() && own.iter().any(is_uncounted);
+    if is_ending && active.is_empty() && stopping.is_empty() && !waits {
         finish(pass, &mut job);
     } else if is_ending || is_suspended {
         for pod in active.drain(..) {
@@ -192,6 +198,7 @@ fn expire(pass: &mut Pass, job: &Value, end: &Value) -> Result<(), ApiError> {
 /// Move the results of finished Pods to the status.
 fn count_results(pass: &Pass, job: &mut Value, own: &[&Value]) -> Result<(), ApiError> {
     let mut completed = completed_indexes(job);
+    let mut failed_indexes = failed_indexes(job);
     let mut uncounted = ["succeeded", "failed"].map(|kind| {
         let list = items(at(job, &["status", "uncountedTerminatedPods", kind]));
         list.to_vec()
@@ -207,6 +214,25 @@ fn count_results(pass: &Pass, job: &mut Value, own: &[&Value]) -> Result<(), Api
         if phase != "Succeeded" && !is_failed {
             continue;
         }
+        let action = failure_action(job, pod);
+        if phase != "Succeeded"
+            && let Some(limit) = limit_per_index(job)
+            && let Some(index) = index(pod)
+        {
+            let action = action.as_ref().map(|(action, _)| *action);
+            let exceeds_limit = action != Some("Ignore") && annotated(pod, FAILURES) >= limit;
+            if action == Some("FailIndex") || exceeds_limit {
+                failed_indexes.insert(index);
+            } else if !completed.contains(&index)
+                && !failed_indexes.contains(&index)
+                && !is_replaced(pod, index, own)
+                && !is_true(job, "FailureTarget")
+                && !is_true(job, "SuccessCriteriaMet")
+            {
+                // The next Pod gets the number of failures from this one, so that it has to stay.
+                continue;
+            }
+        }
         done.push(*pod);
         let id = &pod["metadata"]["uid"];
         if uncounted.iter().any(|list| list.contains(id)) {
@@ -221,7 +247,7 @@ fn count_results(pass: &Pass, job: &mut Value, own: &[&Value]) -> Result<(), Api
                 (true, None) => {}
             }
         } else {
-            match failure_action(job, pod) {
+            match action {
                 Some(("Ignore", _)) => {}
                 Some(("FailJob", message)) => {
                     violation.get_or_insert(message);
@@ -237,6 +263,10 @@ fn count_results(pass: &Pass, job: &mut Value, own: &[&Value]) -> Result<(), Api
         completed.retain(|index| *index < limit);
         job["status"]["completedIndexes"] = format_indexes(&completed).into();
         job["status"]["succeeded"] = completed.len().into();
+        if limit_per_index(job).is_some() {
+            failed_indexes.retain(|index| *index < limit && !completed.contains(index));
+            job["status"]["failedIndexes"] = format_indexes(&failed_indexes).into();
+        }
     }
     if let Some(message) = violation
         && !is_true(job, "SuccessCriteriaMet")
@@ -259,6 +289,26 @@ fn count_results(pass: &Pass, job: &mut Value, own: &[&Value]) -> Result<(), Api
     }
     job["status"]["uncountedTerminatedPods"] = json!({"succeeded": [], "failed": []});
     Ok(())
+}
+
+/// How often each index may fail, if the Job limits that.
+fn limit_per_index(job: &Value) -> Option<i64> {
+    at(job, &["spec", "backoffLimitPerIndex"]).as_i64()
+}
+
+fn annotated(pod: &Value, key: &str) -> i64 {
+    let count = text(pod, &["metadata", "annotations", key]);
+    count.parse().unwrap_or(0)
+}
+
+/// The number of Pods with the same index before this one.
+fn generation(pod: &Value) -> i64 {
+    annotated(pod, FAILURES) + annotated(pod, IGNORED)
+}
+
+fn is_replaced(pod: &Value, pod_index: i64, own: &[&Value]) -> bool {
+    let mut others = own.iter().filter(|other| index(other) == Some(pod_index));
+    others.any(|other| generation(other) > generation(pod))
 }
 
 /// The action of the first rule of the failure policy that fits, and a description.
@@ -340,6 +390,28 @@ fn decide(pass: &mut Pass, job: &mut Value, active: &[&Value]) {
         );
         return;
     }
+    if limit_per_index(job).is_some() {
+        let failed = i64::try_from(failed_indexes(job).len()).unwrap_or(i64::MAX);
+        let limit = at(job, &["spec", "maxFailedIndexes"]).as_i64();
+        let failure = if limit.is_some_and(|limit| failed > limit) {
+            let message = "Job has exceeded the specified maximal number of failed indexes";
+            Some(("MaxFailedIndexesExceeded", message))
+        } else if failed > 0 && succeeded + failed >= number(job, &["spec", "completions"]) {
+            Some(("FailedIndexes", "Job has failed indexes"))
+        } else {
+            None
+        };
+        if let Some((reason, message)) = failure {
+            set_condition(job, "FailureTarget", "True", reason, message);
+            return;
+        }
+    }
+    if let Some(rule) = matching_success_rule(job) {
+        let message = format!("Matched rules at index {rule}");
+        let kind = "SuccessCriteriaMet";
+        set_condition(job, kind, "True", "SuccessPolicy", &message);
+        return;
+    }
     let is_complete = match at(job, &["spec", "completions"]).as_i64() {
         Some(completions) => succeeded >= completions,
         // The Pods decide together when the work is done.
@@ -369,6 +441,23 @@ fn decide(pass: &mut Pass, job: &mut Value, active: &[&Value]) {
             pass.wake_at(deadline);
         }
     }
+}
+
+/// The position of the first rule of the success policy that is met.
+fn matching_success_rule(job: &Value) -> Option<usize> {
+    let rules = items(at(job, &["spec", "successPolicy", "rules"]));
+    let completed = completed_indexes(job);
+    rules.iter().position(|rule| {
+        let wanted = rule["succeededIndexes"].as_str().map(parse_indexes);
+        let count = match &wanted {
+            Some(wanted) => wanted.intersection(&completed).count(),
+            None => completed.len(),
+        };
+        let needed = rule["succeededCount"].as_u64();
+        let needed = needed.and_then(|needed| usize::try_from(needed).ok());
+        let needed = needed.or(wanted.map(|wanted| wanted.len()));
+        needed.is_some_and(|needed| count >= needed)
+    })
 }
 
 /// Report the final result, after all Pods ended.
@@ -444,7 +533,10 @@ fn scale(
     let parallelism = number(job, &["spec", "parallelism"]);
     let succeeded = number(job, &["status", "succeeded"]);
     let wanted = match completions {
-        Some(completions) => parallelism.min(completions - succeeded),
+        Some(completions) => {
+            let failed = i64::try_from(failed_indexes(job).len()).unwrap_or(0);
+            parallelism.min(completions - succeeded - failed)
+        }
         // After the first success, the others finish their work.
         None if succeeded > 0 => parallelism.min(i64::try_from(active.len()).unwrap_or(0)),
         None => parallelism,
@@ -466,7 +558,9 @@ fn scale(
     if missing == 0 {
         return Ok(None);
     }
-    if let Some(time) = retry_at(own)
+    let has_own_delays = limit_per_index(job).is_some();
+    if !has_own_delays
+        && let Some(time) = retry_at(own)
         && time > pass.now
     {
         pass.wake_at(time);
@@ -475,17 +569,66 @@ fn scale(
     let mut indexes: Vec<_> = vec![None; missing];
     if is_indexed(job) {
         let mut used = completed_indexes(job);
+        used.extend(failed_indexes(job));
         used.extend(occupying.iter().filter_map(|pod| index(pod)));
+        if has_own_delays {
+            for pod in own.iter().filter(|pod| is_latest(pod, own)) {
+                if let Some(index) = index(pod)
+                    && !used.contains(&index)
+                    && let Some(end) = finished_at(pod)
+                    && let time = end + delay(annotated(pod, FAILURES) + 1)
+                    && time > pass.now
+                {
+                    pass.wake_at(time);
+                    used.insert(index);
+                }
+            }
+        }
         let free = (0..completions.unwrap_or(0)).filter(|index| !used.contains(index));
         indexes = free.take(missing).map(Some).collect();
     }
     for index in indexes {
-        let created = pods::create(pass, job, COMPONENT, new_pod(job, index));
+        let mut pod = new_pod(job, index);
+        if has_own_delays {
+            count_failures(job, &mut pod, index, own);
+        }
+        let created = pods::create(pass, job, COMPONENT, pod);
         if let Err(error) = created {
             return Ok(Some(error));
         }
     }
     Ok(None)
+}
+
+/// Whether no other Pod with the same index followed.
+fn is_latest(pod: &Value, own: &[&Value]) -> bool {
+    index(pod).is_some_and(|index| !is_replaced(pod, index, own))
+}
+
+/// Note in a new Pod how often its index failed.
+fn count_failures(job: &Value, pod: &mut Value, pod_index: Option<i64>, own: &[&Value]) {
+    let mut previous = own.iter().filter(|pod| index(pod) == pod_index);
+    let (mut failures, mut ignored) = (0, 0);
+    if let Some(previous) = previous.find(|pod| is_latest(pod, own)) {
+        (failures, ignored) = (annotated(previous, FAILURES), annotated(previous, IGNORED));
+        let action = failure_action(job, previous);
+        if action.is_some_and(|(action, _)| action == "Ignore") {
+            ignored += 1;
+        } else {
+            failures += 1;
+        }
+    }
+    let annotations = &mut pod["metadata"]["annotations"];
+    annotations[FAILURES] = failures.to_string().into();
+    if ignored > 0 {
+        annotations[IGNORED] = ignored.to_string().into();
+    }
+}
+
+/// The delay after a number of failures.
+fn delay(failures: i64) -> Duration {
+    let factor = 1_i64 << (failures - 1).clamp(0, 10);
+    Duration::seconds((FIRST_DELAY * factor).min(MAX_DELAY))
 }
 
 /// When Pods may be created again after failures.
@@ -501,8 +644,7 @@ fn retry_at(own: &[&Value]) -> Option<OffsetDateTime> {
     let (count, last) = failures.fold((0, None), |(count, last), time| {
         (count + 1, last.max(Some(time)))
     });
-    let factor = 1_i64 << (count - 1).clamp(0, 10);
-    Some(last? + Duration::seconds((FIRST_DELAY * factor).min(MAX_DELAY)))
+    Some(last? + delay(count))
 }
 
 fn finished_at(pod: &Value) -> Option<OffsetDateTime> {
@@ -564,8 +706,15 @@ fn index(pod: &Value) -> Option<i64> {
 }
 
 fn completed_indexes(job: &Value) -> BTreeSet<i64> {
-    let ranges = text(job, &["status", "completedIndexes"]).split(',');
-    ranges
+    parse_indexes(text(job, &["status", "completedIndexes"]))
+}
+
+fn failed_indexes(job: &Value) -> BTreeSet<i64> {
+    parse_indexes(text(job, &["status", "failedIndexes"]))
+}
+
+fn parse_indexes(text: &str) -> BTreeSet<i64> {
+    text.split(',')
         .filter_map(|range| {
             let (first, last) = range.split_once('-').unwrap_or((range, range));
             Some(first.parse::<i64>().ok()?..=last.parse().ok()?)

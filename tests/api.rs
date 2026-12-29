@@ -1026,6 +1026,25 @@ fn jobs_have_defaults_and_rules() {
             "spec.successPolicy",
         ),
         (
+            json!({
+                "completionMode": "Indexed", "completions": 3,
+                "successPolicy": {"rules": [{"succeededIndexes": "2-3"}]},
+            }),
+            "spec.successPolicy.rules[0].succeededIndexes",
+        ),
+        (
+            json!({
+                "completionMode": "Indexed", "completions": 3,
+                "successPolicy": {"rules": [{"succeededIndexes": "0,2", "succeededCount": 3}]},
+            }),
+            "spec.successPolicy.rules[0].succeededCount",
+        ),
+        (
+            json!({"backoffLimitPerIndex": 1}),
+            "spec.backoffLimitPerIndex",
+        ),
+        (json!({"maxFailedIndexes": 1}), "spec.maxFailedIndexes"),
+        (
             json!({"selector": {"matchLabels": {"a": "b"}}}),
             "spec.selector",
         ),

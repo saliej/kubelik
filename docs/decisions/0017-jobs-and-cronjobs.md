@@ -14,6 +14,10 @@
 - **Failures.** A failed Pod is replaced after 10 seconds. The delay doubles with every further
   failure, up to 10 minutes, and starts again after a success. It follows from the Pods that exist,
   so that it survives a restart of the server.
+- **Limits per index.** With `backoffLimitPerIndex`, every index has its own failures and delays. The
+  Pods carry the number of failures in an annotation, as in upstream. A failed Pod keeps its
+  finalizer until the next one has taken over the number. `maxFailedIndexes`, the action `FailIndex`,
+  and `successPolicy` work as well.
 - **End of a Job.** `Complete` and `Failed` are set when no Pod runs any more. Before that,
   `SuccessCriteriaMet` or `FailureTarget` announce the result.
 - **Other fields.** `suspend`, `activeDeadlineSeconds`, `ttlSecondsAfterFinished`,
@@ -34,8 +38,6 @@
 
 ## Differences from upstream
 
-- `backoffLimitPerIndex`, `maxFailedIndexes`, `successPolicy`, and the action `FailIndex` are
-  refused with an error, because a Job that ignores them could report a wrong result.
 - Indexed Jobs can have at most 100,000 completions.
 - The Pod template cannot change, not even while a Job is suspended.
 - Pods that the controller stops itself, for example for `suspend`, do not count as failed.

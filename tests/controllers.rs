@@ -954,6 +954,104 @@ fn indexed_jobs_run_every_index() {
 }
 
 #[test]
+fn each_index_can_have_its_own_limit() {
+    let mut cluster = Cluster::new();
+    let spec = json!({
+        "completions": 3, "parallelism": 3, "completionMode": "Indexed",
+        "backoffLimitPerIndex": 1,
+    });
+    cluster.create(&JOBS, job(spec));
+    cluster.settle();
+    let pod_of = |cluster: &Cluster, index: &str| {
+        let unfinished = cluster.unfinished();
+        let key = "batch.kubernetes.io/job-completion-index";
+        let mut pods = unfinished.into_iter();
+        pods.find(|pod| cluster.get(&PODS, pod)["metadata"]["labels"][key] == index)
+    };
+    cluster.end(&pod_of(&cluster, "0").expect("pod"), 0);
+    cluster.end(&pod_of(&cluster, "1").expect("pod"), 1);
+    cluster.settle();
+    assert!(pod_of(&cluster, "1").is_none());
+    cluster.now += Duration::seconds(11);
+    cluster.settle();
+    let second = pod_of(&cluster, "1").expect("second attempt");
+    let key = "batch.kubernetes.io/job-index-failure-count";
+    assert_eq!(
+        cluster.get(&PODS, &second)["metadata"]["annotations"][key],
+        "1"
+    );
+    cluster.end(&second, 1);
+    cluster.settle();
+    assert_eq!(cluster.work_status()["failedIndexes"], "1");
+    // The other index still gets its chance.
+    cluster.end(&pod_of(&cluster, "2").expect("pod"), 0);
+    cluster.settle();
+    let status = cluster.work_status();
+    assert_eq!(status["completedIndexes"], "0,2");
+    assert_eq!(
+        (&status["succeeded"], &status["failed"]),
+        (&json!(2), &json!(2))
+    );
+    let conditions = cluster.work_conditions();
+    assert_eq!(
+        conditions,
+        ["FailureTarget FailedIndexes", "Failed FailedIndexes"]
+    );
+    let pods = cluster.list(&PODS);
+    assert!(
+        pods.iter()
+            .all(|pod| pod["metadata"]["finalizers"] == json!([]))
+    );
+}
+
+#[test]
+fn too_many_failed_indexes_end_a_job() {
+    let cluster = Cluster::new();
+    let rule = json!({"action": "FailIndex", "onExitCodes": {"operator": "In", "values": [7]}});
+    let spec = json!({
+        "completions": 4, "parallelism": 4, "completionMode": "Indexed",
+        "backoffLimitPerIndex": 5, "maxFailedIndexes": 1, "podFailurePolicy": {"rules": [rule]},
+    });
+    cluster.create(&JOBS, job(spec));
+    cluster.settle();
+    cluster.end_one(7);
+    assert_eq!(cluster.unfinished().len(), 3);
+    cluster.end_one(7);
+    cluster.run(|_| {});
+    let reason = "MaxFailedIndexesExceeded";
+    let expected = [
+        format!("FailureTarget {reason}"),
+        format!("Failed {reason}"),
+    ];
+    assert_eq!(cluster.work_conditions(), expected);
+}
+
+#[test]
+fn some_indexes_can_be_enough() {
+    let cluster = Cluster::new();
+    let spec = json!({
+        "completions": 4, "parallelism": 4, "completionMode": "Indexed",
+        "successPolicy": {"rules": [{"succeededIndexes": "0-2", "succeededCount": 2}]},
+    });
+    cluster.create(&JOBS, job(spec));
+    cluster.settle();
+    let pods = cluster.list(&PODS);
+    let index = |pod: &Value| {
+        let labels = &pod["metadata"]["labels"];
+        labels["batch.kubernetes.io/job-completion-index"].clone()
+    };
+    for wanted in ["3", "0", "2"] {
+        assert!(cluster.work_conditions().is_empty());
+        let pod = pods.iter().find(|pod| index(pod) == wanted).expect("pod");
+        cluster.end(name(pod), 0);
+        cluster.settle();
+    }
+    cluster.run(|_| {});
+    let expected = ["SuccessCriteriaMet SuccessPolicy", "Complete SuccessPolicy"];
+    assert_eq!(cluster.work_conditions(), expected);
+}
+
+#[test]
 fn orphans_return_to_their_job() {
     let cluster = Cluster::new();
     cluster.create(&JOBS, job(json!({"completions": 1})));
