@@ -15,7 +15,8 @@ prove it. What an identity may do is the subject of RBAC, which is a separate de
   algorithm, so that its header cannot choose how it is checked.
 - **Validity.** A correct signature is not enough. With every request, the API checks that the
   ServiceAccount still exists with the same UID, and also the Pod, Secret, or node that the token
-  is bound to. Tokens of a Pod stay valid for 60 seconds after its end.
+  is bound to. Tokens of a Pod stay valid for 60 seconds after its end. They also name its node, but
+  do not depend on it.
 - **Pods** get the ServiceAccount `default` unless they name another one, together with its image
   pull secrets. A volume with a token, the certificate authority, and the namespace appears in
   every container, unless the Pod or the ServiceAccount turns this off.

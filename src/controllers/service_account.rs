@@ -104,6 +104,7 @@ fn fill(pass: &Pass, secret: &Value, authority: &Authority) -> Result<(), ApiErr
     let grant = Grant {
         account: &account,
         bound: Some(secret),
+        node: None,
         audiences: Vec::new(),
         lifetime: None,
     };

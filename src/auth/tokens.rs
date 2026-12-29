@@ -63,6 +63,8 @@ pub(crate) struct Grant<'a> {
     pub(crate) account: &'a Value,
     /// The token becomes invalid together with this object.
     pub(crate) bound: Option<&'a Value>,
+    /// The node of the Pod in `bound`, if that is known.
+    pub(crate) node: Option<&'a Value>,
     /// Who should accept the token. Empty for the API server.
     pub(crate) audiences: Vec<String>,
     /// Only tokens in Secrets are valid without a limit.
@@ -96,7 +98,7 @@ impl Issuer {
             private[kind] = reference(bound);
             let node = text(bound, &["spec", "nodeName"]);
             if !node.is_empty() {
-                private["node"] = json!({"name": node});
+                private["node"] = grant.node.map_or_else(|| json!({"name": node}), reference);
             }
         }
         let audiences = match grant.audiences.as_slice() {
@@ -196,8 +198,9 @@ impl Issuer {
         text(private, &["serviceaccount", "uid"]).clone_into(&mut identity.uid);
         for (kind, resource) in BOUND {
             let reference = &private[kind];
-            // Without a UID, the name is only a hint, for example about the node of a Pod.
-            if !reference["uid"].is_null() && !exists(resource, reference)? {
+            // The node of a Pod is only a hint. The token depends on the Pod itself.
+            let is_hint = kind == "node" && !private["pod"].is_null();
+            if !reference["uid"].is_null() && !is_hint && !exists(resource, reference)? {
                 return Ok(None);
             }
             for key in ["name", "uid"] {
@@ -280,6 +283,7 @@ mod tests {
         Grant {
             account,
             bound,
+            node: None,
             audiences: Vec::new(),
             lifetime: Some(Duration::hours(1)),
         }

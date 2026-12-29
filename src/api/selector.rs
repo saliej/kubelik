@@ -237,6 +237,11 @@ fn parse_field(resource: &Resource, text: &str) -> Result<FieldRequirement, ApiE
             "field label not supported: {path}"
         )));
     }
+    let path = match path {
+        // Events have an old name for this.
+        "source" => "source.component",
+        path => path,
+    };
     Ok(FieldRequirement {
         path: path.split('.').map(str::to_owned).collect(),
         value: value.trim().to_owned(),

@@ -185,6 +185,7 @@ fn preempt(pass: &Pass, pod: &Value, node: &Value, victims: &[&Value]) -> Result
         let message = format!("Preempted by pod {} on node {node_name}", uid(pod));
         let condition = json!({"status": {"conditions": [{
             "type": "DisruptionTarget",
+            "observedGeneration": victim["metadata"]["generation"],
             "status": "True",
             "reason": "PreemptionByScheduler",
             "message": format!("{COMPONENT}: preempting to accommodate a higher priority pod"),
@@ -257,6 +258,7 @@ fn explain(
     }
     let status = json!({"status": {"conditions": [{
         "type": "PodScheduled",
+        "observedGeneration": pod["metadata"]["generation"],
         "status": "False",
         "reason": "Unschedulable",
         "message": message,

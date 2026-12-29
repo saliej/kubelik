@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
+use futures_util::StreamExt;
 use hyper::client::conn::http1;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
@@ -33,8 +34,63 @@ use super::{Error, Node};
 use crate::api::document::{items, text};
 use crate::controllers::EventKind;
 
-/// The most that is shown of the output of a failed command.
+/// The most that is shown of the output of a failed command, or of the body of a redirect.
 const MAX_OUTPUT: usize = 1024;
+
+/// Upstream uses the same limit.
+const MAX_REDIRECTS: usize = 10;
+
+/// What a server answered.
+struct Answer {
+    status: u16,
+    /// Where it redirects to.
+    target: Option<String>,
+    /// The start of the body. Only read for redirects.
+    body: String,
+}
+
+/// Where a request goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Location {
+    tls: bool,
+    address: SocketAddr,
+    path: String,
+}
+
+impl Location {
+    /// Resolve the target of a redirect. `None` if it is on another host.
+    fn follow(&self, target: &str) -> Option<Self> {
+        let scheme = if self.tls { "https" } else { "http" };
+        let target = if target.starts_with("//") {
+            format!("{scheme}:{target}")
+        } else if target.contains("://") {
+            target.to_owned()
+        } else {
+            let path = if target.starts_with('/') {
+                target.to_owned()
+            } else {
+                let current = self.path.split('?').next().unwrap_or_default();
+                let directory = current
+                    .rsplit_once('/')
+                    .map_or("", |(directory, _)| directory);
+                format!("{directory}/{target}")
+            };
+            format!("{scheme}://{}{path}", self.address)
+        };
+        let target: Uri = target.parse().ok()?;
+        let tls = target.scheme_str() == Some("https");
+        let host = target.host()?.trim_matches(['[', ']']);
+        let is_same = host.parse() == Ok(self.address.ip());
+        let port = target.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        is_same.then(|| Self {
+            tls,
+            address: SocketAddr::new(self.address.ip(), port),
+            path: target
+                .path_and_query()
+                .map_or_else(|| "/".to_owned(), ToString::to_string),
+        })
+    }
+}
 
 /// What the probes of a container found out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,11 +263,16 @@ impl Target {
                 1
             };
             previous = Some(is_healthy);
-            if let Err(message) = result {
+            let problem = match result {
+                Ok(None) => None,
+                Ok(Some(message)) => Some(("ProbeWarning", "warning", message)),
+                Err(message) => Some(("Unhealthy", "failed", message)),
+            };
+            if let Some((reason, what, message)) = problem {
                 let mut kind = kind.to_string();
                 kind[..1].make_ascii_uppercase();
-                let message = format!("{kind} probe failed: {message}");
-                self.event("Unhealthy", message).await;
+                let message = format!("{kind} probe {what}: {message}");
+                self.event(reason, message).await;
             }
             let threshold = if is_healthy {
                 probe["successThreshold"].as_u64().unwrap_or(1)
@@ -230,21 +291,26 @@ impl Target {
         send_event(registry, &self.pod, kind, reason, message).await;
     }
 
-    /// Do what a probe or hook describes. The error explains why it failed.
-    pub(super) async fn act(&self, handler: &Value, limit: Duration) -> Result<(), String> {
+    /// Do what a probe or hook describes. The error explains why it failed. A success can
+    /// come with a warning.
+    pub(super) async fn act(
+        &self,
+        handler: &Value,
+        limit: Duration,
+    ) -> Result<Option<String>, String> {
         let action = async {
             if !handler["exec"].is_null() {
-                self.run(&handler["exec"], limit).await
+                self.run(&handler["exec"], limit).await.map(|()| None)
             } else if !handler["httpGet"].is_null() {
                 self.request(&handler["httpGet"]).await
             } else if !handler["tcpSocket"].is_null() {
                 let connection = self.connect(&handler["tcpSocket"]).await;
-                connection.map(drop).map_err(|error| error.to_string())
+                connection.map(|_| None).map_err(|error| error.to_string())
             } else if !handler["grpc"].is_null() {
-                self.call(&handler["grpc"]).await
+                self.call(&handler["grpc"]).await.map(|()| None)
             } else if !handler["sleep"].is_null() {
                 sleep(seconds(&handler["sleep"], "seconds", 0)).await;
-                Ok(())
+                Ok(None)
             } else {
                 Err("unsupported handler".to_owned())
             }
@@ -288,31 +354,60 @@ impl Target {
         number.and_then(|number| u16::try_from(number).ok())
     }
 
-    async fn connect(&self, action: &Value) -> Result<Box<dyn Connection>, Error> {
+    /// The address that a probe or hook uses.
+    fn socket(&self, action: &Value) -> Result<SocketAddr, Error> {
         let port = self.port(action).ok_or("unknown port")?;
         let address = match text(action, &["host"]) {
             "" => self.address.ok_or("the pod has no address")?,
             host => host.parse().map_err(|_| "the host must be an IP address")?,
         };
-        let namespace = self.node.namespace.as_ref();
-        Ok(connect(namespace, SocketAddr::new(address, port)).await?)
+        Ok(SocketAddr::new(address, port))
     }
 
-    async fn request(&self, action: &Value) -> Result<(), String> {
-        let status = self.fetch(action).await;
-        match status.map_err(|error| error.to_string())? {
-            200..400 => Ok(()),
+    async fn connect(&self, action: &Value) -> Result<Box<dyn Connection>, Error> {
+        let address = self.socket(action)?;
+        Ok(connect(self.node.namespace.as_ref(), address).await?)
+    }
+
+    async fn request(&self, action: &Value) -> Result<Option<String>, String> {
+        let result = self.fetch(action).await;
+        let (status, body) = result.map_err(|error| error.to_string())?;
+        match status {
+            200..300 => Ok(None),
+            300..400 => Ok(Some(format!(
+                "Probe terminated redirects, Response body: {body}"
+            ))),
             status => Err(format!("HTTP probe failed with statuscode: {status}")),
         }
     }
 
-    async fn fetch(&self, action: &Value) -> Result<u16, Error> {
-        let port = self.port(action).ok_or("unknown port")?;
-        let path = match text(action, &["path"]) {
-            path if path.starts_with('/') => path.to_owned(),
-            path => format!("/{path}"),
+    /// Returns the status, and the body of a redirect that leads elsewhere.
+    async fn fetch(&self, action: &Value) -> Result<(u16, String), Error> {
+        let path = text(action, &["path"]);
+        let mut location = Location {
+            tls: text(action, &["scheme"]).eq_ignore_ascii_case("https"),
+            address: self.socket(action)?,
+            path: match path.strip_prefix('/') {
+                Some(_) => path.to_owned(),
+                None => format!("/{path}"),
+            },
         };
-        let mut request = Request::get(path.parse::<Uri>()?);
+        for _ in 0..=MAX_REDIRECTS {
+            let answer = self.get(action, &location).await?;
+            // Another host says nothing about this container.
+            match answer.target.and_then(|target| location.follow(&target)) {
+                Some(next) if [301, 302, 303, 307, 308].contains(&answer.status) => {
+                    location = next;
+                }
+                _ => return Ok((answer.status, answer.body)),
+            }
+        }
+        Err(format!("stopped after {MAX_REDIRECTS} redirects").into())
+    }
+
+    /// Send one request.
+    async fn get(&self, action: &Value, location: &Location) -> Result<Answer, Error> {
+        let mut request = Request::get(location.path.parse::<Uri>()?);
         let mut has_host = false;
         for header in items(&action["httpHeaders"]) {
             let name = text(header, &["name"]);
@@ -320,24 +415,46 @@ impl Target {
             request = request.header(name, text(header, &["value"]));
         }
         if !has_host {
-            let address = self.address.ok_or("the pod has no address")?;
-            request = request.header("host", SocketAddr::new(address, port).to_string());
+            request = request.header("host", location.address.to_string());
         }
         let request = request
             .header("user-agent", "kube-probe/1.37")
             .header("connection", "close")
             .body(Body::empty())?;
-        let mut connection = self.connect(action).await?;
-        if text(action, &["scheme"]).eq_ignore_ascii_case("https") {
-            let name = ServerName::from(self.address.ok_or("the pod has no address")?);
+        let mut connection = connect(self.node.namespace.as_ref(), location.address).await?;
+        if location.tls {
+            let name = ServerName::from(location.address.ip());
             connection = Box::new(tls().connect(name, connection).await?);
         }
         let (mut sender, connection) = http1::handshake(TokioIo::new(connection)).await?;
         // The connection ends when the response is dropped.
         let task = tokio::spawn(connection);
-        let response = sender.send_request(request).await;
+        let read = async {
+            let response = sender.send_request(request).await?;
+            let target = response.headers().get("location");
+            let target = target.and_then(|target| target.to_str().ok());
+            let mut answer = Answer {
+                status: response.status().as_u16(),
+                target: target.map(str::to_owned),
+                body: String::new(),
+            };
+            if (300..400).contains(&answer.status) {
+                let mut body = Vec::new();
+                let mut pieces = Body::new(response.into_body()).into_data_stream();
+                while let Some(Ok(piece)) = pieces.next().await {
+                    body.extend(piece);
+                    if body.len() >= MAX_OUTPUT {
+                        body.truncate(MAX_OUTPUT);
+                        break;
+                    }
+                }
+                answer.body = String::from_utf8_lossy(&body).trim().to_owned();
+            }
+            Ok(answer)
+        };
+        let answer = read.await;
         task.abort();
-        Ok(response?.status().as_u16())
+        answer
     }
 
     /// Use the health service that gRPC defines.
@@ -390,9 +507,9 @@ struct HealthCheckResponse {
 
 const SERVING: i32 = 1;
 
-/// TLS without any check of the certificate, as in upstream Kubernetes. Probes only need to know
-/// whether the program answers, and Pods usually have certificates for other names.
-fn tls() -> TlsConnector {
+/// TLS without any check of the certificate, as in upstream Kubernetes. Pods usually have
+/// certificates for other names.
+pub(super) fn tls() -> TlsConnector {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -446,6 +563,39 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn redirects_stay_on_the_same_host() {
+        let location = |text: &str| {
+            let uri: Uri = text.parse().expect("uri");
+            Location {
+                tls: uri.scheme_str() == Some("https"),
+                address: uri
+                    .authority()
+                    .expect("host")
+                    .as_str()
+                    .parse()
+                    .expect("address"),
+                path: uri.path_and_query().expect("path").to_string(),
+            }
+        };
+        let start = location("http://10.42.0.5:8080/a/b?c=/d");
+        for (target, expected) in [
+            ("/x?y=z", "http://10.42.0.5:8080/x?y=z"),
+            ("x", "http://10.42.0.5:8080/a/x"),
+            ("//10.42.0.5:81/x", "http://10.42.0.5:81/x"),
+            ("https://10.42.0.5", "https://10.42.0.5:443/"),
+        ] {
+            assert_eq!(start.follow(target), Some(location(expected)), "{target}");
+        }
+        for target in [
+            "http://10.42.0.6:8080/",
+            "https://example.org/",
+            "//example.org",
+        ] {
+            assert_eq!(start.follow(target), None, "{target}");
+        }
+    }
 
     /// Answer one gRPC request with a status of the health service.
     async fn check_service(status: u8) -> Result<(), String> {

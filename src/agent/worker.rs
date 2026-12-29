@@ -9,8 +9,8 @@ use std::time::Duration as StdDuration;
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
-use tokio::sync::Notify;
-use tokio::time::sleep;
+use tokio::sync::{Notify, watch};
+use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
 use super::cri::v1::{self, ContainerState};
@@ -112,6 +112,12 @@ fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
 fn grace_period(pod: &Value) -> i64 {
     let grace = at(pod, &["spec", "terminationGracePeriodSeconds"]).as_i64();
     grace.unwrap_or(30)
+}
+
+/// How many seconds are left, where one that has begun counts. Nothing should stop too early.
+fn seconds_until(time: OffsetDateTime) -> i64 {
+    let left = time - OffsetDateTime::now_utc() + Duration::nanoseconds(999_999_999);
+    left.whole_seconds().max(0)
 }
 
 /// The time at which a Pod has to end.
@@ -309,8 +315,15 @@ impl Worker {
                         wake = earliest(wake, Some(time));
                         continue;
                     }
-                    if observed.sandboxes.is_empty() && self.has_port_conflict(&pod).await? {
-                        return self.reject(&pod).await;
+                    if observed.sandboxes.is_empty() {
+                        if let Some(name) = spec::unsafe_sysctl(&pod) {
+                            let message = format!("forbidden sysctl: {name:?} not allowlisted");
+                            return self.reject(&pod, "SysctlForbidden", &message).await;
+                        }
+                        if self.has_port_conflict(&pod).await? {
+                            let message = "a host port of the pod is already in use";
+                            return self.reject(&pod, "NodePorts", message).await;
+                        }
                     }
                     if let Err(error) = self.create_sandbox(&pod, &observed).await {
                         let message = format!("Failed to create pod sandbox: {error}");
@@ -373,7 +386,7 @@ impl Worker {
             let probe = &container[format!("{kind}Probe")];
             let grace = probe["terminationGracePeriodSeconds"].as_i64();
             let grace = grace.unwrap_or_else(|| grace_period(pod));
-            self.end_container(pod, container, status, observed, grace)
+            self.end_container(pod, container, status, observed, grace, async {})
                 .await?;
             running.remove(&status.id);
         }
@@ -405,7 +418,8 @@ impl Worker {
         })
     }
 
-    /// Run the hook of a container for its end, and stop it. Both together take `grace` seconds.
+    /// Run the hook of a container for its end, wait for its turn, and stop it. All together take
+    /// `grace` seconds.
     async fn end_container(
         &self,
         pod: &Value,
@@ -413,6 +427,7 @@ impl Worker {
         status: &v1::ContainerStatus,
         observed: &Observed,
         grace: i64,
+        turn: impl Future<Output = ()>,
     ) -> Result<(), Error> {
         let start = OffsetDateTime::now_utc();
         let hook = at(container, &["lifecycle", "preStop"]);
@@ -429,10 +444,12 @@ impl Worker {
                 target.event("FailedPreStopHook", message).await;
             }
         }
+        let limit = seconds_until(start + Duration::seconds(grace));
+        // Afterwards, the container has to stop in any case.
+        let _ = timeout(StdDuration::from_secs(limit.unsigned_abs()), turn).await;
         let used = (OffsetDateTime::now_utc() - start).whole_seconds();
-        // As in upstream, a slow hook does not take all the time from the container.
-        let least = if hook.is_null() { 0 } else { grace.min(2) };
-        let remaining = (grace - used).max(least);
+        // As in upstream, hooks and other containers do not take all the time from this one.
+        let remaining = (grace - used).max(grace.min(2));
         Ok(self
             .node
             .client
@@ -467,10 +484,14 @@ impl Worker {
     }
 
     /// Refuse to run a Pod. Its controller can create another one.
-    async fn reject(&mut self, pod: &Value) -> Result<Next, Error> {
-        let reason = "NodePorts";
-        let message = "Pod was rejected: a host port of the pod is already in use";
-        self.event(pod, EventKind::Warning, reason, message.to_owned())
+    async fn reject(
+        &mut self,
+        pod: &Value,
+        reason: &'static str,
+        message: &str,
+    ) -> Result<Next, Error> {
+        let message = format!("Pod was rejected: {message}");
+        self.event(pod, EventKind::Warning, reason, message.clone())
             .await;
         let end = json!({"phase": "Failed", "reason": reason, "message": message});
         self.report_with(pod, Some(&end)).await?;
@@ -567,7 +588,12 @@ impl Worker {
     /// The address of the Pod, which is that of the host if it uses its network.
     async fn address(&self, pod: &Value, observed: &Observed) -> Result<String, Error> {
         if spec::uses_host_network(pod) {
-            return Ok(self.node.address.to_string());
+            // For a regular user, these Pods are in the namespace of all containers, and not on the
+            // host itself.
+            return Ok(match &self.node.namespace {
+                Some(_) => namespace::ADDRESS.to_string(),
+                None => self.node.address.to_string(),
+            });
         }
         match observed.active() {
             Some(sandbox) => Ok(self.node.client.sandbox_address(&sandbox.id).await?),
@@ -832,7 +858,7 @@ impl Worker {
         let target = target.map_err(|error| ("PostStartHookError", error.to_string()))?;
         let result = tokio::select! {
             result = target.act(hook, HOOK_LIMIT) => result,
-            () = self.wait_for_deletion() => Ok(()),
+            () = self.wait_for_deletion() => Ok(None),
         };
         if let Err(error) = result {
             let message = format!("PostStartHook failed: {error}");
@@ -857,7 +883,9 @@ impl Worker {
         let messages = observed
             .containers
             .iter()
-            .filter_map(|container| Some((container.status.id.clone(), self.message(container)?)))
+            .filter_map(|container| {
+                Some((container.status.id.clone(), self.message(pod, container)?))
+            })
             .collect();
         let host_address = self.node.address.to_string();
         let facts = Facts {
@@ -896,18 +924,38 @@ impl Worker {
     }
 
     /// Read the termination message of the latest container with its name.
-    fn message(&self, container: &Container) -> Option<String> {
+    fn message(&self, pod: &Value, container: &Container) -> Option<String> {
         if container.status.state() != ContainerState::ContainerExited {
             return None;
         }
-        let file = container.status.mounts.iter().find(|mount| {
-            PathBuf::from(&mount.host_path).starts_with(self.directory().join("messages"))
-        })?;
-        let mut message = Vec::new();
-        let file = fs::File::open(&file.host_path).ok()?;
-        file.take(MAX_MESSAGE).read_to_end(&mut message).ok()?;
-        let message = String::from_utf8_lossy(&message).into_owned();
-        (!message.is_empty()).then_some(message)
+        let written = || {
+            let file = container.status.mounts.iter().find(|mount| {
+                PathBuf::from(&mount.host_path).starts_with(self.directory().join("messages"))
+            })?;
+            let mut message = Vec::new();
+            let file = fs::File::open(&file.host_path).ok()?;
+            file.take(MAX_MESSAGE).read_to_end(&mut message).ok()?;
+            Some(String::from_utf8_lossy(&message).into_owned())
+        };
+        let printed = || {
+            let name = &container.status.metadata.as_ref()?.name;
+            let uses_output = ["initContainers", "containers"]
+                .into_iter()
+                .flat_map(|list| items(at(pod, &["spec", list])))
+                .any(|container| {
+                    container["name"] == name.as_str()
+                        && container["terminationMessagePolicy"] == "FallbackToLogsOnError"
+                });
+            if !uses_output || container.status.exit_code == 0 {
+                return None;
+            }
+            let path = logs::file(&self.directory(), name, state::attempt(&container.status));
+            logs::last_lines(&path).ok()
+        };
+        let is_useful = |message: &String| !message.is_empty();
+        written()
+            .filter(is_useful)
+            .or_else(|| printed().filter(is_useful))
     }
 
     /// Stop everything. With a Pod, its containers get the time to stop that it defines.
@@ -923,49 +971,65 @@ impl Worker {
         Ok(())
     }
 
-    /// Stop the containers at the same time, and sidecars after the others.
+    /// Stop the containers at the same time, and then the sidecars one after the other. The first
+    /// sidecar is the last one, because the others can depend on it.
     async fn stop_containers(&self, pod: Option<&Value>, grace: i64) -> Result<(), Error> {
         let client = &self.node.client;
         let observed = client.observe(&self.identity.uid).await?;
-        let sidecars: Vec<_> = pod
-            .into_iter()
-            .flat_map(|pod| items(at(pod, &["spec", "initContainers"])))
-            .map(|container| text(container, &["name"]))
+        let find = |container: &Container| {
+            let name = &container.status.metadata.as_ref()?.name;
+            containers(pod?).find(|known| known["name"] == name.as_str())
+        };
+        let sidecars = items(at(pod.unwrap_or(&Value::Null), &["spec", "initContainers"]));
+        let position = |known: Option<&Value>| {
+            let name = &known?["name"];
+            sidecars
+                .iter()
+                .rev()
+                .position(|other| other["name"] == *name)
+        };
+        let running: Vec<_> = observed
+            .containers
+            .iter()
+            .filter(|container| container.status.state() == ContainerState::ContainerRunning)
+            .map(|container| {
+                let known = find(container);
+                (
+                    container,
+                    known,
+                    position(known).map_or(0, |index| index + 1),
+                )
+            })
             .collect();
-        let end = OffsetDateTime::now_utc() + Duration::seconds(grace);
-        for is_sidecar in [false, true] {
-            let remaining = (end - OffsetDateTime::now_utc()).whole_seconds().max(0);
-            let stops = observed.containers.iter().filter(|container| {
-                let metadata = container.status.metadata.as_ref();
-                let is_running = container.status.state() == ContainerState::ContainerRunning;
-                is_running
-                    && metadata.is_some_and(|metadata| {
-                        sidecars.contains(&metadata.name.as_str()) == is_sidecar
-                    })
-            });
-            let stops: Vec<_> = stops
-                .map(|container| async {
-                    let status = &container.status;
-                    let known = pod.and_then(|pod| {
-                        let name = &status.metadata.as_ref()?.name;
-                        let mut containers = containers(pod);
-                        let known = containers.find(|known| known["name"] == name.as_str())?;
-                        Some((pod, known))
-                    });
-                    match known {
-                        Some((pod, container)) => {
-                            self.end_container(pod, container, status, &observed, remaining)
-                                .await
-                        }
-                        None => Ok(client.stop_container(&status.id, remaining).await?),
+        // The positions of the containers that still run.
+        let (left, _) = watch::channel(running.iter().map(|(.., rank)| *rank).collect::<Vec<_>>());
+        let stops = running.iter().map(|(container, known, rank)| {
+            let (status, left, observed) = (&container.status, &left, &observed);
+            async move {
+                let turn = async {
+                    let is_next = |left: &Vec<usize>| left.iter().all(|other| other >= rank);
+                    let _ = left.subscribe().wait_for(is_next).await;
+                };
+                let result = match pod.zip(*known) {
+                    Some((pod, container)) => {
+                        self.end_container(pod, container, status, observed, grace, turn)
+                            .await
                     }
-                })
-                .collect();
-            for result in futures_util::future::join_all(stops).await {
-                result?;
+                    None => client
+                        .stop_container(&status.id, grace)
+                        .await
+                        .map_err(Error::from),
+                };
+                left.send_modify(|left| {
+                    if let Some(index) = left.iter().position(|other| other == rank) {
+                        left.swap_remove(index);
+                    }
+                });
+                result
             }
-        }
-        Ok(())
+        });
+        let results = futures_util::future::join_all(stops).await;
+        results.into_iter().collect()
     }
 
     /// Stop a Pod that is being deleted, and confirm that it is gone.
@@ -983,8 +1047,7 @@ impl Worker {
             self.event(pod, EventKind::Normal, "Killing", message).await;
         }
         let deadline = parse_timestamp(text(pod, &["metadata", "deletionTimestamp"]));
-        let now = OffsetDateTime::now_utc();
-        let remaining = deadline.map_or(0, |deadline| (deadline - now).whole_seconds().max(0));
+        let remaining = deadline.map_or(0, seconds_until);
         tokio::select! {
             result = self.stop_containers(Some(pod), remaining) => result?,
             // The time to stop can be shortened in the meantime.

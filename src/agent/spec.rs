@@ -218,6 +218,30 @@ fn namespaces(pod: &Value) -> v1::NamespaceOption {
     }
 }
 
+/// Kernel parameters that only affect the Pod itself. Upstream allows the same ones.
+const SAFE_SYSCTLS: [&str; 12] = [
+    "kernel.shm_rmid_forced",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.ip_local_reserved_ports",
+    "net.ipv4.ip_unprivileged_port_start",
+    "net.ipv4.ping_group_range",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_syncookies",
+    "net.ipv4.tcp_wmem",
+];
+
+/// The first kernel parameter of a Pod that can affect others.
+pub(super) fn unsafe_sysctl(pod: &Value) -> Option<&str> {
+    let sysctls = items(at(pod, &["spec", "securityContext", "sysctls"])).iter();
+    sysctls
+        .map(|sysctl| text(sysctl, &["name"]))
+        .find(|name| !SAFE_SYSCTLS.contains(&name.replace('/', ".").as_str()))
+}
+
 fn groups(pod: &Value) -> Vec<i64> {
     let security = at(pod, &["spec", "securityContext"]);
     let groups = items(&security["supplementalGroups"]).iter();
@@ -830,10 +854,11 @@ fn prepare_host_path(path: &Path, kind: &str) -> io::Result<()> {
 fn hosts(context: &Context) -> String {
     let pod = context.pod;
     let mut hosts = if uses_host_network(pod) {
-        fs::read_to_string("/etc/hosts").unwrap_or_default()
+        let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+        format!("# Kubernetes-managed hosts file (host network).\n{hosts}")
     } else {
         format!(
-            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{}\n",
+            "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{}\n",
             context.pod_address,
             match text(pod, &["spec", "hostname"]) {
                 "" => name(pod),

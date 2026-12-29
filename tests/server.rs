@@ -803,10 +803,28 @@ fn requests_for_containers_are_checked() {
         ("GET", "web/log", 503),
         ("GET", "web/exec?command=true&stdout=true", 503),
         ("GET", "web/other", 404),
+        ("GET", "web/log/other", 404),
+        ("GET", "missing/proxy/", 404),
+        ("POST", "ftp:web:21/proxy/", 400),
+        // The Pod has no address.
+        ("GET", "web/proxy", 400),
+        ("PATCH", "http:web:80/proxy/a//b?c=d", 400),
     ] {
         let response = server.request(Some("admin"), method, &format!("{PODS}/{path}"));
         assert_eq!(response.status, status, "{method} {path}");
         assert_eq!(response.json()["kind"], "Status");
+    }
+    let services = "/api/v1/namespaces/default/services";
+    let service = json!({"metadata": {"name": "web"}, "spec": {"ports": [{"port": 80}]}});
+    assert_eq!(server.create(services, &service).status, 201);
+    for (path, status) in [
+        ("missing/proxy/", 404),
+        ("web/proxy/", 503),
+        ("web/log", 404),
+        ("ftp:web:21/proxy/", 400),
+    ] {
+        let response = server.request(Some("admin"), "GET", &format!("{services}/{path}"));
+        assert_eq!(response.status, status, "{path}");
     }
     let response = server.request(Some("node"), "GET", &format!("{PODS}/web/log"));
     assert_eq!(response.status, 403);
@@ -885,6 +903,22 @@ fn tokens_identify_service_accounts() {
     ] {
         assert_eq!(request_token(json!({"spec": spec})).status, status);
     }
+
+    // The token of a Pod says where it runs.
+    let node = json!({"metadata": {"name": "worker"}});
+    let node = server.create("/api/v1/nodes", &node).json();
+    let mut web = pod("bound");
+    web["spec"]["serviceAccountName"] = "builder".into();
+    web["spec"]["nodeName"] = "worker".into();
+    let response = server.create(PODS, &web);
+    assert_eq!(response.status, 201, "{}", response.body);
+    let reference = json!({"kind": "Pod", "apiVersion": "v1", "name": "bound"});
+    let bound = request_token(json!({"spec": {"boundObjectRef": reference}})).json();
+    let bound = bound["status"]["token"].as_str().expect("token");
+    let extra = review(bound, json!([]))["user"]["extra"].clone();
+    let key = |name: &str| extra[format!("authentication.kubernetes.io/{name}")][0].clone();
+    assert_eq!(key("node-name"), "worker");
+    assert_eq!(key("node-uid"), node["metadata"]["uid"]);
 
     // Deleting the bound object or the account ends a token.
     let secrets = "/api/v1/namespaces/default/secrets";

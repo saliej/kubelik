@@ -17,13 +17,14 @@
 - **Hooks.** `postStart` and `preStop` support `exec`, `httpGet`, and `sleep`. A failed `postStart`
   hook stops the container. The time for `preStop` counts towards the grace period, but the container
   gets at least two seconds afterwards.
-- **Sidecars.** Containers after a sidecar wait for its startup probe.
+- **Sidecars.** Containers after a sidecar wait for its startup probe. At the end of a Pod, all hooks
+  run at the same time. Sidecars stop after the other containers, in the opposite order of their
+  start.
 - **Readiness gates** are taken into account for the condition `Ready`.
 - **`activeDeadlineSeconds`** ends the Pod with the reason `DeadlineExceeded`.
 
 ## Differences from upstream
 
-- Redirects count as success and are not followed.
 - `host` in probes and hooks must be an IP address.
 - Probes start without a random delay after a restart of the server.
 - With `hostNetwork` and a regular user, probes use the address 127.0.0.1 of the namespace.

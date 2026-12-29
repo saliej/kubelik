@@ -167,6 +167,7 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
     );
     not_negative(spec, "terminationGracePeriodSeconds", field, causes);
     at_least_one(spec, "activeDeadlineSeconds", field, causes);
+    validate_sysctls(spec, &format!("{field}.securityContext.sysctls"), causes);
 
     let mut volumes = HashSet::new();
     unique_names(
@@ -201,6 +202,46 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
             validate_container(container, &field, &volumes, causes);
             let ends = list == "initContainers" && container["restartPolicy"] != "Always";
             validate_health(container, &field, ends, causes);
+        }
+    }
+}
+
+/// Check kernel parameters. Which ones a node allows is up to its agent.
+fn validate_sysctls(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
+    const RULE: &str = "must have parts of lower case letters, digits, '-', and '_' that are \
+        separated by '.' or '/'";
+    let is_edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let is_part = |part: &str| {
+        let bytes = part.as_bytes();
+        let mut all = bytes.iter();
+        bytes.first().is_some_and(is_edge)
+            && bytes.last().is_some_and(is_edge)
+            && all.all(|byte| is_edge(byte) || b"-_".contains(byte))
+    };
+    let mut names = HashSet::new();
+    let sysctls = items(at(spec, &["securityContext", "sysctls"]));
+    for (index, sysctl) in sysctls.iter().enumerate() {
+        let field = format!("{field}[{index}].name");
+        let name = text(sysctl, &["name"]);
+        let normal = name.replace('/', ".");
+        let uses_host = |key: &str| spec[key] == true;
+        if name.is_empty() {
+            causes.push(Cause::required(field, ""));
+        } else if name.len() > 253 || !normal.split('.').all(is_part) {
+            causes.push(Cause::invalid(field, &sysctl["name"], RULE));
+        } else if normal.starts_with("net.") && uses_host("hostNetwork") {
+            let detail = "may not be specified when 'hostNetwork' is true";
+            causes.push(Cause::invalid(field, &sysctl["name"], detail));
+        } else if (normal.starts_with("kernel.shm")
+            || normal.starts_with("kernel.msg")
+            || normal.starts_with("fs.mqueue.")
+            || normal == "kernel.sem")
+            && uses_host("hostIPC")
+        {
+            let detail = "may not be specified when 'hostIPC' is true";
+            causes.push(Cause::invalid(field, &sysctl["name"], detail));
+        } else if !names.insert(normal) {
+            causes.push(Cause::duplicate(field, name));
         }
     }
 }

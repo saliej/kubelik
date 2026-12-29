@@ -233,9 +233,23 @@ pub(super) fn issue(
     let lifetime = spec["expirationSeconds"]
         .as_i64()
         .unwrap_or(DEFAULT_LIFETIME);
+    let node = match bound
+        .as_ref()
+        .map(|bound| text(bound, &["spec", "nodeName"]))
+    {
+        None | Some("") => None,
+        Some(node) => {
+            let scope = Scope {
+                resource: &NODES,
+                namespace: None,
+            };
+            state.registry.get(&scope, node).ok()
+        }
+    };
     let mut grant = Grant {
         account: &account,
         bound: bound.as_ref(),
+        node: node.as_ref(),
         audiences: audiences(spec),
         lifetime: Some(Duration::seconds(lifetime)),
     };

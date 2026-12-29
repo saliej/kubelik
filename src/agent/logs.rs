@@ -75,6 +75,25 @@ pub(super) fn rotate(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// The end of the output of a container, as an explanation of why it failed.
+pub(super) fn last_lines(path: &Path) -> io::Result<String> {
+    // Upstream uses the same limits.
+    const LINES: u64 = 80;
+    const LENGTH: usize = 2048;
+    let options = LogOptions {
+        tail_lines: Some(LINES),
+        ..LogOptions::default()
+    };
+    let mut output = VecDeque::new();
+    let send = |piece: Vec<u8>| {
+        output.extend(piece);
+        output.drain(..output.len().saturating_sub(LENGTH));
+        true
+    };
+    read(path, &options, send, || End::Finish)?;
+    Ok(String::from_utf8_lossy(output.make_contiguous()).into_owned())
+}
+
 /// Whether to continue at the end of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
@@ -287,6 +306,21 @@ mod tests {
 
     fn line(second: u32, tag: &str, text: &str) -> String {
         format!("2026-01-01T00:00:{second:02}.5+02:00 stdout {tag} {text}\n")
+    }
+
+    #[test]
+    fn the_end_of_the_output_has_a_limit() {
+        let directory = tempfile::tempdir().expect("create temp directory");
+        let path = directory.path().join("0.log");
+        let lines: Vec<_> = (0..100)
+            .map(|number| line(1, "F", &number.to_string()))
+            .collect();
+        fs::write(&path, lines.concat()).expect("write");
+        let end = last_lines(&path).expect("read");
+        assert_eq!(end.lines().next(), Some("20"));
+        assert_eq!(end.lines().last(), Some("99"));
+        fs::write(&path, line(1, "F", &"a".repeat(3000))).expect("write");
+        assert_eq!(last_lines(&path).expect("read").len(), 2048);
     }
 
     #[test]

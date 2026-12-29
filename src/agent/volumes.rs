@@ -17,7 +17,9 @@ use time::{Duration, OffsetDateTime};
 use super::spec::{self, Context};
 use crate::api::configuration::{entries, entry};
 use crate::api::document::{at, items, text};
-use crate::api::{ApiError, CONFIG_MAPS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, Scope};
+use crate::api::{
+    ApiError, CONFIG_MAPS, NODES, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, Scope,
+};
 use crate::auth::tokens::Grant;
 
 /// The link to the current version.
@@ -47,7 +49,9 @@ impl Objects {
         for (resource, name) in references(pod) {
             let scope = Scope {
                 resource,
-                namespace: Some(text(pod, &["metadata", "namespace"]).to_owned()),
+                namespace: resource
+                    .namespaced
+                    .then(|| text(pod, &["metadata", "namespace"]).to_owned()),
             };
             match registry.get(&scope, &name) {
                 Ok(object) => {
@@ -60,6 +64,10 @@ impl Objects {
         Ok(Self(objects))
     }
 
+    fn get(&self, resource: &'static Resource, name: &str) -> Option<&Value> {
+        self.0.get(&(resource.kind, name.to_owned()))
+    }
+
     /// Find the object that a reference names. `None` if it is missing and optional.
     pub(super) fn find(
         &self,
@@ -67,7 +75,7 @@ impl Objects {
         name: &str,
         reference: &Value,
     ) -> Result<Option<&Value>, String> {
-        match self.0.get(&(resource.kind, name.to_owned())) {
+        match self.get(resource, name) {
             None if reference["optional"] != true => {
                 Err(format!("{} {name:?} not found", resource.singular))
             }
@@ -146,7 +154,10 @@ fn references(pod: &Value) -> impl Iterator<Item = (&'static Resource, String)> 
         .flat_map(|volume| items(at(volume, &["projected", "sources"])))
         .any(|source| !source["serviceAccountToken"].is_null());
     let account = has_token.then_some((&SERVICE_ACCOUNTS, account));
-    let all = maps.chain(secrets).chain(account);
+    // Tokens also say where the Pod runs.
+    let node = text(pod, &["spec", "nodeName"]).to_owned();
+    let node = has_token.then_some((&NODES, node));
+    let all = maps.chain(secrets).chain(account).chain(node);
     all.filter(|(_, name)| !name.is_empty())
 }
 
@@ -268,6 +279,9 @@ fn token(context: &Context, source: &Value, file: &Path) -> Result<String, Strin
     let grant = Grant {
         account: account.unwrap_or(&Value::Null),
         bound: Some(context.pod),
+        node: context
+            .objects
+            .get(&NODES, text(context.pod, &["spec", "nodeName"])),
         audiences: match audience {
             "" => Vec::new(),
             audience => vec![audience.to_owned()],

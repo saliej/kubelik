@@ -11,8 +11,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 77 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 37 API, 48 controller,
-  and 20 server tests; CI workflow (format, clippy, tests).
+- 89 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 37 API, 53 controller,
+  and 21 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
@@ -35,6 +35,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - ServiceAccounts and their tokens (ADR 0020), and role-based access control (ADR 0021).
 - PriorityClasses, preemption, and preferred node affinity (ADR 0022).
 - Graceful shutdown of the node (ADR 0023).
+- ReplicationControllers, the `scale` subresource, and PodDisruptionBudgets with evictions
+  (ADR 0024).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, connections to Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
@@ -202,6 +204,12 @@ Units, in this order:
 8. Done: ServiceAccounts and tokens (ADR 0020), and RBAC (ADR 0021).
 9. Done: priority classes, preemption, and preferred node affinity (ADR 0022).
 10. Done: graceful shutdown of the node (ADR 0023).
+11. Done: gaps that the conformance tests found: `emptyDir` in memory, sub paths in all volumes,
+    deleting collections, the `scale` subresource, ReplicationControllers, PodDisruptionBudgets and
+    evictions (ADR 0024), limits per index and success policies of Jobs, and the `proxy`
+    subresource (ADR 0015).
+12. Open: ResourceQuota and LimitRange, RuntimeClass, PodTemplates, `events.k8s.io`, ephemeral
+    containers, dry run, and Protobuf in request bodies.
 
 Scope:
 
@@ -213,7 +221,8 @@ Scope:
 - Running realistic manifest sets in integration tests.
 
 **Exit criteria:** A web Deployment, a Postgres StatefulSet, and a CronJob run; conformance subset
-results are tracked.
+results are tracked. The first part is met. [Conformance results](conformance.md) exist for the
+workload, node, authentication, and storage areas.
 
 ### Phase 3 — Networking
 

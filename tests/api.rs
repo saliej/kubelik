@@ -268,6 +268,24 @@ fn invalid_objects_are_rejected_with_the_fields() {
         },
         &["spec.containers[0].name"],
     );
+    check(
+        |pod| {
+            pod["spec"]["hostNetwork"] = true.into();
+            pod["spec"]["securityContext"] = json!({"sysctls": [
+                {"name": "kernel.shm_rmid_forced", "value": "1"},
+                {"name": "foo-", "value": "bar"},
+                {"name": "", "value": "1"},
+                {"name": "net.ipv4.tcp_syncookies", "value": "1"},
+                {"name": "kernel/shm_rmid_forced", "value": "0"},
+            ]});
+        },
+        &[
+            "spec.securityContext.sysctls[1].name",
+            "spec.securityContext.sysctls[2].name",
+            "spec.securityContext.sysctls[3].name",
+            "spec.securityContext.sysctls[4].name",
+        ],
+    );
     assert_eq!(fixture.names(&pods("default"), "", ""), [""; 0]);
 }
 
@@ -485,7 +503,13 @@ fn running_pods_are_deleted_gracefully() {
     fixture.create(&scope, pod("web"));
     fixture.bind("web", "node-1").expect("bind");
     let marked = |options: &DeleteOptions| match delete(options).expect("delete") {
-        Deleted::Terminating(pod) => pod["metadata"]["deletionGracePeriodSeconds"].clone(),
+        Deleted::Terminating(pod) => {
+            assert_eq!(
+                pod["metadata"]["generation"], 2,
+                "only the first one counts"
+            );
+            pod["metadata"]["deletionGracePeriodSeconds"].clone()
+        }
         Deleted::Removed(_) => panic!("removed too early"),
     };
     assert_eq!(marked(&DeleteOptions::default()), 30);
@@ -763,6 +787,7 @@ fn events_expire_after_an_hour() {
         "metadata": {"name": "web.1"},
         "involvedObject": {"kind": "Pod", "namespace": "default", "name": "web"},
         "reason": "Test",
+        "source": {"component": "tester"},
     });
     let created = fixture.create(&scope, event.clone());
     assert_eq!(created["type"], "Normal");
@@ -770,6 +795,8 @@ fn events_expire_after_an_hour() {
         fixture.names(&scope, "", "involvedObject.name=web,type=Normal"),
         ["web.1"]
     );
+    assert_eq!(fixture.names(&scope, "", "source=tester"), ["web.1"]);
+    assert_eq!(fixture.names(&scope, "", "source=other"), [""; 0]);
 
     let mut other = event;
     other["metadata"]["name"] = "web.2".into();
@@ -1269,6 +1296,16 @@ fn services_get_addresses_and_ports() {
         (&spec["type"], &spec["ports"]),
         (&json!("ClusterIP"), &port)
     );
+
+    // Go clients send null for an empty time.
+    let ready = json!({"type": "Ready", "status": "True", "reason": "Test", "message": "",
+        "lastTransitionTime": null});
+    let mut changed = first.clone();
+    changed["status"]["conditions"] = json!([ready]);
+    let first = fixture
+        .update(&services, Part::Status, &changed)
+        .expect("update status");
+    assert_eq!(first["status"]["conditions"][0]["type"], "Ready");
 
     // A replacement without an address keeps the present one.
     let mut replacement = service("first", json!({"ports": [{"port": 81}]}));

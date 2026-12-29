@@ -197,6 +197,7 @@ pub static EVENTS: Resource = Resource {
         "involvedObject.uid",
         "reason",
         "reportingComponent",
+        "source",
         "type",
     ],
     ..BASE
@@ -582,6 +583,15 @@ impl Resource {
         self.kind != "Namespace"
     }
 
+    /// Whether a subresource passes data to or from containers.
+    pub fn has_connections(&self, subresource: &str) -> bool {
+        match self.kind {
+            "Pod" => ["attach", "exec", "log", "portforward", "proxy"].contains(&subresource),
+            "Service" => subresource == "proxy",
+            _ => false,
+        }
+    }
+
     /// Whether the objects have the subresource `scale`.
     pub fn is_scalable(&self) -> bool {
         [
@@ -637,6 +647,15 @@ impl Resource {
                 "verbs": ["get", "patch", "update"],
             }));
         }
+        if self.kind == "Service" {
+            entries.push(json!({
+                "name": "services/proxy",
+                "singularName": "",
+                "namespaced": true,
+                "kind": "ServiceProxyOptions",
+                "verbs": PROXY_VERBS,
+            }));
+        }
         if self.kind == "ServiceAccount" {
             entries.push(json!({
                 "name": "serviceaccounts/token",
@@ -670,6 +689,7 @@ impl Resource {
                 ("exec", "PodExecOptions", &["create", "get"]),
                 ("log", "Pod", &["get"]),
                 ("portforward", "PodPortForwardOptions", &["create", "get"]),
+                ("proxy", "PodProxyOptions", &PROXY_VERBS),
             ] {
                 entries.push(json!({
                     "name": format!("pods/{name}"),
@@ -684,8 +704,32 @@ impl Resource {
     }
 }
 
+const PROXY_VERBS: [&str; 5] = ["create", "delete", "get", "patch", "update"];
+
+/// Copy a document without the fields that have no value. Times get one, because some are required.
+fn without_nulls(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .filter_map(|(key, value)| match value {
+                Value::Null if key.ends_with("Time") => Some((key.clone(), EMPTY_TIME.into())),
+                Value::Null => None,
+                value => Some((key.clone(), without_nulls(value))),
+            })
+            .collect(),
+        Value::Array(items) => items.iter().map(without_nulls).collect(),
+        other => other.clone(),
+    }
+}
+
+/// How Go writes a time without a value where it cannot be null.
+const EMPTY_TIME: &str = "0001-01-01T00:00:00Z";
+
 fn decode<T: DeserializeOwned + Serialize>(document: &Value) -> Result<Value, String> {
     let object: T = serde_path_to_error::deserialize(document)
+        // Go clients send null for a time without a value, even if the field is required. The
+        // document itself stays as it is.
+        .or_else(|error| T::deserialize(without_nulls(document)).map_err(|_| error))
         .map_err(|error| format!("{}: {}", error.path(), error.inner()))?;
     serde_json::to_value(object).map_err(|error| error.to_string())
 }

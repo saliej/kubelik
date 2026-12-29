@@ -14,7 +14,7 @@ use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{protobuf, reviews, streams, watch};
+use super::{protobuf, proxy, reviews, streams, watch};
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
     Propagation, Resource, RowObject, ScaleChange, Scope, Written, table,
@@ -30,6 +30,8 @@ struct Target {
     scope: Scope,
     name: Option<String>,
     subresource: Option<String>,
+    /// What follows after `proxy`, for the server that gets the request.
+    rest: Option<String>,
 }
 
 /// The representation that the client asked for.
@@ -51,10 +53,13 @@ pub(super) async fn handle(
         scope,
         name: Some(name),
         subresource: Some(subresource),
+        rest,
     }) = parse_path(request.uri().path())
-        && scope.resource.kind == "Pod"
-        && streams::SUBRESOURCES.contains(&subresource.as_str())
+        && scope.resource.has_connections(&subresource)
     {
+        if subresource == "proxy" {
+            return proxy::respond(state, scope, name, rest, request).await;
+        }
         return streams::respond(state, scope, name, &subresource, request).await;
     }
     Ok(Handler::call(handle_objects, request, state).await)
@@ -161,6 +166,7 @@ async fn handle_objects(
         scope,
         name,
         subresource,
+        rest: _,
     } = target;
     let part = match subresource.as_deref() {
         None => Part::Main,
@@ -354,6 +360,25 @@ fn list_response(
 /// Split a path like `/api/v1/namespaces/default/pods/web`. `None` if it does not refer to a known
 /// resource.
 fn parse_path(path: &str) -> Option<Target> {
+    // Only the server that gets the request knows what the rest means.
+    let parts: Vec<_> = path.splitn(9, '/').collect();
+    let (path, rest) = match parts.as_slice() {
+        [
+            "",
+            "api",
+            API_VERSION,
+            "namespaces",
+            _,
+            "pods" | "services",
+            _,
+            "proxy",
+            rest,
+        ] => (
+            &path[..path.len() - rest.len() - 1],
+            Some((*rest).to_owned()),
+        ),
+        _ => (path, None),
+    };
     let segments: Vec<_> = path.strip_prefix('/')?.split('/').collect();
     let (group, segments) = match segments.as_slice() {
         ["api", API_VERSION, rest @ ..] => ("", rest),
@@ -393,6 +418,7 @@ fn parse_path(path: &str) -> Option<Target> {
         },
         name: name.map(str::to_owned),
         subresource: subresource.map(str::to_owned),
+        rest,
     })
 }
 

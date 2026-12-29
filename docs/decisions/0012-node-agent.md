@@ -33,6 +33,8 @@ large program with many features that a personal machine does not need. Konex su
   while something else is mounted in their directory.
 - **Host ports.** A Pod fails with the reason `NodePorts` if another Pod already uses its port. The
   scheduler avoids this, but Pods can name their node themselves. Controllers replace failed Pods.
+- **Kernel parameters.** A Pod fails with the reason `SysctlForbidden` unless all its `sysctls` are in
+  the list that upstream considers safe. The list cannot be extended yet.
 - **Images.** containerd downloads images, with the credentials in `imagePullSecrets` that match the
   registry. After a failure, changed credentials are tried at once. The agent also imports the archives (`*.tar`) in
   `$dataDir/images/` when it starts, for machines without a network.

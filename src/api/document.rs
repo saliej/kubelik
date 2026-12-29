@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 use time::format_description::well_known::Rfc3339;
-use time::{Duration, OffsetDateTime};
+use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 /// Follow object keys. Returns null if anything on the way is missing.
@@ -77,6 +77,16 @@ pub(crate) fn timestamp(offset: Duration) -> String {
         .unwrap_or_default()
 }
 
+/// The time in the format of Kubernetes timestamps with fractions. Go clients only accept exactly six
+/// digits.
+pub(crate) fn precise_timestamp(time: OffsetDateTime) -> String {
+    let time = time.to_offset(UtcOffset::UTC);
+    let seconds = time.replace_nanosecond(0).unwrap_or(time);
+    let seconds = seconds.format(&Rfc3339).unwrap_or_default();
+    let seconds = seconds.trim_end_matches('Z');
+    format!("{seconds}.{:06}Z", time.microsecond())
+}
+
 pub(crate) fn now_timestamp() -> String {
     timestamp(Duration::ZERO)
 }
@@ -126,5 +136,24 @@ fn collect_unknown(input: &Value, known: &Value, path: &str, unknown: &mut Vec<S
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precise_timestamps_have_six_digits() {
+        for (text, expected) in [
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000000Z"),
+            (
+                "2026-01-01T02:00:00.081617031+02:00",
+                "2026-01-01T00:00:00.081617Z",
+            ),
+        ] {
+            let time = parse_timestamp(text).expect("time");
+            assert_eq!(precise_timestamp(time), expected);
+        }
     }
 }

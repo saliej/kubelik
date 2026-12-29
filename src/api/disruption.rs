@@ -127,6 +127,7 @@ impl Registry {
         }
         let condition = json!({"status": {"conditions": [{
             "type": "DisruptionTarget",
+            "observedGeneration": pod["metadata"]["generation"],
             "status": "True",
             "reason": "EvictionByEvictionAPI",
             "message": "Eviction API: evicting",

@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown};
 use std::os::unix::process::CommandExt;
@@ -41,7 +41,7 @@ pub(super) const SCOPE: &str = "konex-pods.scope";
 /// machines in QEMU and VirtualBox, where it would hide the address of the host.
 const NETWORK: &str = "10.41.0.0/24";
 /// The address of the namespace, which slirp4netns selects.
-const ADDRESS: &str = "10.41.0.100";
+pub(super) const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 41, 0, 100);
 /// slirp4netns answers DNS requests at this address with the resolver of the host.
 pub(super) const RESOLVER: &str = "10.41.0.3";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -231,13 +231,23 @@ pub(super) fn give(directory: &Path, group: u32) -> io::Result<()> {
 
 /// Move this process into the namespaces of another one.
 fn enter(process: i32) -> io::Result<()> {
-    let process = Pid::from_raw(process).ok_or(io::ErrorKind::InvalidInput)?;
-    let process = pidfd_open(process, PidfdFlags::empty())?;
-    let types = ThreadNameSpaceType::USER
+    let pid = Pid::from_raw(process).ok_or(io::ErrorKind::InvalidInput)?;
+    let handle = pidfd_open(pid, PidfdFlags::empty())?;
+    let mut types = ThreadNameSpaceType::USER
         | ThreadNameSpaceType::MOUNT
         | ThreadNameSpaceType::NETWORK
         | ThreadNameSpaceType::CONTROL_GROUP;
-    Ok(move_into_thread_name_spaces(process.as_fd(), types)?)
+    // Older versions did not create these, and nobody can join the ones of the host.
+    for (name, kind) in [
+        ("uts", ThreadNameSpaceType::HOST_NAME_AND_NIS_DOMAIN_NAME),
+        ("ipc", ThreadNameSpaceType::INTER_PROCESS_COMMUNICATION),
+    ] {
+        let of = |process: &str| fs::read_link(format!("/proc/{process}/ns/{name}"));
+        if of(&process.to_string())? != of("self")? {
+            types |= kind;
+        }
+    }
+    Ok(move_into_thread_name_spaces(handle.as_fd(), types)?)
 }
 
 /// Describes the holder in a file, for servers that start later.
@@ -408,7 +418,7 @@ impl Namespace {
                 "proto": port.protocol,
                 "host_addr": port.address,
                 "host_port": port.number,
-                "guest_addr": ADDRESS,
+                "guest_addr": ADDRESS.to_string(),
                 "guest_port": port.number,
             });
             let request = json!({"execute": "add_hostfwd", "arguments": arguments});
@@ -686,6 +696,9 @@ fn hold(state: &Path, data: &Path) -> io::Result<()> {
     let flags = UnshareFlags::NEWUSER
         | UnshareFlags::NEWNS
         | UnshareFlags::NEWNET
+        // Containers join these if a Pod uses the ones of its host.
+        | UnshareFlags::NEWUTS
+        | UnshareFlags::NEWIPC
         | UnshareFlags::NEWCGROUP;
     // SAFETY: These flags do not affect file descriptors, and this process has a single thread.
     #[allow(unsafe_code)]

@@ -232,6 +232,7 @@ pub(super) fn cluster_roles() -> Vec<Value> {
         "pods/portforward",
         "pods/proxy",
         "secrets",
+        "services/proxy",
     ];
     let view = json!([
         rule(
@@ -312,7 +313,13 @@ pub(super) fn cluster_roles() -> Vec<Value> {
         ),
         rule(
             "",
-            &["pods/attach", "pods/exec", "pods/portforward", "pods/proxy"],
+            &[
+                "pods/attach",
+                "pods/exec",
+                "pods/portforward",
+                "pods/proxy",
+                "services/proxy",
+            ],
             &WRITE
         ),
         rule("", &["pods/eviction", "serviceaccounts/token"], &["create"]),

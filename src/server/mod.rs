@@ -1,14 +1,17 @@
 //! The `knx server` process.
 
 mod http;
+mod links;
 mod notify;
 mod openapi;
 mod protobuf;
+mod proxy;
 mod resources;
 mod reviews;
 mod streams;
 mod tls;
 mod watch;
+mod websocket;
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, IsTerminal};

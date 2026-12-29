@@ -255,14 +255,22 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     let has_started = main
         .iter()
         .any(|container| observed.latest(container).is_some());
-    let is_initialized = has_started
-        || init.iter().zip(&init_statuses).all(|(container, status)| {
-            if is_sidecar(container) {
-                status["started"] == true
-            } else {
-                at(status, &["state", "terminated", "exitCode"]) == 0
-            }
-        });
+    let is_complete = |(container, status): &(&Value, &Value)| {
+        if is_sidecar(container) {
+            status["started"] == true
+        } else {
+            at(status, &["state", "terminated", "exitCode"]) == 0
+        }
+    };
+    let init_pairs = || init.iter().zip(&init_statuses);
+    let is_initialized = has_started || init_pairs().all(|pair| is_complete(&pair));
+    let incomplete = names(init_pairs().filter(|pair| !is_complete(pair)));
+    let sidecars = init_pairs().filter(|(container, _)| is_sidecar(container));
+    let unready = names(
+        sidecars
+            .chain(main.iter().zip(&main_statuses))
+            .filter(|(_, status)| status["ready"] != true),
+    );
     let is_ready = !is_ended
         && main_statuses.iter().all(|status| status["ready"] == true)
         && init
@@ -289,14 +297,37 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     } else {
         reason
     };
+    let incomplete = format!("containers with incomplete status: [{incomplete}]");
+    let unready = format!("containers with unready status: [{unready}]");
+    // Nothing is wrong with the containers of a Pod that ended.
+    let unready = if is_ended { "" } else { unready.as_str() };
+    let gate_message = if is_ready {
+        "the status of pod readiness gate is not \"True\""
+    } else {
+        unready
+    };
     let conditions: Vec<_> = [
-        ("PodReadyToStartContainers", has_sandbox, ""),
-        ("Initialized", is_initialized, "ContainersNotInitialized"),
-        ("ContainersReady", is_ready, reason),
-        ("Ready", is_ready && gates_are_open, gate_reason),
+        // The scheduler said the same, but maybe about an earlier generation.
+        ("PodScheduled", true, "", ""),
+        ("PodReadyToStartContainers", has_sandbox, "", ""),
+        (
+            "Initialized",
+            is_initialized,
+            "ContainersNotInitialized",
+            &incomplete,
+        ),
+        ("ContainersReady", is_ready, reason, unready),
+        (
+            "Ready",
+            is_ready && gates_are_open,
+            gate_reason,
+            gate_message,
+        ),
     ]
     .into_iter()
-    .map(|(kind, is_true, reason)| condition(previous, kind, is_true, reason))
+    .map(|(kind, is_true, reason, message)| {
+        condition(pod, kind, is_true.then_some(()).ok_or((reason, message)))
+    })
     .collect();
 
     let mut status = json!({
@@ -321,9 +352,21 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     status
 }
 
-fn condition(previous: &Value, kind: &str, is_true: bool, reason: &str) -> Value {
-    let status = if is_true { "True" } else { "False" };
-    let since = items(&previous["conditions"])
+/// The names of containers, as they appear in messages.
+fn names<'a>(containers: impl Iterator<Item = (&'a Value, &'a Value)>) -> String {
+    let names: Vec<_> = containers
+        .map(|(container, _)| text(container, &["name"]))
+        .collect();
+    names.join(" ")
+}
+
+/// Describe an aspect of a Pod. The error consists of the reason and a message.
+fn condition(pod: &Value, kind: &str, state: Result<(), (&str, &str)>) -> Value {
+    let status = if state.is_ok() { "True" } else { "False" };
+    let (reason, message) = state.err().unwrap_or_default();
+    // Null removes the text of an earlier state.
+    let optional = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    let since = items(at(pod, &["status", "conditions"]))
         .iter()
         .find(|condition| condition["type"] == kind && condition["status"] == status)
         .map_or_else(
@@ -333,8 +376,9 @@ fn condition(previous: &Value, kind: &str, is_true: bool, reason: &str) -> Value
     json!({
         "type": kind,
         "status": status,
-        // Null removes the reason of an earlier state.
-        "reason": if is_true || reason.is_empty() { Value::Null } else { reason.into() },
+        "observedGeneration": pod["metadata"]["generation"],
+        "reason": optional(reason),
+        "message": optional(message),
         "lastTransitionTime": since,
     })
 }
@@ -374,14 +418,15 @@ fn container_status(
     let name = text(container, &["name"]);
     let waiting = facts.waiting.get(name);
     let describe = |(reason, message): &(String, String)| json!({"waiting": {"reason": reason, "message": message}});
+    // Like upstream, regardless of whether the init containers have ended.
+    let default_reason = if items(at(pod, &["spec", "initContainers"])).is_empty() {
+        "ContainerCreating"
+    } else {
+        "PodInitializing"
+    };
     let Some(latest) = observed.latest(container) else {
         // After a restart of the host, the old state is only known from the previous status.
         let restarts = old.map_or(0, |old| old["restartCount"].as_i64().unwrap_or(0));
-        let reason = if is_init {
-            "PodInitializing"
-        } else {
-            "ContainerCreating"
-        };
         return json!({
             "name": name,
             "image": container["image"],
@@ -389,7 +434,7 @@ fn container_status(
             "ready": false,
             "started": false,
             "restartCount": restarts,
-            "state": waiting.map_or_else(|| json!({"waiting": {"reason": reason}}), describe),
+            "state": waiting.map_or_else(|| json!({"waiting": {"reason": default_reason}}), describe),
         });
     };
     let status = &latest.status;
@@ -407,7 +452,7 @@ fn container_status(
             None => (exited(latest), None),
         },
         _ => {
-            let default = || json!({"waiting": {"reason": "ContainerCreating"}});
+            let default = || json!({"waiting": {"reason": default_reason}});
             (waiting.map_or_else(default, describe), None)
         }
     };
@@ -743,6 +788,16 @@ mod tests {
             b["lastState"]["terminated"]["finishedAt"],
             "1970-01-01T00:00:02Z"
         );
+    }
+
+    #[test]
+    fn waiting_containers_tell_about_init_containers() {
+        let reasons = |init: &[Value]| {
+            let status = describe(&pod("Always", init, &["main"]), &observed(&[]), &[]);
+            status["containerStatuses"][0]["state"]["waiting"]["reason"].clone()
+        };
+        assert_eq!(reasons(&[]), "ContainerCreating");
+        assert_eq!(reasons(&[json!({"name": "first"})]), "PodInitializing");
     }
 
     #[test]

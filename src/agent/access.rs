@@ -13,13 +13,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
+use tokio_rustls::rustls::pki_types::ServerName;
 use tracing::debug;
 
 use super::cri::v1::{self, ContainerState};
 use super::cri::{Client, Container};
 use super::logs::{self, End, LogOptions};
 use super::namespace::Namespace;
-use super::{Settings, spec, state};
+use super::{Settings, probes, spec, state};
 use crate::api::ApiError;
 use crate::api::document::{at, items, name, text};
 
@@ -171,6 +172,16 @@ impl Access {
         let connection = connect(self.namespace.as_ref(), address).await;
         let connection = connection.map_err(|error| ApiError::internal(&error))?;
         Ok((connection, path.to_owned()))
+    }
+
+    /// Connect to a server in a Pod.
+    pub async fn reach(&self, address: SocketAddr, tls: bool) -> io::Result<Box<dyn Connection>> {
+        let connection = connect(self.namespace.as_ref(), address).await?;
+        if !tls {
+            return Ok(connection);
+        }
+        let name = ServerName::from(address.ip());
+        Ok(Box::new(probes::tls().connect(name, connection).await?))
     }
 
     async fn running(&self, pod: &Value, container: &str) -> Result<String, ApiError> {

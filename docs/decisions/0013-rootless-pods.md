@@ -11,9 +11,10 @@ server restarts, as in rootful mode.
 
 ## Decision
 
-- **Namespaces.** A holder process has a user, mount, network, and control group namespace. Root in
-  there is the user on the host, other IDs come from `/etc/subuid` and `/etc/subgid`. containerd
-  enters the namespaces when it starts, and otherwise works as in rootful mode.
+- **Namespaces.** A holder process has its own namespaces for users, mounts, the network, control
+  groups, the host name, and shared memory. Root in there is the user on the host, other IDs come
+  from `/etc/subuid` and `/etc/subgid`. containerd enters the namespaces when it starts, and
+  otherwise works as in rootful mode.
 - **Lifetime.** The holder and the network run in the scope `konex-pods.scope` of the systemd user
   manager, together with all containers. They are independent of the server, which finds them with
   `$XDG_RUNTIME_DIR/konex/namespace.json`. If they end, the server creates new ones and starts all
@@ -42,7 +43,8 @@ If something is missing, the API works and `kubectl describe node` shows the rea
 
 - Pod addresses are not reachable from the host. Host ports are.
 - Host ports below 1024 fail unless the administrator allows them for regular users.
-- `hostNetwork` means the network of the namespace, not that of the host.
+- `hostNetwork` and `hostIPC` mean the namespaces of the holder, not those of the host. Pods with
+  `hostNetwork` have the address of that namespace. Pods with `hostPID` do not start.
 - Pods see the address of the gateway instead of that of clients.
 - Without lingering, everything ends when the user logs out.
 

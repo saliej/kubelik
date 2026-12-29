@@ -437,6 +437,7 @@ impl Registry {
             }
             let conditions = json!({"status": {"conditions": [{
                 "type": "PodScheduled",
+                "observedGeneration": pod["metadata"]["generation"],
                 "status": "True",
                 "lastProbeTime": null,
                 "lastTransitionTime": now_timestamp(),
@@ -575,6 +576,9 @@ impl Registry {
                 let deadline = timestamp(Duration::seconds(grace));
                 set_metadata(&mut document, "deletionTimestamp", deadline);
                 set_metadata(&mut document, "deletionGracePeriodSeconds", grace);
+                if resource.has_generation && !was_deleting {
+                    increase_generation(&mut document);
+                }
                 if resource.kind == "Namespace"
                     && let Some(status) = object_mut(&mut document, "status")
                 {
@@ -948,10 +952,15 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
     remove_metadata(&mut changed, "selfLink");
     (resource.set_defaults)(&mut changed);
     if resource.has_generation && changed.get("spec") != old.get("spec") {
-        let generation = at(old, &["metadata", "generation"]).as_i64().unwrap_or(0);
-        set_metadata(&mut changed, "generation", generation + 1);
+        increase_generation(&mut changed);
     }
     changed
+}
+
+/// Mark that the wanted state of an object changed.
+fn increase_generation(document: &mut Value) {
+    let generation = at(document, &["metadata", "generation"]).as_i64();
+    set_metadata(document, "generation", generation.unwrap_or(0) + 1);
 }
 
 /// How long a Pod may take to stop. Pods that do not run are removed immediately.

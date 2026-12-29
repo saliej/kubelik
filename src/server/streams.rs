@@ -11,6 +11,7 @@ use axum::http::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::unfold;
+use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -19,12 +20,11 @@ use tokio::io::copy_bidirectional;
 use tracing::debug;
 
 use super::http::{AppState, blocking};
+use super::websocket;
 use crate::agent::{Access, LogOptions, Session, Streams};
 use crate::api::document::parse_timestamp;
 use crate::api::{ApiError, Scope};
 
-/// Subresources of Pods that this module serves.
-pub(super) const SUBRESOURCES: [&str; 4] = ["attach", "exec", "log", "portforward"];
 /// Headers that belong to the protocol between kubectl and containerd.
 const PROTOCOL_HEADERS: [&str; 5] = [
     "sec-websocket-key",
@@ -93,7 +93,7 @@ pub(super) async fn respond(
         tty: parameters.is_true("tty"),
     };
     let session = match subresource {
-        "log" => return logs(state, &access, &pod, &container, &parameters).await,
+        "log" => return logs(state, &access, &pod, &container, &parameters, request).await,
         "portforward" => Session::PortForward,
         _ if !(streams.stdin || streams.stdout || streams.stderr) => {
             let message = "you must specify at least one of stdin, stdout, stderr";
@@ -121,6 +121,7 @@ async fn logs(
     pod: &Value,
     container: &str,
     parameters: &Parameters,
+    request: Request,
 ) -> Result<Response, ApiError> {
     let since = match (
         parameters.number("sinceSeconds")?,
@@ -148,6 +149,9 @@ async fn logs(
         limit_bytes: parameters.number("limitBytes")?,
     };
     let pieces = access.logs(pod, container, options, state.stopping).await?;
+    if websocket::is_wanted(&request) {
+        return websocket::send(request, pieces);
+    }
     let body = Body::from_stream(unfold(pieces, |mut pieces| async {
         let piece = pieces.recv().await?;
         Some((Ok::<_, Infallible>(piece), pieces))
@@ -195,8 +199,14 @@ async fn tunnel(
         return Err(ApiError::new(code, "BadRequest", message.trim()));
     }
 
-    let container = hyper::upgrade::on(&mut response);
-    let client = hyper::upgrade::on(&mut request);
+    splice(&mut request, &mut response);
+    Ok(response.map(|_| Body::empty()))
+}
+
+/// Connect a client with a server after both agreed to use another protocol.
+pub(super) fn splice(request: &mut Request, response: &mut hyper::Response<Incoming>) {
+    let container = hyper::upgrade::on(response);
+    let client = hyper::upgrade::on(request);
     tokio::spawn(async move {
         // The client gets the response first. Its side is ready afterwards.
         let (container, client) = match tokio::try_join!(container, client) {
@@ -208,5 +218,4 @@ async fn tunnel(
             debug!("a session ended: {error}");
         }
     });
-    Ok(response.map(|_| Body::empty()))
 }

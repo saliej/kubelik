@@ -9,7 +9,6 @@ use std::time::Duration as StdDuration;
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -18,7 +17,7 @@ use super::cri::Client;
 use super::{Error, blocking};
 use crate::KUBERNETES_VERSION;
 use crate::VERSION;
-use crate::api::document::{at, items, now_timestamp};
+use crate::api::document::{at, items, now_timestamp, precise_timestamp};
 use crate::api::{ApiError, FieldValidation, LEASES, NODES, Part, PatchType, Registry, Scope};
 
 /// How often the node shows that it is alive.
@@ -254,9 +253,7 @@ fn renew_lease(registry: &Registry, name: &str) -> Result<(), ApiError> {
         resource: &LEASES,
         namespace: Some(LEASE_NAMESPACE.to_owned()),
     };
-    let now = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default();
+    let now = precise_timestamp(OffsetDateTime::now_utc());
     let lease = json!({
         "metadata": {"name": name},
         "spec": {"holderIdentity": name, "leaseDurationSeconds": 40, "renewTime": now},
