@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::sleep;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tracing::debug;
@@ -63,7 +63,12 @@ pub struct Access {
     client: Client,
     pods: PathBuf,
     namespace: Option<Namespace>,
+    /// Limits how many threads read logs. The operations of the datastore need some as well.
+    readers: Arc<Semaphore>,
 }
+
+/// How many clients can read logs at the same time.
+const MAX_READERS: usize = 200;
 
 impl Access {
     /// Must be called in an asynchronous context.
@@ -72,6 +77,7 @@ impl Access {
         Self {
             client: Client::new(&settings.state_dir.join("containerd.sock")),
             pods: data.join("pods"),
+            readers: Arc::new(Semaphore::new(MAX_READERS)),
             namespace: settings.rootless.then(|| Namespace {
                 state: settings.state_dir.clone(),
                 data,
@@ -90,6 +96,10 @@ impl Access {
         stopping: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<Vec<u8>>, ApiError> {
         let container = choose(pod, container)?;
+        let Ok(permit) = self.readers.clone().try_acquire_owned() else {
+            let message = "too many clients read logs, try again later";
+            return Err(ApiError::new(429, "TooManyRequests", message));
+        };
         let found = self.find(pod, container, options.previous).await?;
         let path = logs::file(
             &self.pods.join(spec::uid(pod)),
@@ -118,6 +128,7 @@ impl Access {
             });
         }
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let state = || {
                 if sender.is_closed() || *stopping.borrow() {
                     End::Abort

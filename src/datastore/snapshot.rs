@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
@@ -53,6 +53,9 @@ pub fn restore(snapshot: &Path, path: &Path) -> Result<Option<PathBuf>, StoreErr
     let partial = with_suffix(path, ".partial");
     create_empty(&partial)?;
     fs::copy(snapshot, &partial).map_err(StoreError::io(&partial))?;
+    // The copy also has the permissions of the snapshot.
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600))
+        .map_err(StoreError::io(&partial))?;
     let connection = Connection::open_with_flags(&partial, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.execute_batch(&format!(
         "BEGIN;

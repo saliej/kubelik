@@ -28,6 +28,8 @@ pub enum StoreError {
         requested: Revision,
         current: Revision,
     },
+    #[error("{0} is too large or nested too deeply")]
+    TooLarge(ResourceKey),
     #[error("datastore {0} is in use by another process")]
     InUse(PathBuf),
     #[error("datastore {path} is corrupt: {detail}")]

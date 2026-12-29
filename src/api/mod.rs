@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tracing::warn;
 
 pub(crate) use disruption::protects;
 pub use error::{ApiError, Cause};
@@ -220,7 +221,14 @@ impl Registry {
         }
         registry.ensure_policy()?;
         for namespace in registry.list(&scope, &Filter::default())?.0 {
-            registry.finish_namespace(name(&namespace))?;
+            // One namespace must not prevent the start. Another change in it tries again.
+            if let Err(error) = registry.finish_namespace(name(&namespace)) {
+                warn!(
+                    "cannot delete namespace {}: {}",
+                    name(&namespace),
+                    error.message
+                );
+            }
         }
         Ok(registry)
     }
@@ -625,6 +633,8 @@ impl Registry {
             }
 
             let finalizer = match options.propagation {
+                // Garbage collection does not look at them.
+                _ if resource.kind == EVENTS.kind => None,
                 Propagation::Background => None,
                 Propagation::Foreground => Some(FOREGROUND_FINALIZER),
                 Propagation::Orphan => Some(ORPHAN_FINALIZER),
@@ -749,7 +759,7 @@ impl Registry {
         change: impl Fn(&Value) -> Result<Value, ApiError>,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
-        let _services = self.lock_services(resource);
+        let mut services = self.lock_services(resource);
         loop {
             let object = self.find(scope, name)?;
             let (key, revision) = (object.key.clone(), object.revision);
@@ -825,6 +835,9 @@ impl Registry {
             };
             match result {
                 Ok(object) => {
+                    // Creating an object takes the lock of the namespaces before these.
+                    drop(services.take());
+                    drop(quotas);
                     if resource.kind == "Namespace" {
                         self.finish_namespace(name)?;
                     } else if let (true, Some(namespace)) = (is_done, &scope.namespace) {

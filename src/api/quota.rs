@@ -240,7 +240,7 @@ fn is_gone(pod: &Value, now: OffsetDateTime) -> bool {
     let grace = metadata["deletionGracePeriodSeconds"].as_i64().unwrap_or(0);
     let end = parse_timestamp(text(metadata, &["deletionTimestamp"]));
     ["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"]))
-        || end.is_some_and(|end| end + Duration::seconds(grace) < now)
+        || end.is_some_and(|end| end.saturating_add(Duration::seconds(grace)) < now)
 }
 
 impl Registry {

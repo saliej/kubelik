@@ -344,6 +344,8 @@ async fn manage(
 ) -> Result<Infallible, Error> {
     let mut workers: HashMap<String, Arc<Notify>> = HashMap::new();
     let mut tasks = JoinSet::new();
+    // The Pods of the tasks.
+    let mut running: HashMap<tokio::task::Id, String> = HashMap::new();
     let mut revisions = node.registry.store().revisions();
     let mut address = node.address.clone();
     let mut position = 0;
@@ -385,11 +387,12 @@ async fn manage(
                 let changes = workers.entry(uid.clone()).or_insert_with(|| {
                     let changes = Arc::new(Notify::new());
                     let worker = Worker::new(node.clone(), identity, changes.clone());
-                    let uid = uid.clone();
-                    tasks.spawn(async move {
+                    let owner = uid.clone();
+                    let task = tasks.spawn(async move {
                         worker.run().await;
-                        uid
+                        owner
                     });
+                    running.insert(task.id(), uid.clone());
                     changes
                 });
                 if versions.get(&uid) != Some(&version) {
@@ -440,14 +443,24 @@ async fn manage(
                     changes.notify_one();
                 }
             }
-            Some(result) = tasks.join_next() => match result {
-                Ok(uid) => {
+            Some(result) = tasks.join_next_with_id() => match result {
+                Ok((id, uid)) => {
+                    running.remove(&id);
                     workers.remove(&uid);
                     versions.remove(&uid);
+                    // It can have failed. Then, its Pod needs another one.
+                    has_changes = true;
                 }
                 Err(error) => {
-                    // Without its UID, only starting again is safe.
-                    return Err(format!("a pod worker failed: {error}").into());
+                    warn!("a pod worker failed: {error}");
+                    // The others continue. This one gets a successor after a while.
+                    if let Some(uid) = running.remove(&error.id()) {
+                        let task = tasks.spawn(async move {
+                            sleep(RETRY).await;
+                            uid
+                        });
+                        drop(task);
+                    }
                 }
             },
         }

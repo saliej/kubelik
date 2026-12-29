@@ -33,6 +33,10 @@ pub(super) fn collect(pass: &mut Pass) -> Result<(), ApiError> {
             let own: Vec<_> = dependents
                 .iter()
                 .filter(|(_, dependent)| {
+                    // References to other namespaces are not valid.
+                    if ![namespace(dependent), ""].contains(&namespace(object)) {
+                        return false;
+                    }
                     let owners = owners(dependent);
                     owners.iter().any(|owner| owner["uid"] == uid(object))
                 })
@@ -76,6 +80,10 @@ fn exists(pass: &Pass, object: &Value, owner: &Value) -> Result<bool, ApiError> 
         // Nothing is known about this type. Deleting the object could be wrong.
         return Ok(true);
     };
+    if resource.namespaced && namespace(object).is_empty() {
+        // This reference is not valid, because it does not say where the owner is.
+        return Ok(true);
+    }
     let scope = Scope {
         resource,
         namespace: resource.namespaced.then(|| namespace(object).to_owned()),
@@ -85,6 +93,16 @@ fn exists(pass: &Pass, object: &Value, owner: &Value) -> Result<bool, ApiError> 
         Err(error) if error.code == 404 => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Whether an object has an owner that stays, apart from `leaving`.
+fn has_other_owner(pass: &Pass, object: &Value, leaving: &Value) -> Result<bool, ApiError> {
+    for owner in owners(object) {
+        if owner["uid"] != uid(leaving) && exists(pass, object, owner)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Handle the dependents of an object that waits for them, then let the object go.
@@ -97,7 +115,7 @@ fn finalize(
 ) -> Result<(), ApiError> {
     let mut is_done = true;
     for (dependent_resource, dependent) in dependents.iter().copied() {
-        if orphan {
+        if orphan || has_other_owner(pass, dependent, object)? {
             let others = owners(dependent).iter();
             let others: Vec<_> = others.filter(|owner| owner["uid"] != uid(object)).collect();
             let patch = json!({"metadata": {"ownerReferences": others}});

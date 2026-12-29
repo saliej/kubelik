@@ -260,7 +260,12 @@ pub(super) fn sandbox(context: &Context, attempt: u32) -> v1::PodSandboxConfig {
             security_context: Some(v1::LinuxSandboxSecurityContext {
                 namespace_options: Some(namespaces(pod)),
                 run_as_user: number(&security["runAsUser"]),
-                run_as_group: number(&security["runAsGroup"]),
+                // The runtime refuses a group without a user.
+                run_as_group: number(&security["runAsGroup"])
+                    .filter(|_| security["runAsUser"].is_i64()),
+                supplemental_groups_policy: groups_policy(pod),
+                selinux_options: selinux(&security["seLinuxOptions"]),
+                apparmor: profile(&security["appArmorProfile"]),
                 supplemental_groups: groups(pod),
                 privileged: items(&spec["containers"])
                     .iter()
@@ -289,6 +294,30 @@ fn small(value: &Value) -> i32 {
 
 fn number(value: &Value) -> Option<v1::Int64Value> {
     value.as_i64().map(|value| v1::Int64Value { value })
+}
+
+fn groups_policy(pod: &Value) -> i32 {
+    let policy = ["spec", "securityContext", "supplementalGroupsPolicy"];
+    match text(pod, &policy) {
+        "Strict" => v1::SupplementalGroupsPolicy::Strict,
+        _ => v1::SupplementalGroupsPolicy::Merge,
+    }
+    .into()
+}
+
+fn selinux(options: &Value) -> Option<v1::SeLinuxOption> {
+    let get = |key: &str| text(options, &[key]).to_owned();
+    options.is_object().then(|| v1::SeLinuxOption {
+        user: get("user"),
+        role: get("role"),
+        r#type: get("type"),
+        level: get("level"),
+    })
+}
+
+/// A profile for AppArmor. Without one, the runtime uses its own if the kernel supports it.
+fn profile(profile: &Value) -> Option<v1::SecurityProfile> {
+    profile.is_object().then(|| seccomp(profile))
 }
 
 fn labels(pod: &Value, container: Option<&str>) -> HashMap<String, String> {
@@ -492,10 +521,14 @@ pub(super) fn container(
     let pod = context.pod;
     let container_name = text(container, &["name"]);
     let variables = environment(context, container)?;
-    let expand = |key: &str| -> Vec<String> {
+    let mut budget = Budget::new();
+    let mut expand = |key: &str| -> Result<Vec<String>, String> {
         let values = items(&container[key]).iter().filter_map(Value::as_str);
         values
-            .map(|value| String::from_utf8_lossy(&expand(value, &variables)).into_owned())
+            .map(|value| {
+                let value = expand(value, &variables, &mut budget)?;
+                Ok(String::from_utf8_lossy(&value).into_owned())
+            })
             .collect()
     };
     Ok(v1::ContainerConfig {
@@ -508,8 +541,8 @@ pub(super) fn container(
             user_specified_image: text(container, &["image"]).to_owned(),
             ..Default::default()
         }),
-        command: expand("command"),
-        args: expand("args"),
+        command: expand("command")?,
+        args: expand("args")?,
         working_dir: text(container, &["workingDir"]).to_owned(),
         envs: variables
             .iter()
@@ -518,7 +551,7 @@ pub(super) fn container(
                 value: value.clone(),
             })
             .collect(),
-        mounts: mounts(context, container, &variables)?,
+        mounts: mounts(context, container, attempt, &variables)?,
         labels: labels(pod, Some(container_name)),
         log_path: log_path(container_name, attempt),
         stdin: container["stdin"] == true,
@@ -582,6 +615,18 @@ fn security(
             Some(_) => {}
         }
     }
+    let group = number(get("runAsGroup"));
+    // The runtime refuses a group without a user.
+    let (user, username) = match (user, &group) {
+        (None, Some(_)) if image.uid.is_none() && !image.username.is_empty() => {
+            (None, image.username.clone())
+        }
+        (None, Some(_)) => {
+            let value = image.uid.as_ref().map_or(0, |user| user.value);
+            (Some(v1::Int64Value { value }), String::new())
+        }
+        (user, _) => (user, String::new()),
+    };
     let privileged = own["privileged"] == true;
     let capabilities = |key: &str| {
         let names = items(at(own, &["capabilities", key])).iter();
@@ -603,7 +648,11 @@ fn security(
         privileged,
         namespace_options: Some(namespaces(pod)),
         run_as_user: user,
-        run_as_group: number(get("runAsGroup")),
+        run_as_username: username,
+        run_as_group: group,
+        supplemental_groups_policy: groups_policy(pod),
+        selinux_options: selinux(get("seLinuxOptions")),
+        apparmor: profile(get("appArmorProfile")),
         readonly_rootfs: own["readOnlyRootFilesystem"] == true,
         supplemental_groups: groups(pod),
         no_new_privs: own["allowPrivilegeEscalation"] == false,
@@ -686,12 +735,31 @@ fn service_variables(services: &[Value]) -> Variables {
     variables
 }
 
+/// Limits what a container gets. Variables can contain each other several times, so that a small Pod
+/// could otherwise need more memory than there is. The kernel accepts about as much.
+struct Budget(usize);
+
+impl Budget {
+    fn new() -> Self {
+        Self(2 << 20)
+    }
+
+    fn spend(&mut self, bytes: usize) -> Result<(), String> {
+        let error = "the environment variables or arguments are too long";
+        self.0 = self.0.checked_sub(bytes).ok_or(error)?;
+        Ok(())
+    }
+}
+
 /// Evaluate the environment variables. Later ones can refer to earlier ones.
 pub(super) fn environment(context: &Context, container: &Value) -> Result<Variables, String> {
     let mut variables = service_variables(&context.network.services);
-    let set = |variables: &mut Variables, name: String, value: Vec<u8>| {
+    let mut budget = Budget::new();
+    let mut set = |variables: &mut Variables, name: String, value: Vec<u8>| {
+        budget.spend(name.len() + value.len())?;
         variables.retain(|(existing, _)| *existing != name);
         variables.push((name, value));
+        Ok::<_, String>(())
     };
     for source in items(&container["envFrom"]) {
         let prefix = text(source, &["prefix"]);
@@ -707,7 +775,7 @@ pub(super) fn environment(context: &Context, container: &Value) -> Result<Variab
             for (key, value) in entries(object) {
                 // Like upstream, ignore binary data, which is meant for files.
                 if !object["data"][key].is_null() {
-                    set(&mut variables, format!("{prefix}{key}"), value);
+                    set(&mut variables, format!("{prefix}{key}"), value)?;
                 }
             }
         }
@@ -716,7 +784,7 @@ pub(super) fn environment(context: &Context, container: &Value) -> Result<Variab
         let name = text(entry, &["name"]);
         let source = &entry["valueFrom"];
         let value = if source.is_null() {
-            expand(text(entry, &["value"]), &variables)
+            expand(text(entry, &["value"]), &variables, &mut Budget::new())?
         } else if !source["fieldRef"].is_null() {
             field(context, text(source, &["fieldRef", "fieldPath"]))
                 .ok_or_else(|| format!("environment variable {name}: unsupported fieldRef"))?
@@ -741,7 +809,7 @@ pub(super) fn environment(context: &Context, container: &Value) -> Result<Variab
                 None => continue,
             }
         };
-        set(&mut variables, name.to_owned(), value);
+        set(&mut variables, name.to_owned(), value)?;
     }
     Ok(variables)
 }
@@ -797,15 +865,21 @@ pub(super) fn resource_field(
 
 /// Replace `$(NAME)` with the value of a variable. `$$` stands for a dollar sign, and unknown names
 /// stay as they are.
-fn expand(input: &str, variables: &[(String, Vec<u8>)]) -> Vec<u8> {
-    expand_and_check(input, variables).0
+fn expand(
+    input: &str,
+    variables: &[(String, Vec<u8>)],
+    budget: &mut Budget,
+) -> Result<Vec<u8>, String> {
+    Ok(expand_and_check(input, variables, budget)?.0)
 }
 
 /// Like [`expand`], but also returns an unknown name if there is one.
 fn expand_and_check<'a>(
     input: &'a str,
     variables: &[(String, Vec<u8>)],
-) -> (Vec<u8>, Option<&'a str>) {
+    budget: &mut Budget,
+) -> Result<(Vec<u8>, Option<&'a str>), String> {
+    budget.spend(input.len())?;
     let mut missing = None;
     let mut output = Vec::new();
     let mut rest = input;
@@ -819,7 +893,10 @@ fn expand_and_check<'a>(
             rest.strip_prefix('(').and_then(|rest| rest.split_once(')'))
         {
             match variables.iter().find(|(key, _)| key == name) {
-                Some((_, value)) => output.extend_from_slice(value),
+                Some((_, value)) => {
+                    budget.spend(value.len())?;
+                    output.extend_from_slice(value);
+                }
                 None => {
                     missing = Some(name);
                     output.extend_from_slice(format!("$({name})").as_bytes());
@@ -831,7 +908,7 @@ fn expand_and_check<'a>(
         }
     }
     output.extend_from_slice(rest.as_bytes());
-    (output, missing)
+    Ok((output, missing))
 }
 
 pub(super) fn volume_directory(context: &Context, name: &str) -> PathBuf {
@@ -842,6 +919,7 @@ pub(super) fn volume_directory(context: &Context, name: &str) -> PathBuf {
 fn mounts(
     context: &Context,
     container: &Value,
+    attempt: u32,
     variables: &[(String, Vec<u8>)],
 ) -> Result<Vec<v1::Mount>, String> {
     let name = text(container, &["name"]);
@@ -903,7 +981,10 @@ fn mounts(
     }
     let message = text(container, &["terminationMessagePath"]);
     if !message.is_empty() {
-        mounts.push(mount(message, message_file(&context.directory, name)));
+        mounts.push(mount(
+            message,
+            message_file(&context.directory, name, attempt),
+        ));
     }
     Ok(mounts)
 }
@@ -914,7 +995,7 @@ fn part_of_volume(mount: &Value, variables: &[(String, Vec<u8>)]) -> Result<Stri
     if expression.is_empty() {
         return Ok(text(mount, &["subPath"]).to_owned());
     }
-    let (path, missing) = expand_and_check(expression, variables);
+    let (path, missing) = expand_and_check(expression, variables, &mut Budget::new())?;
     if let Some(name) = missing {
         return Err(format!("subPathExpr {expression:?}: no variable {name}"));
     }
@@ -939,13 +1020,19 @@ fn inside(volume: &Path, sub_path: &str) -> Result<PathBuf, String> {
 }
 
 /// The file where a container can explain its end.
-pub(super) fn message_file(directory: &Path, container: &str) -> PathBuf {
-    directory.join("messages").join(container)
+pub(super) fn message_file(directory: &Path, container: &str, attempt: u32) -> PathBuf {
+    let directory = directory.join("messages").join(container);
+    directory.join(attempt.to_string())
 }
 
 /// Create an empty file for the message, which containers with any user can write.
-pub(super) fn create_message_file(directory: &Path, container: &str) -> io::Result<()> {
-    let path = message_file(directory, container);
+pub(super) fn create_message_file(
+    directory: &Path,
+    container: &str,
+    attempt: u32,
+) -> io::Result<()> {
+    let path = message_file(directory, container, attempt);
+    fs::create_dir_all(path.parent().unwrap_or(directory))?;
     fs::write(&path, "")?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))
 }
@@ -1074,9 +1161,14 @@ fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
     // A restarted agent must not change the permissions that containers have set.
     if !path.exists() {
         fs::create_dir(&path)?;
-        match (context.namespace, group) {
-            (Some(namespace), Some(group)) => namespace.share(&path, group)?,
-            _ => namespace::share(&path, group)?,
+        let result = match (context.namespace, group) {
+            (Some(namespace), Some(group)) => namespace.share(&path, group),
+            _ => namespace::share(&path, group),
+        };
+        if let Err(error) = result {
+            // The next attempt must not take it for complete.
+            let _ = fs::remove_dir(&path);
+            return Err(error);
         }
     }
     Ok(())
@@ -1200,6 +1292,22 @@ mod tests {
     }
 
     #[test]
+    fn variables_cannot_need_all_memory() {
+        let mut variables = vec![json!({"name": "V0", "value": "x".repeat(1000)})];
+        for index in 1..40 {
+            let previous = format!("$(V{})", index - 1);
+            let value = previous.repeat(2);
+            variables.push(json!({"name": format!("V{index}"), "value": value}));
+        }
+        assert!(build(&pod(), &json!({"name": "main", "env": variables})).is_err());
+        let argument = "$(V0)".repeat(10_000);
+        let container = json!({"name": "main", "env": variables[..1], "args": [argument]});
+        assert!(build(&pod(), &container).is_err());
+        let container = json!({"name": "main", "env": variables[..5], "args": ["$(V4)"]});
+        assert!(build(&pod(), &container).is_ok());
+    }
+
+    #[test]
     fn variables_are_evaluated_in_order() {
         let config = build(
             &pod(),
@@ -1307,6 +1415,10 @@ mod tests {
             let root = json!({"runAsNonRoot": true, "runAsUser": user});
             assert!(security(json!({"name": "main", "securityContext": root})).is_err());
         }
+        // The runtime refuses a group without a user.
+        let group = json!({"name": "main", "securityContext": {"runAsGroup": 3000}});
+        let group = security(group).expect("build");
+        assert_eq!(group.run_as_user.map(|user| user.value), Some(0));
         let privileged = json!({"name": "main", "securityContext": {"privileged": true}});
         assert!(security(privileged).expect("build").masked_paths.is_empty());
     }
@@ -1535,8 +1647,8 @@ mod tests {
         fs::write(data.join("file"), "contents").expect("write");
         prepare(&context).expect("prepare again");
         assert!(data.join("file").exists());
-        create_message_file(directory.path(), "main").expect("create message file");
-        let message = fs::metadata(directory.path().join("messages/main")).expect("metadata");
+        create_message_file(directory.path(), "main", 1).expect("create message file");
+        let message = fs::metadata(directory.path().join("messages/main/1")).expect("metadata");
         assert_eq!(message.permissions().mode() & 0o777, 0o666);
         let hosts = fs::read_to_string(directory.path().join("hosts")).expect("read hosts");
         assert!(hosts.contains("10.42.0.7\tweb\n"), "{hosts}");

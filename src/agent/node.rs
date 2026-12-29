@@ -190,7 +190,7 @@ pub(super) fn address(configured: IpAddr) -> IpAddr {
     }
     let interfaces = || {
         let table = fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
-        local_address(&table)
+        local_addresses(&table).next()
     };
     // Without a default route, for example in an isolated network, use any address.
     let address = routed_address()
@@ -214,9 +214,17 @@ pub(super) async fn follow_address(configured: IpAddr, current: Arc<watch::Sende
     }
     loop {
         sleep(ADDRESS_CHECK).await;
-        // Without a default route, the previous address is better than the one of any interface,
-        // which can be a bridge for containers.
         let Ok(new) = routed_address() else {
+            // Another address can be that of a bridge for containers, so that it is only better if
+            // the previous one is gone.
+            let table = fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
+            let previous = *current.borrow();
+            if !local_addresses(&table).any(|address| previous == IpAddr::V4(address))
+                && let Some(new) = local_addresses(&table).next()
+            {
+                current.send_replace(new.into());
+                info!("the address of the node is now {new}, without a default route");
+            }
             continue;
         };
         let is_new = !new.is_loopback()
@@ -227,24 +235,20 @@ pub(super) async fn follow_address(configured: IpAddr, current: Arc<watch::Sende
     }
 }
 
-/// Find the first address of this host in the routing table of the kernel, apart from loopback
+/// Find the addresses of this host in the routing table of the kernel, apart from loopback
 /// addresses and those of Pods and Services.
-fn local_address(table: &str) -> Option<Ipv4Addr> {
+fn local_addresses(table: &str) -> impl Iterator<Item = Ipv4Addr> {
     let pods = POD_NETWORK.trim_end_matches("0/24");
     let mut lines = table.lines().map(str::trim).peekable();
-    while let Some(line) = lines.next() {
-        let is_local = lines.peek().is_some_and(|next| *next == "/32 host LOCAL");
-        if let Some(address) = line.strip_prefix("|-- ")
-            && is_local
-            && !address.starts_with(pods)
-            && let Ok(address) = address.parse::<Ipv4Addr>()
-            && !address.is_loopback()
-            && address != API_ADDRESS
-        {
-            return Some(address);
-        }
-    }
-    None
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        Some((line, lines.peek().copied()))
+    })
+    .filter(|(_, next)| *next == Some("/32 host LOCAL"))
+    .filter_map(|(line, _)| line.strip_prefix("|-- "))
+    .filter(move |address| !address.starts_with(pods))
+    .filter_map(|address| address.parse().ok())
+    .filter(|address: &Ipv4Addr| !address.is_loopback() && *address != API_ADDRESS)
 }
 
 /// Renew the lease of the node and report whether the runtime works.
@@ -336,8 +340,11 @@ mod tests {
             )
         };
         let expected = Ipv4Addr::new(10, 0, 2, 15);
-        assert_eq!(local_address(&table("10.0.2.15")), Some(expected));
-        assert_eq!(local_address(&table("127.0.0.2")), None);
-        assert_eq!(local_address(""), None);
+        assert_eq!(
+            local_addresses(&table("10.0.2.15")).collect::<Vec<_>>(),
+            [expected]
+        );
+        assert_eq!(local_addresses(&table("127.0.0.2")).next(), None);
+        assert_eq!(local_addresses("").next(), None);
     }
 }

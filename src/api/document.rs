@@ -72,7 +72,7 @@ pub(crate) fn has_finalizers(document: &Value) -> bool {
 
 /// The current time plus an offset, in the format of Kubernetes timestamps.
 pub(crate) fn timestamp(offset: Duration) -> String {
-    let time = OffsetDateTime::now_utc() + offset;
+    let time = OffsetDateTime::now_utc().saturating_add(offset);
     time.replace_nanosecond(0)
         .unwrap_or(time)
         .format(&Rfc3339)

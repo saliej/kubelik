@@ -111,9 +111,12 @@ pub(super) struct Worker {
 }
 
 /// The seconds that containers get to stop.
+/// The longest time to stop, about 30 years. The runtime counts in nanoseconds.
+const MAX_GRACE: i64 = 1_000_000_000;
+
 fn grace_period(pod: &Value) -> i64 {
     let grace = at(pod, &["spec", "terminationGracePeriodSeconds"]).as_i64();
-    grace.unwrap_or(30)
+    grace.unwrap_or(30).clamp(0, MAX_GRACE)
 }
 
 /// How many seconds are left, where one that has begun counts. Nothing should stop too early.
@@ -255,7 +258,7 @@ impl Worker {
         // Volumes with many files take a while, in which everything else has to go on.
         tokio::task::block_in_place(|| spec::prepare(&context))
             .map_err(|error| error.to_string())?;
-        spec::environment(&context, container)?;
+        tokio::task::block_in_place(|| spec::environment(&context, container))?;
         Ok(context)
     }
 
@@ -327,7 +330,10 @@ impl Worker {
             match step {
                 Step::Finish => {
                     self.waiting.clear();
-                    self.stop(Some(&pod)).await?;
+                    tokio::select! {
+                        result = self.stop(Some(&pod)) => result?,
+                        () = self.wait_for_deletion() => return Ok(Next::Wait(None)),
+                    }
                 }
                 Step::CreateSandbox => {
                     let now = OffsetDateTime::now_utc();
@@ -410,9 +416,14 @@ impl Worker {
             self.event(pod, EventKind::Normal, "Killing", message).await;
             let probe = &container[format!("{kind}Probe")];
             let grace = probe["terminationGracePeriodSeconds"].as_i64();
-            let grace = grace.unwrap_or_else(|| grace_period(pod));
-            self.end_container(pod, container, status, observed, grace, async {})
-                .await?;
+            let grace = grace.map_or_else(|| grace_period(pod), |grace| grace.min(MAX_GRACE));
+            tokio::select! {
+                result = self.end_container(pod, container, status, observed, grace, async {}) => {
+                    result?;
+                }
+                // The next pass gives it the time that the deletion allows.
+                () = self.wait_for_deletion() => return Ok(()),
+            }
             running.remove(&status.id);
         }
         self.monitors.retain(|id, _| running.contains(id));
@@ -464,7 +475,7 @@ impl Worker {
         if !hook.is_null() && grace > 0 && is_first() {
             let target = self.target(pod, container, status, observed).await?;
             let limit = StdDuration::from_secs(grace.unsigned_abs());
-            if let Err(error) = target.act(hook, limit).await {
+            if let Err(error) = target.act(hook, limit, true).await {
                 let message = format!("PreStopHook failed: {error}");
                 target.event("FailedPreStopHook", message).await;
             }
@@ -531,7 +542,10 @@ impl Worker {
         let kind = EventKind::Normal;
         self.event(pod, kind, "DeadlineExceeded", message.to_owned())
             .await;
-        self.stop(Some(pod)).await?;
+        tokio::select! {
+            result = self.stop(Some(pod)) => result?,
+            () = self.wait_for_deletion() => return Ok(Next::Wait(None)),
+        }
         let end = json!({"phase": "Failed", "reason": "DeadlineExceeded", "message": message});
         self.report_with(pod, Some(&end)).await?;
         Ok(Next::Wait(None))
@@ -575,6 +589,10 @@ impl Worker {
             .map(|metadata| metadata.attempt + 1)
             .max()
             .unwrap_or(0);
+        // Running it anyway would give the containers more rights than the user expects.
+        if at(pod, &["spec", "hostUsers"]) == false {
+            return Err("user namespaces (hostUsers: false) are not supported".into());
+        }
         let handler = self.runtime_handler(pod).await?;
         let context = self.context(pod, "", self.objects(pod).await?);
         fs::create_dir_all(context.directory.join("logs"))?;
@@ -918,7 +936,7 @@ impl Worker {
             })?;
             spec::share_processes(&mut config, &target.status.id);
         }
-        spec::create_message_file(&context.directory, container_name)
+        spec::create_message_file(&context.directory, container_name, attempt)
             .map_err(|error| ("CreateContainerError", error.to_string()))?;
         let attempt = sandbox
             .metadata
@@ -934,6 +952,8 @@ impl Worker {
             if client.remove_container(&old.status.id).await.is_ok() {
                 let attempt = state::attempt(&old.status);
                 logs::remove(&logs::file(&context.directory, container_name, attempt));
+                let message = spec::message_file(&context.directory, container_name, attempt);
+                let _ = fs::remove_file(message);
             }
         }
         let id = client
@@ -960,7 +980,7 @@ impl Worker {
         let target = self.target(pod, container, &status, observed).await;
         let target = target.map_err(|error| ("PostStartHookError", error.to_string()))?;
         let result = tokio::select! {
-            result = target.act(hook, HOOK_LIMIT) => result,
+            result = target.act(hook, HOOK_LIMIT, true) => result,
             () = self.wait_for_deletion() => Ok(None),
         };
         if let Err(error) = result {
@@ -1147,7 +1167,7 @@ impl Worker {
             self.event(pod, EventKind::Normal, "Killing", message).await;
         }
         let deadline = parse_timestamp(text(pod, &["metadata", "deletionTimestamp"]));
-        let remaining = deadline.map_or(0, seconds_until);
+        let remaining = deadline.map_or(0, seconds_until).min(MAX_GRACE);
         tokio::select! {
             result = self.stop_containers(Some(pod), remaining) => result?,
             // The time to stop can be shortened in the meantime.
@@ -1236,7 +1256,10 @@ impl Worker {
         }
         containerd::remove_cgroups(&cgroups, self.node.systemd).await;
         let directory = self.directory();
-        files::unmount_own(&directory)?;
-        Ok(files::remove_tree(&directory)?)
+        let remove = move || {
+            files::unmount_own(&directory)?;
+            files::remove_tree(&directory)
+        };
+        Ok(tokio::task::spawn_blocking(remove).await??)
     }
 }

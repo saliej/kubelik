@@ -55,12 +55,14 @@ pub(super) fn remove(path: &Path) {
     }
 }
 
-/// Move a large file away. The runtime has to open a new one if this returns true.
+/// Move a large file of a running container away. The runtime has to open a new one if this returns
+/// true. That is also the case if it could not do so after an earlier call.
 pub(super) fn rotate(path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.len() >= MAX_SIZE => {}
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => return Ok(false),
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
     }
     for number in (0..MAX_FILES - 1).rev() {
         let from = match number {
@@ -425,7 +427,8 @@ mod tests {
     fn only_large_files_are_rotated() {
         let directory = tempfile::tempdir().expect("create temp directory");
         let path = directory.path().join("0.log");
-        assert!(!rotate(&path).expect("missing file"));
+        // The runtime did not open it again.
+        assert!(rotate(&path).expect("missing file"));
         for round in 0..MAX_FILES + 1 {
             fs::write(&path, round.to_string()).expect("write");
             assert!(!rotate(&path).expect("small file"));

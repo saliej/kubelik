@@ -31,6 +31,17 @@ else
 fi
 
 if [ -f "$unit" ]; then
+    # The data is where the service had it, which can differ from the environment of this script.
+    unset "${!KNX_@}" XDG_DATA_HOME
+    while IFS= read -r entry; do
+        case $entry in
+        KNX_*=* | XDG_DATA_HOME=*) export "${entry?}" ;;
+        esac
+    done < <(
+        [ "$(id -u)" -eq 0 ] || "${systemctl[@]}" show-environment
+        "${systemctl[@]}" show --property Environment --value konex.service |
+            xargs --no-run-if-empty --max-args 1 printf '%s\n'
+    )
     "${systemctl[@]}" --quiet disable --now konex.service
 fi
 # If this fails, the program is still there to try again.

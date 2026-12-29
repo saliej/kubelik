@@ -2519,3 +2519,141 @@ fn stateful_sets_keep_their_claims() {
     cluster.run(|_| {});
     assert!(claims().is_empty());
 }
+
+#[test]
+fn endless_durations_do_not_stop_the_controllers() {
+    let cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({"activeDeadlineSeconds": i64::MAX})));
+    let mut document = deployment(1, "nginx:1");
+    document["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = i64::MAX.into();
+    cluster.create(&DEPLOYMENTS, document);
+    cluster.run(|_| {});
+    assert_eq!(cluster.status("readyReplicas"), 1);
+    cluster.change(json!({"spec": {"replicas": 0}}));
+    cluster.settle();
+    let pods = cluster.list(&PODS);
+    let is_deleting = |pod: &&Value| pod["metadata"]["deletionTimestamp"].is_string();
+    assert_eq!(pods.iter().filter(is_deleting).count(), 1);
+}
+
+fn owned_by(resource: &Resource, owner: &Value) -> Value {
+    json!({
+        "apiVersion": resource.api_version(),
+        "kind": resource.kind,
+        "name": name(owner),
+        "uid": owner["metadata"]["uid"],
+    })
+}
+
+#[test]
+fn an_object_stays_as_long_as_one_owner() {
+    let cluster = Cluster::new();
+    let config = |name: &str| json!({"metadata": {"name": name}});
+    let a = cluster.create(&CONFIG_MAPS, config("a"));
+    let b = cluster.create(&CONFIG_MAPS, config("b"));
+    let mut shared = config("shared");
+    shared["metadata"]["ownerReferences"] =
+        json!([owned_by(&CONFIG_MAPS, &a), owned_by(&CONFIG_MAPS, &b)]);
+    cluster.create(&CONFIG_MAPS, shared);
+    // A reference from outside of the namespace says too little to act on it.
+    let mut role = config("role");
+    role["metadata"]["ownerReferences"] = json!([owned_by(&CONFIG_MAPS, &a)]);
+    cluster.create(&CLUSTER_ROLES, role);
+    cluster.delete(&CONFIG_MAPS, "a", Propagation::Foreground);
+    cluster.settle();
+    let shared = cluster.get(&CONFIG_MAPS, "shared");
+    assert!(shared["metadata"]["deletionTimestamp"].is_null());
+    assert_eq!(
+        shared["metadata"]["ownerReferences"],
+        json!([owned_by(&CONFIG_MAPS, &b)])
+    );
+    let names: Vec<_> = cluster
+        .list(&CONFIG_MAPS)
+        .iter()
+        .map(|map| name(map).to_owned())
+        .collect();
+    assert!(!names.contains(&"a".to_owned()), "{names:?}");
+    cluster.get(&CLUSTER_ROLES, "role");
+    cluster.delete(&CONFIG_MAPS, "b", Propagation::Foreground);
+    cluster.settle();
+    let names: Vec<_> = cluster
+        .list(&CONFIG_MAPS)
+        .iter()
+        .map(|map| name(map).to_owned())
+        .collect();
+    assert!(!names.contains(&"shared".to_owned()), "{names:?}");
+}
+
+#[test]
+fn recreate_waits_even_without_a_history() {
+    let cluster = Cluster::new();
+    let mut document = deployment(2, "nginx:1");
+    document["spec"]["strategy"] = json!({"type": "Recreate"});
+    document["spec"]["revisionHistoryLimit"] = 0.into();
+    cluster.create(&DEPLOYMENTS, document);
+    cluster.run(|_| {});
+    cluster.change(image("nginx:2"));
+    cluster.run(|cluster| {
+        let mut images = cluster.images();
+        images.dedup();
+        assert!(images.len() <= 1, "{images:?}");
+    });
+    assert_eq!(cluster.images(), ["nginx:2"; 2]);
+    assert_eq!(cluster.list(&REPLICA_SETS).len(), 1);
+}
+
+#[test]
+fn the_size_does_not_restart_the_deadline_of_a_rollout() {
+    let mut cluster = Cluster::new();
+    cluster.create(&DEPLOYMENTS, deployment(1, "nginx:1"));
+    cluster.run(|_| {});
+    assert_eq!(cluster.progress(), "NewReplicaSetAvailable");
+    // More than fit on the node.
+    cluster.change(json!({"spec": {"replicas": 50}}));
+    cluster.run(|_| {});
+    cluster.now += Duration::hours(1);
+    cluster.settle();
+    assert_eq!(cluster.progress(), "NewReplicaSetAvailable");
+}
+
+#[test]
+fn a_deleted_pod_without_a_node_is_replaced() {
+    let mut cluster = Cluster::empty();
+    cluster.create(&JOBS, job(json!({"podReplacementPolicy": "Failed"})));
+    cluster.settle();
+    let first = name(&cluster.list(&PODS)[0]).to_owned();
+    cluster.delete(&PODS, &first, Propagation::Background);
+    cluster.settle();
+    cluster.now += Duration::minutes(10);
+    cluster.settle();
+    let names: Vec<_> = cluster
+        .list(&PODS)
+        .iter()
+        .map(|pod| name(pod).to_owned())
+        .collect();
+    assert!(names.len() == 1 && names[0] != first, "{names:?}");
+}
+
+#[test]
+fn roles_can_select_each_other() {
+    let cluster = Cluster::new();
+    let role = |name: &str, own: &str, selected: &str| {
+        let mut role = json!({"metadata": {"name": name, "labels": {own: "true"}}, "rules": []});
+        if selected.is_empty() {
+            role["rules"] = json!([{"apiGroups": [""], "resources": [name], "verbs": ["get"]}]);
+        } else {
+            let selector = json!({"matchLabels": {selected: "true"}});
+            role["aggregationRule"] = json!({"clusterRoleSelectors": [selector]});
+        }
+        role
+    };
+    cluster.create(&CLUSTER_ROLES, role("a", "for-b", "for-a"));
+    cluster.create(&CLUSTER_ROLES, role("b", "for-a", "for-b"));
+    cluster.create(&CLUSTER_ROLES, role("c", "for-a", ""));
+    cluster.create(&CLUSTER_ROLES, role("d", "for-b", ""));
+    cluster.settle();
+    for name in ["a", "b"] {
+        let rules = cluster.get(&CLUSTER_ROLES, name)["rules"].clone();
+        assert_eq!(rules.as_array().map(Vec::len), Some(2), "{rules}");
+    }
+}

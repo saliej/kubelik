@@ -198,6 +198,7 @@ impl Store {
 
     /// Store a new object. Fails if the key exists.
     pub fn create(&self, key: &ResourceKey, value: Value) -> Result<Object, StoreError> {
+        let document = serialize(key, &value)?;
         self.write(|transaction, revision| {
             if find(transaction, key)?.is_some() {
                 return Err(StoreError::AlreadyExists(key.clone()));
@@ -213,7 +214,7 @@ impl Store {
                     key.namespace,
                     key.name,
                     revision,
-                    value.to_string()
+                    document
                 ])?;
             record(transaction, EventType::Added, key, revision, &value, None)?;
             Ok(Object {
@@ -233,6 +234,7 @@ impl Store {
         expected: Revision,
         value: Value,
     ) -> Result<Object, StoreError> {
+        let document = serialize(key, &value)?;
         self.write(|transaction, revision| {
             let previous = find_at(transaction, key, Some(expected))?;
             transaction
@@ -246,7 +248,7 @@ impl Store {
                     key.namespace,
                     key.name,
                     revision,
-                    value.to_string()
+                    document
                 ])?;
             let previous = Some(&previous.value);
             record(
@@ -395,6 +397,32 @@ impl Store {
 /// so the protected data stays consistent.
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The size of the largest document. Reading many larger ones would need too much memory.
+pub(crate) const MAX_SIZE: usize = 3 * 1024 * 1024;
+/// How many levels a document can have. The parser gives up at 128.
+pub(crate) const MAX_DEPTH: usize = 100;
+
+/// Count the levels of lists and objects.
+pub(crate) fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Refuses documents that nobody could read again.
+fn serialize(key: &ResourceKey, value: &Value) -> Result<String, StoreError> {
+    if depth(value) > MAX_DEPTH {
+        return Err(StoreError::TooLarge(key.clone()));
+    }
+    let document = value.to_string();
+    if document.len() > MAX_SIZE {
+        return Err(StoreError::TooLarge(key.clone()));
+    }
+    Ok(document)
 }
 
 pub(super) fn current_revision(connection: &Connection) -> Result<Revision, StoreError> {

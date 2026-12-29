@@ -1,10 +1,15 @@
 //! JSON patch (RFC 6902), JSON merge patch (RFC 7386), and Kubernetes strategic merge patch.
 
+use json_patch::PatchOperation;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::document::items;
 use super::{ApiError, PatchType};
+use crate::datastore::{MAX_DEPTH, MAX_SIZE, depth};
+
+/// Upstream has the same limit.
+const MAX_OPERATIONS: usize = 10_000;
 
 /// Change a document in the way that the type of the patch demands.
 pub(super) fn apply(target: &mut Value, kind: PatchType, patch: &Value) -> Result<(), ApiError> {
@@ -43,10 +48,50 @@ pub(super) fn merge(target: &mut Value, patch: &Value) {
 }
 
 /// Apply a list of operations. Either all of them succeed or the target is not changed.
+///
+/// A few operations could build a document that is much larger or deeper than the patch, by copying
+/// what they created before.
 pub(super) fn json(target: &mut Value, patch: &Value) -> Result<(), String> {
     let operations: json_patch::Patch =
         Deserialize::deserialize(patch).map_err(|error| format!("invalid JSON patch: {error}"))?;
-    json_patch::patch(target, &operations).map_err(|error| error.to_string())
+    if operations.len() > MAX_OPERATIONS {
+        return Err(format!(
+            "the patch has more than {MAX_OPERATIONS} operations"
+        ));
+    }
+    let levels = |pointer: &str| pointer.matches('/').count();
+    let mut result = target.clone();
+    let mut copied = 0;
+    // Never less than the actual depth.
+    let mut limit = depth(&result);
+    for operation in operations.iter() {
+        limit = limit.max(match operation {
+            PatchOperation::Add(add) => levels(add.path.as_str()) + depth(&add.value),
+            PatchOperation::Replace(replace) => {
+                levels(replace.path.as_str()) + depth(&replace.value)
+            }
+            PatchOperation::Move(moved) => levels(moved.path.as_str()) + limit,
+            PatchOperation::Copy(copy) => {
+                let value = result.pointer(copy.from.as_str()).unwrap_or(&Value::Null);
+                copied += value.to_string().len();
+                if copied > MAX_SIZE {
+                    return Err("the patch copies too much".to_owned());
+                }
+                levels(copy.path.as_str()) + depth(value)
+            }
+            PatchOperation::Remove(_) | PatchOperation::Test(_) => 0,
+        });
+        json_patch::patch(&mut result, std::slice::from_ref(operation))
+            .map_err(|error| error.to_string())?;
+        if limit > MAX_DEPTH {
+            limit = depth(&result);
+        }
+        if limit > MAX_DEPTH {
+            return Err("the patch nests values too deeply".to_owned());
+        }
+    }
+    *target = result;
+    Ok(())
 }
 
 /// How a strategic merge patch combines a list.
@@ -63,7 +108,11 @@ fn list_strategy(path: &[&str]) -> ListStrategy {
     use ListStrategy::{MergeBy, Replace, Union};
     match path {
         // Workloads contain the description of a Pod.
-        ["spec", "template", pod @ ..] => list_strategy(pod),
+        ["spec", "template", pod @ ..] | ["template", pod @ ..] => list_strategy(pod),
+        ["spec", "jobTemplate", job @ ..] => list_strategy(job),
+        // Only Services have this field.
+        ["spec", "ports"] => MergeBy("port"),
+        ["secrets"] => MergeBy("name"),
         ["metadata", "ownerReferences"] => MergeBy("uid"),
         ["metadata", "finalizers"] => Union,
         ["status", "conditions"] => MergeBy("type"),
@@ -358,6 +407,77 @@ mod tests {
                 {"name": "c", "image": "c:1"},
             ]}})
         );
+    }
+
+    #[test]
+    fn lists_of_other_types_merge_by_their_key() {
+        // What `kubectl apply` sends to change one port and to remove another.
+        assert_eq!(
+            patched(
+                json!({"spec": {"ports": [
+                    {"name": "http", "port": 80, "targetPort": 80},
+                    {"name": "https", "port": 443},
+                    {"name": "old", "port": 8080},
+                ]}}),
+                json!({"spec": {
+                    "$setElementOrder/ports": [{"port": 80}, {"port": 443}],
+                    "ports": [
+                        {"port": 80, "targetPort": 8000},
+                        {"$patch": "delete", "port": 8080},
+                    ],
+                }})
+            ),
+            json!({"spec": {"ports": [
+                {"name": "http", "port": 80, "targetPort": 8000},
+                {"name": "https", "port": 443},
+            ]}})
+        );
+        // What `kubectl set image cronjob/x a=a:2` sends.
+        let containers = |image: &str| json!([{"name": "a", "image": image, "command": ["x"]}]);
+        let template =
+            |containers: Value| json!({"template": {"spec": {"containers": containers}}});
+        let job =
+            |containers: Value| json!({"spec": {"jobTemplate": {"spec": template(containers)}}});
+        let change = json!([{"name": "a", "image": "a:2"}]);
+        assert_eq!(
+            patched(job(containers("a:1")), job(change.clone())),
+            job(containers("a:2"))
+        );
+        assert_eq!(
+            patched(template(containers("a:1")), template(change)),
+            template(containers("a:2"))
+        );
+    }
+
+    #[test]
+    fn json_patches_cannot_grow_without_limits() {
+        let nested = |levels: usize| (0..levels).fold(json!(1), |value, _| json!([value]));
+        let mut target = json!({"a": nested(60)});
+        let inner = format!("/a{}", "/0".repeat(60));
+        let deep = json!([{"op": "replace", "path": inner, "value": nested(60)}]);
+        assert!(json(&mut target, &deep).is_err());
+        let moved = json!([
+            {"op": "add", "path": "/b", "value": nested(60)},
+            {"op": "move", "from": "/b", "path": inner},
+        ]);
+        assert!(json(&mut target, &moved).is_err());
+        let mut operations = vec![json!({"op": "add", "path": "/x", "value": {}})];
+        for index in 0..60 {
+            let path = format!("/x/{index}");
+            operations.push(json!({"op": "copy", "from": "/x", "path": path}));
+        }
+        assert!(json(&mut target, &json!(operations)).is_err());
+        assert_eq!(target, json!({"a": nested(60)}));
+        // Many small moves are no problem.
+        let moves: Vec<_> = (0..200)
+            .flat_map(|_| {
+                [
+                    json!({"op": "move", "from": "/a", "path": "/b"}),
+                    json!({"op": "move", "from": "/b", "path": "/a"}),
+                ]
+            })
+            .collect();
+        json(&mut target, &json!(moves)).expect("patch");
     }
 
     #[test]

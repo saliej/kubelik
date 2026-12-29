@@ -135,9 +135,10 @@ fn reconcile_one(pass: &mut Pass, job: &Value, own: &[&Value]) -> Result<(), Api
     let mut job = job.clone();
     count_results(pass, &mut job, own)?;
     let mut active: Vec<_> = own.iter().copied().filter(|pod| is_active(pod)).collect();
-    let stopping = own
-        .iter()
-        .filter(|pod| is_deleting(pod) && !pods::is_finished(pod));
+    let stopping = own.iter().filter(|pod| {
+        let has_node = !text(pod, &["spec", "nodeName"]).is_empty();
+        is_deleting(pod) && has_node && !pods::is_finished(pod)
+    });
     let stopping: Vec<_> = stopping.copied().collect();
 
     if !is_true(&job, "FailureTarget") && !is_true(&job, "SuccessCriteriaMet") {
@@ -180,7 +181,7 @@ fn expire(pass: &mut Pass, job: &Value, end: &Value) -> Result<(), ApiError> {
         return Ok(());
     };
     let since = parse_timestamp(text(end, &["lastTransitionTime"])).unwrap_or(pass.now);
-    let time = since + Duration::seconds(seconds);
+    let time = since.saturating_add(Duration::seconds(seconds));
     if time > pass.now {
         pass.wake_at(time);
         return Ok(());
@@ -210,7 +211,9 @@ fn count_results(pass: &Pass, job: &mut Value, own: &[&Value]) -> Result<(), Api
         let phase = text(pod, &["status", "phase"]);
         // Pods that are being deleted count as failed, unless the Job waits for their end. The
         // controller releases the Pods that it deletes itself, so that they are not found here.
-        let is_failed = phase == "Failed" || is_deleting(pod) && !only_finished;
+        // Nobody else ends a Pod that has no node.
+        let has_node = !text(pod, &["spec", "nodeName"]).is_empty();
+        let is_failed = phase == "Failed" || is_deleting(pod) && !(only_finished && has_node);
         if phase != "Succeeded" && !is_failed {
             continue;
         }
@@ -433,7 +436,9 @@ fn decide(pass: &mut Pass, job: &mut Value, active: &[&Value]) {
     if at(job, &["spec", "suspend"]) != true
         && let Some(limit) = limit
     {
-        let deadline = start.unwrap_or(pass.now) + Duration::seconds(limit);
+        let deadline = start
+            .unwrap_or(pass.now)
+            .saturating_add(Duration::seconds(limit));
         if deadline <= pass.now {
             let message = "Job was active longer than specified deadline";
             set_condition(job, "FailureTarget", "True", "DeadlineExceeded", message);

@@ -209,6 +209,10 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             if !yes {
                 return Err(CliError::NotConfirmed(config.data_dir));
             }
+            if !config.data_dir.exists() {
+                let path = config.data_dir.display();
+                write_stdout(format!("nothing to delete: {path} does not exist\n").as_bytes())?;
+            }
             let volumes = config.data_dir.join(VOLUMES);
             for path in server::reset(&config, delete_volumes)? {
                 let reason = if path == volumes {

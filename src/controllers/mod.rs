@@ -24,6 +24,8 @@ mod stateful_set;
 mod timer;
 mod volumes;
 
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -133,6 +135,40 @@ impl Pass<'_> {
     }
 }
 
+type Controller = fn(&mut Pass, &Settings) -> Result<(), ApiError>;
+
+/// All controllers, in the order in which they run.
+const CONTROLLERS: [(&str, Controller); 16] = [
+    ("garbage", |pass, _| garbage::collect(pass)),
+    // Before Pods can start, because they need the certificate authority.
+    ("service accounts", |pass, settings| {
+        service_account::reconcile(pass, &settings.authority)
+    }),
+    ("the API", |pass, settings| {
+        api_service::reconcile(pass, settings.api_port)
+    }),
+    ("add-ons", |pass, settings| {
+        if let Some(config) = &settings.addons {
+            for (object, error) in addons::reconcile(pass.registry, config) {
+                pass.check(&object, Err(error));
+            }
+        }
+        Ok(())
+    }),
+    ("cluster roles", |pass, _| cluster_role::reconcile(pass)),
+    ("cron jobs", |pass, _| cron_job::reconcile(pass)),
+    ("jobs", |pass, _| job::reconcile(pass)),
+    ("deployments", |pass, _| deployment::reconcile(pass)),
+    ("replica sets", |pass, _| replica_set::reconcile(pass)),
+    ("stateful sets", |pass, _| stateful_set::reconcile(pass)),
+    ("daemon sets", |pass, _| daemon_set::reconcile(pass)),
+    ("volumes", |pass, _| volumes::reconcile(pass)),
+    ("scheduling", |pass, _| scheduler::schedule(pass)),
+    ("endpoints", |pass, _| endpoints::reconcile(pass)),
+    ("disruption budgets", |pass, _| disruption::reconcile(pass)),
+    ("quotas", |pass, _| quota::reconcile(pass)),
+];
+
 /// Run every controller once. Returns when to run them again even if nothing changes.
 pub fn reconcile(
     registry: &Registry,
@@ -144,28 +180,20 @@ pub fn reconcile(
         now,
         wake: None,
     };
-    garbage::collect(&mut pass)?;
-    // Before Pods can start, because they need the certificate authority.
-    service_account::reconcile(&mut pass, &settings.authority)?;
-    api_service::reconcile(&mut pass, settings.api_port)?;
-    if let Some(config) = &settings.addons {
-        for (object, error) in addons::reconcile(registry, config) {
-            pass.check(&object, Err(error));
+    let mut result = Ok(());
+    // An error or a mistake in one controller must not stop the others.
+    for (name, controller) in CONTROLLERS {
+        let work = AssertUnwindSafe(|| controller(&mut pass, settings));
+        let outcome = catch_unwind(work).unwrap_or_else(|_| {
+            let message = format!("the controller for {name} panicked");
+            Err(ApiError::internal(&io::Error::other(message)))
+        });
+        if let Err(error) = outcome {
+            warn!("{name}: {}", error.message);
+            result = Err(error);
         }
     }
-    cluster_role::reconcile(&mut pass)?;
-    cron_job::reconcile(&mut pass)?;
-    job::reconcile(&mut pass)?;
-    deployment::reconcile(&mut pass)?;
-    replica_set::reconcile(&mut pass)?;
-    stateful_set::reconcile(&mut pass)?;
-    daemon_set::reconcile(&mut pass)?;
-    volumes::reconcile(&mut pass)?;
-    scheduler::schedule(&mut pass)?;
-    endpoints::reconcile(&mut pass)?;
-    disruption::reconcile(&mut pass)?;
-    quota::reconcile(&mut pass)?;
-    Ok(pass.wake)
+    result.map(|()| pass.wake)
 }
 
 /// Run the controllers whenever something changes.
@@ -311,5 +339,5 @@ fn available_at(pod: &Value, min_ready_seconds: i64) -> Option<OffsetDateTime> {
     let ready = condition(pod, "Ready").filter(|condition| condition["status"] == "True")?;
     let since = parse_timestamp(text(ready, &["lastTransitionTime"]));
     let since = since.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    Some(since + Duration::seconds(min_ready_seconds))
+    Some(since.saturating_add(Duration::seconds(min_ready_seconds)))
 }

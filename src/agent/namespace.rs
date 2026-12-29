@@ -253,7 +253,10 @@ pub(super) fn share(directory: &Path, group: Option<u32>) -> io::Result<()> {
 /// has such contents, because containers can have changed the permissions.
 pub(super) fn share_memory(directory: &Path, size: u64, group: Option<u32>) -> io::Result<()> {
     if files::mount_memory(directory, size)? {
-        share(directory, group)?;
+        share(directory, group).inspect_err(|_| {
+            // The next attempt must not take it for complete.
+            let _ = files::unmount_own(directory);
+        })?;
     }
     Ok(())
 }

@@ -13,7 +13,7 @@ mod watch;
 
 pub use error::StoreError;
 pub use snapshot::{RESTORE_REVISION_GAP, restore};
-pub(crate) use store::lock;
+pub(crate) use store::{MAX_DEPTH, MAX_SIZE, depth, lock};
 pub use store::{Object, ObjectList, ResourceKey, Selector, Store};
 pub use watch::{Event, EventType, Watch};
 

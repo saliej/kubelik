@@ -738,6 +738,33 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
             None => fields.remove("tolerations"),
         };
     }
+    // Whoever holds back a Pod can also limit where it runs.
+    let gates = items(&old["schedulingGates"]);
+    let is_gated = !gates.is_empty();
+    let gates_kept = items(&spec["schedulingGates"])
+        .iter()
+        .all(|gate| gates.contains(gate));
+    let labels = |spec: &Value| {
+        spec["nodeSelector"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let selector = labels(&spec);
+    let selector_kept = labels(old)
+        .iter()
+        .all(|(key, value)| selector.get(key) == Some(value));
+    for (key, is_permitted) in [
+        ("schedulingGates", gates_kept),
+        ("nodeSelector", is_gated && selector_kept),
+    ] {
+        if is_permitted && let Some(fields) = spec.as_object_mut() {
+            match old.get(key) {
+                Some(value) => fields.insert(key.to_owned(), value.clone()),
+                None => fields.remove(key),
+            };
+        }
+    }
     for list in CONTAINER_LISTS {
         for (container, old) in list_mut(&mut spec, list).zip(items(&old[list])) {
             container["image"] = old["image"].clone();

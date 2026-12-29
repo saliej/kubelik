@@ -219,6 +219,7 @@ impl From<StoreError> for ApiError {
                 "Timeout",
                 format!("Too large resource version: {requested}, current: {current}"),
             ),
+            StoreError::TooLarge(_) => Self::new(413, "RequestEntityTooLarge", error.to_string()),
             _ => Self::internal(&error),
         }
     }

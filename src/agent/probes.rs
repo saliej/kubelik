@@ -255,7 +255,7 @@ impl Target {
         // The number of equal results in a row.
         let (mut previous, mut count) = (None, 0);
         loop {
-            let result = self.act(probe, limit).await;
+            let result = self.act(probe, limit, false).await;
             let is_healthy = result.is_ok();
             count = if previous == Some(is_healthy) {
                 count + 1
@@ -297,10 +297,15 @@ impl Target {
         &self,
         handler: &Value,
         limit: Duration,
+        is_hook: bool,
     ) -> Result<Option<String>, String> {
         let action = async {
             if !handler["exec"].is_null() {
                 self.run(&handler["exec"], limit).await.map(|()| None)
+            } else if !handler["httpGet"].is_null() && is_hook {
+                // Only probes care about the answer.
+                let result = self.fetch(&handler["httpGet"]).await;
+                result.map(|_| None).map_err(|error| error.to_string())
             } else if !handler["httpGet"].is_null() {
                 self.request(&handler["httpGet"]).await
             } else if !handler["tcpSocket"].is_null() {

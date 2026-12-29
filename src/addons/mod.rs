@@ -3,14 +3,14 @@
 //! Each add-on is a list of objects. Konex creates those that are missing, and replaces them if a new
 //! version of Konex has other ones. Until then, users can change them.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::api::document::{at, is_deleting, name, text};
 use crate::api::{
     ApiError, DeleteOptions, FieldValidation, Part, PatchType, RESOURCES, Registry, Resource, Scope,
 };
 use crate::config::AddonsConfig;
-use crate::controllers::short_hash;
+use crate::controllers::{EventKind, record_once, short_hash};
 
 const MANAGED_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGER: &str = "konex";
@@ -39,7 +39,7 @@ pub(crate) fn reconcile(registry: &Registry, config: &AddonsConfig) -> Vec<(Valu
     for (addon, list, is_enabled) in ADDONS {
         for object in objects(addon, list) {
             let result = if is_enabled(config) {
-                apply(registry, &object)
+                apply(registry, &object, addon)
             } else {
                 remove(registry, &object, addon)
             };
@@ -88,7 +88,7 @@ fn find(registry: &Registry, scope: &Scope, name: &str) -> Result<Option<Value>,
     }
 }
 
-fn apply(registry: &Registry, object: &Value) -> Result<(), ApiError> {
+fn apply(registry: &Registry, object: &Value, addon: &str) -> Result<(), ApiError> {
     let Some(scope) = scope(object) else {
         return Ok(());
     };
@@ -99,6 +99,15 @@ fn apply(registry: &Registry, object: &Value) -> Result<(), ApiError> {
             .create(&scope, object.clone(), FieldValidation::Ignore)
             .map(drop),
         Some(old) if is_deleting(&old) || version(&old) == version(object) => Ok(()),
+        Some(old) if !is_own(&old, addon) => {
+            let message = format!(
+                "The add-on {addon} has an object with this name, but this one is not from Konex. \
+                 It stays as it is."
+            );
+            let kind = EventKind::Warning;
+            record_once(registry, &old, MANAGER, kind, "AddonConflict", &message);
+            Ok(())
+        }
         Some(old) => {
             let mut patch = object.clone();
             patch["metadata"]["uid"] = old["metadata"]["uid"].clone();
@@ -116,6 +125,10 @@ fn apply(registry: &Registry, object: &Value) -> Result<(), ApiError> {
     }
 }
 
+fn is_own(object: &Value, addon: &str) -> bool {
+    at(object, &["metadata", "labels", ADDON_LABEL]) == addon
+}
+
 /// Delete an object unless a user created it.
 fn remove(registry: &Registry, object: &Value, addon: &str) -> Result<(), ApiError> {
     let Some(scope) = scope(object) else {
@@ -124,8 +137,7 @@ fn remove(registry: &Registry, object: &Value, addon: &str) -> Result<(), ApiErr
     let Some(old) = find(registry, &scope, name(object))? else {
         return Ok(());
     };
-    let is_own = at(&old, &["metadata", "labels", ADDON_LABEL]) == &json!(addon);
-    if !is_own || is_deleting(&old) {
+    if !is_own(&old, addon) || is_deleting(&old) {
         return Ok(());
     }
     let options = DeleteOptions {

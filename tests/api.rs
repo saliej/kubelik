@@ -6,7 +6,7 @@ use konex::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, PODS, Part, PatchType, RESOURCES,
     Registry, Resource, RowObject, Scope, table,
 };
-use konex::datastore::Store;
+use konex::datastore::{ResourceKey, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
@@ -2353,4 +2353,73 @@ fn storage_has_tables() {
         "Filesystem"
     ]);
     assert_eq!(cells(&volumes, volume), expected);
+}
+
+#[test]
+fn documents_that_nobody_could_read_are_refused() {
+    let fixture = Fixture::new();
+    let maps = scope("configmaps", Some("default"));
+    fixture.create(&maps, json!({"metadata": {"name": "a"}}));
+    let nested = (0..60).fold(json!(1), |value, _| json!([value]));
+    let patch = json!([
+        {"op": "add", "path": "/x", "value": nested},
+        {"op": "replace", "path": format!("/x{}", "/0".repeat(60)), "value": nested},
+    ]);
+    let (part, kind) = (Part::Main, PatchType::Json);
+    let result = fixture
+        .registry
+        .patch(&maps, "a", part, kind, &patch, FieldValidation::Ignore);
+    assert_eq!(result.err().map(|error| error.code), Some(422));
+    let store = fixture.registry.store();
+    let key = ResourceKey::new("", "configmaps", "default", "b");
+    let deep = (0..101).fold(json!(1), |value, _| json!([value]));
+    for value in [json!("x".repeat(4 << 20)), deep] {
+        assert!(store.create(&key, value).is_err());
+    }
+}
+
+#[test]
+fn an_endless_grace_period_is_possible() {
+    let fixture = Fixture::new();
+    let mut document = pod("web");
+    document["spec"]["terminationGracePeriodSeconds"] = i64::MAX.into();
+    document["spec"]["nodeName"] = "node-1".into();
+    fixture.create(&pods("default"), document);
+    for options in [DeleteOptions::default(), grace(i64::MAX - 1), grace(1)] {
+        fixture
+            .registry
+            .delete(&pods("default"), "web", &options)
+            .expect("delete");
+    }
+}
+
+#[test]
+fn scheduling_gates_can_only_be_removed() {
+    let fixture = Fixture::new();
+    let mut document = pod("web");
+    document["spec"]["schedulingGates"] = json!([{"name": "a.io/x"}, {"name": "a.io/y"}]);
+    document["spec"]["nodeSelector"] = json!({"a": "1"});
+    let mut current = fixture.create(&pods("default"), document);
+    let mut added = current.clone();
+    added["spec"]["schedulingGates"] = json!([{"name": "a.io/x"}, {"name": "a.io/z"}]);
+    assert!(
+        fixture
+            .update(&pods("default"), Part::Main, &added)
+            .is_err()
+    );
+    current["spec"]["nodeSelector"] = json!({"a": "1", "b": "2"});
+    current["spec"]["schedulingGates"] = json!([{"name": "a.io/y"}]);
+    let mut current = fixture
+        .update(&pods("default"), Part::Main, &current)
+        .expect("remove one");
+    current["spec"]["schedulingGates"] = json!([]);
+    let mut current = fixture
+        .update(&pods("default"), Part::Main, &current)
+        .expect("remove all");
+    current["spec"]["nodeSelector"] = json!({"a": "1", "b": "2", "c": "3"});
+    assert!(
+        fixture
+            .update(&pods("default"), Part::Main, &current)
+            .is_err()
+    );
 }

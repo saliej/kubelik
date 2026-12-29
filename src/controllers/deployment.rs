@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use time::Duration;
 
+use super::pods::is_finished;
 use super::revisions::short_hash;
 use super::{
     EventKind, Pass, condition, controller_uid, namespace, number, owner_reference, record,
@@ -422,9 +423,13 @@ fn update_status(
         let reason = previous.map_or("", |condition| text(condition, &["reason"]));
         let is_current = number(deployment, &["status", "observedGeneration"])
             == number(deployment, &["metadata", "generation"]);
+        // The message names the version. Another number of Pods is not another version.
+        let progressed = format!("ReplicaSet {:?} has successfully progressed.", name(set));
+        let was_complete = reason == "NewReplicaSetAvailable"
+            && previous.is_some_and(|previous| previous["message"] == progressed.as_str());
+        let is_paused = at(deployment, &["spec", "paused"]) == true;
         let state = if is_complete {
-            let message = format!("ReplicaSet {:?} has successfully progressed.", name(set));
-            ("True", "NewReplicaSetAvailable", message)
+            ("True", "NewReplicaSetAvailable", progressed.clone())
         } else {
             let message = format!("ReplicaSet {:?} is progressing.", name(set));
             ("True", "ReplicaSetUpdated", message)
@@ -432,14 +437,11 @@ fn update_status(
         let deadline = number(deployment, &["spec", "progressDeadlineSeconds"]);
         let last = previous
             .and_then(|condition| parse_timestamp(text(condition, &["lastUpdateTime"])))
-            .filter(|_| is_current && !has_progress && !is_complete)
-            .map(|last| last + Duration::seconds(deadline));
+            .filter(|_| is_current && !is_paused && !has_progress && !is_complete)
+            .map(|last| last.saturating_add(Duration::seconds(deadline)));
         let state = match last {
             // Once a version is complete, a missing Pod is not a problem of the rollout.
-            _ if reason == "NewReplicaSetAvailable" && is_current => {
-                let message = format!("ReplicaSet {:?} has successfully progressed.", name(set));
-                ("True", "NewReplicaSetAvailable", message)
-            }
+            _ if was_complete => ("True", "NewReplicaSetAvailable", progressed),
             Some(end) if end <= pass.now || reason == "ProgressDeadlineExceeded" => {
                 let message = format!("ReplicaSet {:?} has timed out progressing.", name(set));
                 ("False", "ProgressDeadlineExceeded", message)
@@ -517,7 +519,20 @@ fn remove_old_sets(pass: &Pass, deployment: &Value, old: &[Value]) -> Result<(),
     let excess = unused
         .len()
         .saturating_sub(usize::try_from(limit).unwrap_or(0));
-    for set in unused.into_iter().take(excess) {
+    if excess == 0 {
+        return Ok(());
+    }
+    // Without its ReplicaSet, nobody would know that a Pod belongs to the old version.
+    let pods = pass.list(&PODS)?;
+    let mut unused = unused;
+    unused.truncate(excess);
+    unused.retain(|set| {
+        let mut own = pods
+            .iter()
+            .filter(|pod| controller_uid(pod) == Some(uid(set)));
+        own.all(is_finished)
+    });
+    for set in unused {
         let options = DeleteOptions {
             uid: Some(uid(set).to_owned()),
             ..DeleteOptions::default()

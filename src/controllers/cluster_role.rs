@@ -9,15 +9,18 @@ use crate::api::{ApiError, CLUSTER_ROLES, Part, matches_labels};
 pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
     let mut roles = pass.list(&CLUSTER_ROLES)?;
     roles.sort_by(|a, b| name(a).cmp(name(b)));
-    for role in roles
-        .iter()
-        .filter(|role| !role["aggregationRule"].is_null())
-    {
+    for index in 0..roles.len() {
+        let role = &roles[index];
+        if role["aggregationRule"].is_null() {
+            continue;
+        }
         let rules = combine(role, &roles);
         if role["rules"] != rules {
             let patch = json!({"rules": rules});
             let result = pass.patch(&CLUSTER_ROLES, role, Part::Main, patch);
             pass.check(role, result.map(|_| ()));
+            // Other roles can consist of this one.
+            roles[index]["rules"] = rules;
         }
     }
     Ok(())
@@ -44,5 +47,7 @@ fn combine(role: &Value, all: &[Value]) -> Value {
             rules.push(rule);
         }
     }
+    // Roles can select each other. In any other order, they could change forever.
+    rules.sort_by_cached_key(|rule| rule.to_string());
     json!(rules)
 }
