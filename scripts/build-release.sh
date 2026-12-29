@@ -17,7 +17,28 @@ if [ "$#" -eq 0 ]; then
     set -- amd64 arm64
 fi
 
-# The linker shipped with Rust links pure Rust musl binaries for both targets.
+# Zig is used only as a C compiler, because it includes the musl headers for both targets.
+zig_version=0.17.1
+case $(uname -m) in
+    x86_64) zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+    aarch64) zig_sha256=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
+    *)
+        echo "error: releases can only be built on x86_64 or aarch64" >&2
+        exit 2
+        ;;
+esac
+zig_name=zig-$(uname -m)-linux-$zig_version
+zig_archive=$root/target/tools/$zig_name.tar.xz
+mkdir -p "$root/target/tools"
+if [ ! -f "$zig_archive" ]; then
+    echo "Downloading $zig_name"
+    curl --fail --location --silent --show-error --output "$zig_archive.part" \
+        "https://ziglang.org/download/$zig_version/$zig_name.tar.xz"
+    mv "$zig_archive.part" "$zig_archive"
+fi
+echo "$zig_sha256  $zig_archive" | sha256sum --check --quiet
+
+# The linker shipped with Rust links the musl binaries for both targets.
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 
@@ -32,20 +53,53 @@ export RUSTFLAGS
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-release.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
+tar -xJf "$zig_archive" -C "$stage"
+export ZIG_GLOBAL_CACHE_DIR=$stage/zig-cache
+export ZIG_LOCAL_CACHE_DIR=$stage/zig-cache
+
+# write_cc PATH TARGET: create a C compiler command. The cc crate also passes --target, in a form
+# that Zig does not accept, so that argument is dropped.
+write_cc() {
+    cat >"$1" <<WRAPPER
+#!/usr/bin/env bash
+args=()
+for arg in "\$@"; do
+    [[ \$arg == --target=* ]] || args+=("\$arg")
+done
+exec "$stage/$zig_name/zig" cc -target $2 "\${args[@]}"
+WRAPPER
+    chmod +x "$1"
+}
+write_cc "$stage/zig-cc-amd64" x86_64-linux-musl
+write_cc "$stage/zig-cc-arm64" aarch64-linux-musl
+printf '#!/bin/sh\nexec "%s/zig" ar "$@"\n' "$stage/$zig_name" >"$stage/zig-ar"
+chmod +x "$stage/zig-ar"
+export CC_x86_64_unknown_linux_musl=$stage/zig-cc-amd64
+export CC_aarch64_unknown_linux_musl=$stage/zig-cc-arm64
+export AR_x86_64_unknown_linux_musl=$stage/zig-ar
+export AR_aarch64_unknown_linux_musl=$stage/zig-ar
+
 mkdir -p "$dist"
 rm -f "$dist"/SHA256SUMS "$dist"/SHA256SUMS.minisig "$dist"/knx-*.tar.gz
 
+declare -A targets=(
+    [amd64]=x86_64-unknown-linux-musl
+    [arm64]=aarch64-unknown-linux-musl
+)
+build_flags=()
 for arch in "$@"; do
-    case $arch in
-        amd64) target=x86_64-unknown-linux-musl ;;
-        arm64) target=aarch64-unknown-linux-musl ;;
-        *)
-            echo "error: unsupported architecture '$arch' (expected amd64 or arm64)" >&2
-            exit 2
-            ;;
-    esac
+    if [ -z "${targets[$arch]:-}" ]; then
+        echo "error: unsupported architecture '$arch' (expected amd64 or arm64)" >&2
+        exit 2
+    fi
+    build_flags+=(--target "${targets[$arch]}")
+done
 
-    cargo build --release --locked --target "$target" --bin knx
+# One invocation builds the targets in parallel.
+cargo build --release --locked --bin knx "${build_flags[@]}"
+
+for arch in "$@"; do
+    target=${targets[$arch]}
     binary=${CARGO_TARGET_DIR:-$root/target}/$target/release/knx
 
     headers=$(readelf --program-headers "$binary")

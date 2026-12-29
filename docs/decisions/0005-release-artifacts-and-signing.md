@@ -26,8 +26,8 @@ Phase 0 includes a spike to show how they are built and signed.
   be verified offline.
 - Losing the key requires publishing a new one through a trusted channel. The key must be backed
   up before the first public release.
-- Bundled SQLite (`rusqlite`, Phase 1) is C code. The build will then need a musl C compiler for
-  both architectures.
+- Bundled SQLite (`rusqlite`, Phase 1) is C code. The build therefore needs a musl C compiler for
+  both architectures (see ADR 0006).
 - musl's allocator can be slow under multithreaded load. Measure this when the server exists.
 
 ## Alternatives considered

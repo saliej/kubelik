@@ -5,7 +5,9 @@ Background: [ADR 0005](decisions/0005-release-artifacts-and-signing.md).
 ## Requirements
 
 - `rustup`, which installs the pinned Rust version and both musl targets
-- `git`, GNU `tar`, `gzip`, `sha256sum`, and `readelf` (binutils)
+- `git`, `curl`, GNU `tar`, `gzip`, `xz`, `sha256sum`, and `readelf` (binutils)
+- Internet access on the first run: the script downloads a pinned Zig, which compiles the C code of
+  SQLite, to `target/tools/`
 - `minisign`, only for signing
 
 ## Build
