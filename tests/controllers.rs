@@ -1847,6 +1847,7 @@ fn add_ons_follow_the_configuration() {
     let set = |cluster: &mut Cluster, dns| {
         cluster.settings.addons = Some(AddonsConfig {
             dns,
+            ingress: dns,
             load_balancer: true,
         });
         cluster.settle();
@@ -1860,6 +1861,7 @@ fn add_ons_follow_the_configuration() {
     set(&mut cluster, true);
     let service = find(&cluster, &SERVICES, "kube-dns").expect("service");
     assert_eq!(service["spec"]["clusterIP"], "10.43.0.10");
+    assert!(find(&cluster, &DEPLOYMENTS, "traefik").is_some());
 
     // Users can change objects, until Konex has another version of them.
     let patch = |change: Value| {
@@ -1885,6 +1887,7 @@ fn add_ons_follow_the_configuration() {
     set(&mut cluster, false);
     assert!(find(&cluster, &DEPLOYMENTS, "coredns").is_none());
     assert!(find(&cluster, &SERVICES, "kube-dns").is_none());
+    assert!(find(&cluster, &SERVICES, "traefik").is_none());
 
     // The same name does not make an object part of an add-on.
     let map = json!({"metadata": {"name": "coredns"}, "data": {"a": "b"}});

@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 108 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 42 API, 56 controller,
+- 111 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 44 API, 56 controller,
   and 23 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -233,7 +233,7 @@ Units, in this order:
 1. Done: network of Pods and Services, load balancers, the Service `kubernetes`, and environment
    variables for Services (ADR 0027).
 2. Done: CoreDNS as a managed add-on (ADR 0028).
-3. Ingress as API objects, and Traefik as a managed add-on.
+3. Done: Ingress as API objects, and Traefik as a managed add-on (ADR 0029).
 4. Decide NetworkPolicy scope for v1 and implement/test if included.
 5. Discovery of the token issuer for other programs (OIDC).
 6. Network resilience tests (pod restarts, DNS restarts, routing changes) and network conformance.

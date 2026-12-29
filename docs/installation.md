@@ -38,9 +38,13 @@ kubectl get nodes
 If the node is not ready, `kubectl describe node` shows the reason. More details are in the log:
 `journalctl --user -u konex` or `journalctl -u konex`.
 
-Konex downloads the image `registry.k8s.io/coredns/coredns:v1.14.6` for cluster DNS. Without internet
-access, put image archives (`*.tar`, for example from `docker save`) into the directory `images` in
-the state directory and restart the service.
+Konex downloads the images `registry.k8s.io/coredns/coredns:v1.14.6` for cluster DNS, and
+`docker.io/library/traefik:v3.8.3` for Ingresses. Without internet access, put image archives
+(`*.tar`, for example from `docker save`) into the directory `images` in the state directory and
+restart the service.
+
+Ingresses are available at the ports 80 and 443 of the machine, or 10080 and 10443 in rootless mode.
+If other programs need these ports, disable the add-on with the setting `addons.ingress`.
 
 ## Update
 

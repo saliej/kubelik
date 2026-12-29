@@ -12,6 +12,7 @@ pub(crate) mod event;
 mod lease;
 mod limits;
 mod namespace;
+mod networking;
 mod node;
 mod patch;
 pub(crate) mod pod;
@@ -40,10 +41,11 @@ pub(crate) use pod::totals;
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
-    CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
-    LIMIT_RANGES, NAMESPACES, NEW_EVENTS, NODES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS,
-    PRIORITY_CLASSES, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS,
-    ROLE_BINDINGS, ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES,
+    CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, INGRESS_CLASSES,
+    INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, NAMESPACES, NEW_EVENTS, NODES,
+    POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
+    RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
     STATEFUL_SETS,
 };
 pub(crate) use scale::Change as ScaleChange;
@@ -200,6 +202,15 @@ impl Registry {
                 _ => {}
             }
         }
+        let networks = Scope {
+            resource: &SERVICE_CIDRS,
+            namespace: None,
+        };
+        let network = networking::service_network();
+        match registry.create(&networks, network, FieldValidation::Strict) {
+            Err(error) if error.reason != "AlreadyExists" => return Err(error),
+            _ => {}
+        }
         registry.ensure_policy()?;
         for namespace in registry.list(&scope, &Filter::default())?.0 {
             registry.finish_namespace(name(&namespace))?;
@@ -348,6 +359,15 @@ impl Registry {
             }
         }
 
+        if resource.kind == INGRESSES.kind {
+            let classes = Scope {
+                resource: &INGRESS_CLASSES,
+                namespace: None,
+            };
+            let (classes, _) = self.list(&classes, &Filter::default())?;
+            networking::apply_class(&mut document, &classes);
+        }
+
         // Held until the object is stored, so that the namespace cannot disappear in between.
         let _guard = self
             .locks
@@ -368,6 +388,9 @@ impl Registry {
             let mut causes = self.allocate(resource, &mut document, None)?;
             validation::metadata(resource, &document, &mut causes);
             (resource.validate)(&document, &mut causes);
+            if resource.kind == INGRESSES.kind {
+                networking::validate_new_ingress(&document, &mut causes);
+            }
             if resource.kind == PODS.kind {
                 pod::validate_new(at(&document, &["spec"]), "spec", &mut causes);
             }

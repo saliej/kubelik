@@ -139,6 +139,8 @@ pub struct DatastoreConfig {
 pub struct AddonsConfig {
     /// DNS for Services and Pods.
     pub dns: bool,
+    /// An ingress controller at the ports 80 and 443.
+    pub ingress: bool,
     /// Use this node for Services with the type `LoadBalancer`.
     pub load_balancer: bool,
 }
@@ -176,6 +178,7 @@ pub struct ConfigOverrides {
     pub snapshot_interval_minutes: Option<u32>,
     pub snapshot_retention: Option<u32>,
     pub addon_dns: Option<bool>,
+    pub addon_ingress: Option<bool>,
     pub addon_load_balancer: Option<bool>,
 }
 
@@ -225,6 +228,7 @@ pub(crate) struct AddonsPatch {
     #[serde(deserialize_with = "some")]
     pub(crate) dns: Option<bool>,
     #[serde(deserialize_with = "some")]
+    pub(crate) ingress: Option<bool>,
     pub(crate) load_balancer: Option<bool>,
 }
 

@@ -135,10 +135,10 @@ MANIFEST
     return 1
 }
 
-# fetch ADDRESS PORT: read the page of the test pod.
+# fetch ADDRESS PORT [HOST]: read the page of the test pod.
 fetch() {
-    timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && printf "GET / HTTP/1.0\r\n\r\n" >&3 && cat <&3' \
-        fetch "$1" "$2"
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" &&
+        printf "GET / HTTP/1.0\r\nHost: %s\r\n\r\n" "$3" >&3 && cat <&3' fetch "$1" "$2" "${3:-$1}"
 }
 
 pod_answers() {
@@ -627,16 +627,52 @@ names_resolve() {
     return 1
 }
 
-# dns_can_be_disabled CONFIG COMMAND...: disable the add-on with a new configuration file, and restart
-# the server with the command.
-dns_can_be_disabled() {
-    echo '{"addons": {"dns": false}}' >"$1"
+# ingress_works PORT: publish the page of the test pod under a name, at this port of the node.
+ingress_works() {
+    local node page
+    admin --namespace kube-system rollout status deployment/traefik --timeout 60s &&
+        admin apply -f - <<'MANIFEST' || return 1
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: page
+spec:
+  rules:
+    - host: page.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: page
+                port:
+                  number: 8090
+MANIFEST
+    node=$(admin get pod web --output 'jsonpath={.status.hostIP}')
+    admin wait --for="jsonpath={.status.loadBalancer.ingress[0].ip}=$node" ingress/page \
+        --timeout 30s || return 1
+    for _ in $(seq 100); do
+        page=$(fetch "$node" "$1" page.test 2>/dev/null)
+        grep -q hello <<<"$page" && break
+        sleep 0.1
+    done
+    grep -q hello <<<"$page" && fetch "$node" "$1" other.test | grep '404 Not Found' &&
+        admin delete ingress page && return
+    admin --namespace kube-system describe pods
+    admin --namespace kube-system logs deployment/traefik
+    return 1
+}
+
+# addons_can_be_disabled CONFIG COMMAND...: disable all add-ons with a new configuration file, and
+# restart the server with the command.
+addons_can_be_disabled() {
+    echo '{"addons": {"dns": false, "ingress": false}}' >"$1"
     shift
     "$@" && wait_until_ready 0 &&
         admin --namespace kube-system wait --for=delete deployment/coredns service/kube-dns \
-            --timeout 60s &&
-        admin --namespace kube-system wait --for=delete \
-            pod --selector k8s-app=kube-dns --timeout 60s
+            deployment/traefik service/traefik --timeout 60s &&
+        admin --namespace kube-system wait --for=delete pod --all --timeout 90s
 }
 
 # services_continue: check the Service from before a restart, and delete it.
@@ -949,6 +985,7 @@ check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
 check "Services lead to their Pods" services_lead_to_pods
 check "Pods find Services by name" names_resolve
+check "Ingresses lead to Services" ingress_works 80
 check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
 check "containers for debugging work" debugging_works
@@ -961,7 +998,7 @@ check "containers continue after a restart" same_containers "$running"
 check "a pod still answers at its address" pod_answers
 check "Services continue after a restart" services_continue
 check "pods can be deleted" pods_are_deleted
-check "the DNS add-on can be disabled" dns_can_be_disabled /etc/konex/config.json \
+check "add-ons can be disabled" addons_can_be_disabled /etc/konex/config.json \
     systemctl restart konex.service
 check "deleted pods leave nothing behind" nothing_remains
 check "a regular user cannot read the rootful state" \
@@ -1035,6 +1072,7 @@ check "rootless pods use ConfigMaps and Secrets" configuration_works
 check "probes work in rootless pods" probes_work
 check "Services lead to rootless pods" services_lead_to_pods
 check "rootless Pods find Services by name" names_resolve
+check "Ingresses lead to Services of rootless pods" ingress_works 10080
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
 check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service
@@ -1044,8 +1082,8 @@ check "Services of rootless pods continue after a restart" services_continue
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
 as_tester mkdir -p /home/tester/.config/konex
-check "the DNS add-on can be disabled in rootless mode" \
-    dns_can_be_disabled /home/tester/.config/konex/config.json \
+check "add-ons can be disabled in rootless mode" \
+    addons_can_be_disabled /home/tester/.config/konex/config.json \
     as_tester systemctl --user restart konex.service
 check "deleted rootless pods leave nothing behind" nothing_remains
 rm /home/tester/.config/konex/config.json

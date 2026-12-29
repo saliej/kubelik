@@ -10,6 +10,7 @@ use k8s_openapi::api::core::v1::{
     ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::networking::v1::{IPAddress, Ingress, IngressClass, ServiceCIDR};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
@@ -20,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::error::Cause;
 use super::{
-    batch, configuration, disruption, event, lease, limits, namespace, node, pod, priority, quota,
-    rbac, runtime_class, service, workload,
+    batch, configuration, disruption, event, lease, limits, namespace, networking, node, pod,
+    priority, quota, rbac, runtime_class, service, workload,
 };
 
 /// The only version of all groups so far.
@@ -402,6 +403,60 @@ pub static ENDPOINT_SLICES: Resource = Resource {
     ..BASE
 };
 
+pub static INGRESSES: Resource = Resource {
+    group: networking::GROUP,
+    kind: "Ingress",
+    plural: "ingresses",
+    singular: "ingress",
+    short_names: &["ing"],
+    decode: decode::<Ingress>,
+    prepare: |ingress| ingress["status"] = json!({"loadBalancer": {}}),
+    validate: networking::validate_ingress,
+    has_generation: true,
+    ..BASE
+};
+
+pub static INGRESS_CLASSES: Resource = Resource {
+    group: networking::GROUP,
+    kind: "IngressClass",
+    plural: "ingressclasses",
+    singular: "ingressclass",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<IngressClass>,
+    set_defaults: networking::set_class_defaults,
+    validate: networking::validate_class,
+    validate_update: networking::validate_class_update,
+    has_generation: true,
+    ..BASE
+};
+
+pub static SERVICE_CIDRS: Resource = Resource {
+    group: networking::GROUP,
+    kind: "ServiceCIDR",
+    plural: "servicecidrs",
+    singular: "servicecidr",
+    namespaced: false,
+    decode: decode::<ServiceCIDR>,
+    prepare: networking::prepare_service_network,
+    validate: networking::validate_service_network,
+    ..BASE
+};
+
+pub static IP_ADDRESSES: Resource = Resource {
+    group: networking::GROUP,
+    kind: "IPAddress",
+    plural: "ipaddresses",
+    singular: "ipaddress",
+    short_names: &["ip"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<IPAddress>,
+    validate: networking::validate_address,
+    validate_update: networking::validate_address_update,
+    ..BASE
+};
+
 pub static RUNTIME_CLASSES: Resource = Resource {
     group: "node.k8s.io",
     kind: "RuntimeClass",
@@ -496,7 +551,7 @@ pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 29] = [
+pub static RESOURCES: [&Resource; 33] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -519,6 +574,10 @@ pub static RESOURCES: [&Resource; 29] = [
     &JOBS,
     &LEASES,
     &ENDPOINT_SLICES,
+    &INGRESSES,
+    &INGRESS_CLASSES,
+    &SERVICE_CIDRS,
+    &IP_ADDRESSES,
     &RUNTIME_CLASSES,
     &POD_DISRUPTION_BUDGETS,
     &CLUSTER_ROLE_BINDINGS,

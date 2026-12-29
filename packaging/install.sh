@@ -65,6 +65,8 @@ echo "Installed $("$binary" version) as $binary"
 
 if $start; then
     "${systemctl[@]}" --quiet enable konex.service
+    # Several updates within a few minutes are fine.
+    "${systemctl[@]}" reset-failed konex.service 2>/dev/null || true
     "${systemctl[@]}" restart konex.service
     echo "The service konex is running. Use it with:"
     echo "  kubectl --kubeconfig $kubeconfig get nodes"

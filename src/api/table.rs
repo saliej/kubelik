@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 
 use super::configuration::count;
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
+use super::networking::is_default_class;
 use super::resource::Resource;
 use super::selector::{format_selector, selector_of};
 use super::workload::containers;
@@ -183,6 +184,30 @@ pub fn table(
             ("Images", "string", 0),
             ("Pod Labels", "string", 0),
         ],
+        "Ingress" => &[
+            ("Name", "string", 0),
+            ("Class", "string", 0),
+            ("Hosts", "string", 0),
+            ("Address", "string", 0),
+            ("Ports", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "IngressClass" => &[
+            ("Name", "string", 0),
+            ("Controller", "string", 0),
+            ("Parameters", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "ServiceCIDR" => &[
+            ("Name", "string", 0),
+            ("CIDRs", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "IPAddress" => &[
+            ("Name", "string", 0),
+            ("ParentRef", "string", 0),
+            ("Age", "string", 0),
+        ],
         "RuntimeClass" => &[
             ("Name", "string", 0),
             ("Handler", "string", 0),
@@ -265,6 +290,17 @@ pub fn table(
                     json!([name(object), object["value"], is_default, age, policy])
                 }
                 "PodTemplate" => pod_template_cells(object),
+                "Ingress" => ingress_cells(object, age),
+                "IngressClass" => ingress_class_cells(object, age),
+                "ServiceCIDR" => {
+                    json!([name(object), join(at(object, &["spec", "cidrs"])), age])
+                }
+                "IPAddress" => {
+                    let parent = |key: &str| text(object, &["spec", "parentRef", key]);
+                    let parts = ["group", "resource", "namespace", "name"].map(parent);
+                    let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+                    json!([name(object), parts.join("/"), age])
+                }
                 "RuntimeClass" => json!([name(object), object["handler"], age]),
                 "ClusterRole" | "Role" | "LimitRange" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
@@ -446,6 +482,61 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
         let current = status("replicas");
         json!([name, desired, current, ready, age, names, images, selector])
     }
+}
+
+fn join(list: &Value) -> String {
+    let texts: Vec<_> = items(list).iter().filter_map(Value::as_str).collect();
+    texts.join(",")
+}
+
+fn ingress_cells(ingress: &Value, age: String) -> Value {
+    let class = match text(ingress, &["spec", "ingressClassName"]) {
+        "" => "<none>",
+        class => class,
+    };
+    let rules = items(at(ingress, &["spec", "rules"])).iter();
+    let hosts = rules.map(|rule| text(rule, &["host"]));
+    let hosts: Vec<_> = hosts.filter(|host| !host.is_empty()).collect();
+    let hosts = match hosts.len() {
+        0 => "*".to_owned(),
+        1..=3 => hosts.join(","),
+        count => format!("{} + {} more...", hosts[..3].join(","), count - 3),
+    };
+    let entries = items(at(ingress, &["status", "loadBalancer", "ingress"])).iter();
+    let addresses = entries.map(|entry| match text(entry, &["ip"]) {
+        "" => text(entry, &["hostname"]),
+        address => address,
+    });
+    let addresses: Vec<_> = addresses.filter(|address| !address.is_empty()).collect();
+    let has_tls = !items(at(ingress, &["spec", "tls"])).is_empty();
+    let ports = if has_tls { "80, 443" } else { "80" };
+    json!([name(ingress), class, hosts, addresses.join(","), ports, age])
+}
+
+fn ingress_class_cells(class: &Value, age: String) -> Value {
+    let suffix = if is_default_class(class) {
+        " (default)"
+    } else {
+        ""
+    };
+    let parameters = at(class, &["spec", "parameters"]);
+    let parameters = if parameters.is_null() {
+        "<none>".to_owned()
+    } else {
+        let group = match text(parameters, &["apiGroup"]) {
+            "" => String::new(),
+            group => format!(".{group}"),
+        };
+        let (kind, name) = (text(parameters, &["kind"]), text(parameters, &["name"]));
+        format!("{kind}{group}/{name}")
+    };
+    let controller = text(class, &["spec", "controller"]);
+    json!([
+        format!("{}{suffix}", name(class)),
+        controller,
+        parameters,
+        age
+    ])
 }
 
 fn pod_template_cells(object: &Value) -> Value {

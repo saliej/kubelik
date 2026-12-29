@@ -154,6 +154,13 @@ pub fn resolve_config(
         true,
         Source::Builtin,
     );
+    let (ingress, ingress_source) = select(
+        overrides.addon_ingress,
+        parse_env::<bool>(env, "KNX_ADDON_INGRESS")?,
+        addons.ingress,
+        true,
+        Source::Builtin,
+    );
     let (load_balancer, load_balancer_source) = select(
         overrides.addon_load_balancer,
         parse_env::<bool>(env, "KNX_ADDON_LOAD_BALANCER")?,
@@ -203,6 +210,7 @@ pub fn resolve_config(
         snapshot_retention_source,
     );
     sources.insert("addons.dns".to_owned(), dns_source);
+    sources.insert("addons.ingress".to_owned(), ingress_source);
     sources.insert("addons.loadBalancer".to_owned(), load_balancer_source);
 
     let effective = EffectiveConfig {
@@ -216,7 +224,11 @@ pub fn resolve_config(
             snapshot_interval_minutes,
             snapshot_retention,
         },
-        addons: AddonsConfig { dns, load_balancer },
+        addons: AddonsConfig {
+            dns,
+            ingress,
+            load_balancer,
+        },
     };
 
     Ok(ResolvedConfig {

@@ -25,10 +25,12 @@ kubectl_sha256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 # The images that the test pods and the add-ons run: a file name, the image, and its digest. The VM
 # cannot download them.
 images=(
-    "busybox-1.36.1-1.tar e2e-test-images/busybox:1.36.1-1
+    "busybox-1.36.1-1.tar registry.k8s.io/e2e-test-images/busybox:1.36.1-1
         sha256:caec39cad3b12c26600baf6e67ba811ac15d28a9288d0ccdfffb4b318992c3bb"
-    "coredns-1.14.6.tar coredns/coredns:v1.14.6
+    "coredns-1.14.6.tar registry.k8s.io/coredns/coredns:v1.14.6
         sha256:1ba6f47265602e2e50a9c4669e3a955e4298a0d30dc82f39293d4bf1a851e0ff"
+    "traefik-3.8.3.tar docker.io/library/traefik:v3.8.3
+        sha256:dcd30d229a11fabc2294845349b5a5b12b9d7a7a7fba5fde72c799394e1de56d"
 )
 
 # Rootless pods need these packages, which are not in the image.

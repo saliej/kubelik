@@ -11,7 +11,7 @@ use super::resource::Resource;
 
 const LABEL_RULE: &str = "must consist of at most 63 lower case alphanumeric characters or '-', \
                           and must start and end with an alphanumeric character";
-const SUBDOMAIN_RULE: &str = "must consist of at most 253 lower case alphanumeric characters, '-' \
+pub(super) const SUBDOMAIN_RULE: &str = "must consist of at most 253 lower case alphanumeric characters, '-' \
                               or '.', and must start and end with an alphanumeric character";
 const QUALIFIED_RULE: &str = "must be at most 63 alphanumeric characters, '-', '_' or '.', start \
                               and end with an alphanumeric character, and can have a DNS subdomain \
@@ -75,6 +75,8 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
         text if resource.kind == "Namespace" && !is_dns_label(text) => {
             causes.push(Cause::invalid("metadata.name", name, LABEL_RULE));
         }
+        // The type checks its names itself.
+        _ if resource.kind == "IPAddress" => {}
         text if resource.group == rbac::GROUP => {
             if !rbac::is_name(text) {
                 let detail = "must be at most 253 characters without '/' and '%'";

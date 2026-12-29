@@ -1709,6 +1709,99 @@ fn roles_and_bindings_are_checked() {
 }
 
 #[test]
+fn ingresses_get_the_default_class() {
+    let fixture = Fixture::new();
+    let classes = scope("ingressclasses", None);
+    let ingresses = scope("ingresses", Some("default"));
+    let backend = json!({"service": {"name": "web", "port": {"number": 80}}});
+    let ingress = |name: &str| {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "defaultBackend": backend,
+                "rules": [{"host": "a.example"}, {"host": "b.example"}],
+                "tls": [{"hosts": ["a.example"]}],
+            },
+        })
+    };
+    let created = fixture.create(&ingresses, ingress("early"));
+    assert!(created["spec"].get("ingressClassName").is_none());
+    assert_eq!(created["status"], json!({"loadBalancer": {}}));
+
+    let key = "ingressclass.kubernetes.io/is-default-class";
+    let class = json!({
+        "metadata": {"name": "main", "annotations": {key: "true"}},
+        "spec": {
+            "controller": "example.com/controller",
+            "parameters": {"kind": "Settings", "name": "a"},
+        },
+    });
+    let class = fixture.create(&classes, class);
+    assert_eq!(class["spec"]["parameters"]["scope"], "Cluster");
+    let change = json!({"spec": {"controller": "example.com/other"}});
+    let error = fixture
+        .merge(&classes, "main", &change)
+        .expect_err("immutable");
+    assert_eq!(fields(&error), ["spec.controller"]);
+
+    let created = fixture.create(&ingresses, ingress("late"));
+    assert_eq!(created["spec"]["ingressClassName"], "main");
+    let mut both = ingress("both");
+    both["metadata"]["annotations"] = json!({"kubernetes.io/ingress.class": "other"});
+    both["spec"]["ingressClassName"] = "main".into();
+    let error = fixture.try_create(&ingresses, both).expect_err("conflict");
+    assert_eq!(fields(&error), ["annotations.kubernetes.io/ingress.class"]);
+
+    let cells = |scope: &Scope, object| {
+        let table = table(scope.resource, &[object], json!({}), RowObject::Nothing);
+        table["rows"][0]["cells"].clone()
+    };
+    let row = cells(&ingresses, created);
+    let expected = json!(["late", "main", "a.example,b.example", "", "80, 443"]);
+    assert_eq!(
+        row.as_array().expect("cells")[..5],
+        expected.as_array().expect("cells")[..]
+    );
+    let row = cells(&classes, class);
+    assert_eq!(row[0], "main (default)");
+    assert_eq!(row[2], "Settings/a");
+}
+
+#[test]
+fn addresses_and_networks_of_services_are_objects() {
+    let fixture = Fixture::new().restart();
+    let networks = scope("servicecidrs", None);
+    let network = fixture
+        .registry
+        .get(&networks, "kubernetes")
+        .expect("network");
+    assert_eq!(network["spec"]["cidrs"], json!(["10.43.0.0/16"]));
+    assert_eq!(network["status"]["conditions"][0]["status"], "True");
+    let other = json!({"metadata": {"name": "other"}, "spec": {"cidrs": ["10.50.0.0/16"]}});
+    fixture
+        .try_create(&networks, other)
+        .expect_err("unsupported");
+
+    let addresses = scope("ipaddresses", None);
+    let address = |name: &str| {
+        let parent = json!({"resource": "services", "namespace": "default", "name": "web"});
+        json!({"metadata": {"name": name}, "spec": {"parentRef": parent}})
+    };
+    fixture.create(&addresses, address("fe80::42:1dff:fe84:f9e2"));
+    fixture.create(&addresses, address("192.0.2.1"));
+    for name in ["web", "FE80::1", "192.0.2.01", "fe80:0::1"] {
+        let error = fixture
+            .try_create(&addresses, address(name))
+            .expect_err("not an address");
+        assert_eq!(fields(&error), ["metadata.name"]);
+    }
+    let change = json!({"spec": {"parentRef": {"name": "other"}}});
+    fixture
+        .merge(&addresses, "192.0.2.1", &change)
+        .expect_err("immutable");
+}
+
+#[test]
 fn runtime_classes_are_checked_and_applied() {
     let fixture = Fixture::new();
     let classes = Scope {

@@ -54,6 +54,7 @@ Formatting and type errors are always errors. Setting values supplied by the fil
   },
   "addons": {
     "dns": true,
+    "ingress": true,
     "loadBalancer": true
   }
 }
@@ -85,6 +86,7 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | `datastore.snapshotIntervalMinutes` | integer | `60` | At least 1. | `KNX_SNAPSHOT_INTERVAL_MINUTES` | `--snapshot-interval` |
 | `datastore.snapshotRetention` | integer | `24` | At least 1. | `KNX_SNAPSHOT_RETENTION` | `--snapshot-retention` |
 | `addons.dns` | boolean | `true` | Run the DNS server of the cluster. | `KNX_ADDON_DNS` | `--addon-dns` |
+| `addons.ingress` | boolean | `true` | Run an ingress controller at the ports 80 and 443 (10080 and 10443 in rootless mode). | `KNX_ADDON_INGRESS` | `--addon-ingress` |
 | `addons.loadBalancer` | boolean | `true` | Use this node for Services with the type `LoadBalancer`. | `KNX_ADDON_LOAD_BALANCER` | `--addon-load-balancer` |
 
 ### `dataDir` resolution
@@ -139,6 +141,7 @@ Prints a wrapper object:
     "datastore.snapshotIntervalMinutes": "builtin",
     "datastore.snapshotRetention": "builtin",
     "addons.dns": "builtin",
+    "addons.ingress": "builtin",
     "addons.loadBalancer": "builtin"
   }
 }

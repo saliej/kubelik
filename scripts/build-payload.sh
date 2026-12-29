@@ -130,7 +130,7 @@ build() {
     tree=$stage/$arch
     mkdir -p "$tree/bin" "$tree/images" "$tree/licenses"
     if [ ! -f "$downloads/pause-$pause-$arch.tar" ]; then
-        scripts/fetch-image.sh "pause:$pause" "$pause_digest" "$downloads/pause-$pause-$arch.tar"
+        scripts/fetch-image.sh "registry.k8s.io/pause:$pause" "$pause_digest" "$downloads/pause-$pause-$arch.tar"
     fi
     cp "$downloads/pause-$pause-$arch.tar" "$tree/images/pause.tar"
     tar --extract --gzip --file "$downloads/$containerd_archive" --directory "$tree" \

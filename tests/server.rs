@@ -391,10 +391,11 @@ fn discovery_lists_the_resources() {
     assert_eq!(groups[4]["name"], "coordination.k8s.io");
     assert_eq!(groups[5]["name"], "discovery.k8s.io");
     assert_eq!(groups[6]["name"], "events.k8s.io");
-    assert_eq!(groups[7]["name"], "node.k8s.io");
-    assert_eq!(groups[8]["name"], "policy");
-    assert_eq!(groups[9]["name"], "rbac.authorization.k8s.io");
-    assert_eq!(groups[10]["name"], "scheduling.k8s.io");
+    assert_eq!(groups[7]["name"], "networking.k8s.io");
+    assert_eq!(groups[8]["name"], "node.k8s.io");
+    assert_eq!(groups[9]["name"], "policy");
+    assert_eq!(groups[10]["name"], "rbac.authorization.k8s.io");
+    assert_eq!(groups[11]["name"], "scheduling.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],

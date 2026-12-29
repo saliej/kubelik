@@ -106,6 +106,10 @@ struct GlobalOverrides {
     #[arg(long, global = true, value_name = "BOOL")]
     addon_dns: Option<bool>,
 
+    /// Run an ingress controller at the ports 80 and 443: true or false
+    #[arg(long, global = true, value_name = "BOOL")]
+    addon_ingress: Option<bool>,
+
     /// Use this node for Services with the type LoadBalancer: true or false
     #[arg(long, global = true, value_name = "BOOL")]
     addon_load_balancer: Option<bool>,
@@ -124,6 +128,7 @@ impl From<GlobalOverrides> for ConfigOverrides {
             snapshot_interval_minutes: value.snapshot_interval,
             snapshot_retention: value.snapshot_retention,
             addon_dns: value.addon_dns,
+            addon_ingress: value.addon_ingress,
             addon_load_balancer: value.addon_load_balancer,
         }
     }
