@@ -1,9 +1,9 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
 use konex::api::{
-    CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, EVENTS,
-    FieldValidation, Filter, JOBS, NODES, PODS, Part, PatchType, Propagation, REPLICA_SETS,
-    Registry, Resource, STATEFUL_SETS, Scope,
+    CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
+    ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS, Part, PatchType, Propagation,
+    REPLICA_SETS, Registry, Resource, SERVICES, STATEFUL_SETS, Scope,
 };
 use konex::controllers::reconcile;
 use konex::datastore::Store;
@@ -1365,4 +1365,166 @@ fn failed_daemon_pods_are_replaced_slowly() {
     cluster.run(|_| {});
     let names = cluster.names();
     assert!(names.len() == 1 && names != first);
+}
+
+impl Cluster {
+    /// Create a running Pod with an address.
+    fn add_backend(&self, name: &str, address: &str, port: i64) {
+        self.create(
+            &PODS,
+            json!({
+                "metadata": {"name": name, "labels": {"app": "web"}},
+                "spec": {"containers": [{
+                    "name": "main",
+                    "image": "web:1",
+                    "ports": [{"name": "http", "containerPort": port}],
+                }]},
+            }),
+        );
+        self.settle();
+        let status = json!({"status": {"phase": "Running", "podIP": address}});
+        self.patch(&PODS, name, Part::Status, status);
+    }
+
+    /// The ports of each slice, and its addresses with their conditions.
+    fn slices(&self) -> Vec<String> {
+        let slices = self.list(&ENDPOINT_SLICES).into_iter();
+        let mut slices: Vec<_> = slices
+            .map(|slice| {
+                assert_eq!(
+                    slice["metadata"]["labels"]["kubernetes.io/service-name"],
+                    "web"
+                );
+                let list = |key: &str| slice[key].as_array().cloned().unwrap_or_default();
+                let ports: Vec<_> = list("ports")
+                    .iter()
+                    .map(|port| port["port"].to_string())
+                    .collect();
+                let endpoints = list("endpoints").into_iter().map(|endpoint| {
+                    let is = |key: &str| endpoint["conditions"][key] == true;
+                    let state = [("ready", "r"), ("serving", "s"), ("terminating", "t")];
+                    let state: String = state
+                        .iter()
+                        .filter(|(key, _)| is(key))
+                        .map(|(_, text)| *text)
+                        .collect();
+                    format!(
+                        "{} {state}",
+                        endpoint["addresses"][0].as_str().expect("address")
+                    )
+                });
+                format!(
+                    "{}: {}",
+                    ports.join(","),
+                    endpoints.collect::<Vec<_>>().join(", ")
+                )
+            })
+            .collect();
+        slices.sort();
+        slices
+    }
+}
+
+#[test]
+fn services_list_their_pods() {
+    let cluster = Cluster::new();
+    let web = |change: Value| {
+        let mut service = json!({"metadata": {"name": "web"}, "spec": {
+            "selector": {"app": "web"},
+            "ports": [{"port": 80, "targetPort": "http"}],
+        }});
+        for (key, value) in change.as_object().expect("object") {
+            service["spec"][key] = value.clone();
+        }
+        service
+    };
+    cluster.create(&SERVICES, web(json!({})));
+    cluster.settle();
+    assert_eq!(cluster.slices(), [": "]);
+    cluster.add_backend("a", "10.42.0.2", 8080);
+    cluster.add_backend("b", "10.42.0.3", 8080);
+    // The same name can mean another number.
+    cluster.add_backend("c", "10.42.0.4", 9090);
+    let ready = json!({"status": {"conditions": [{"type": "Ready", "status": "True"}]}});
+    for pod in ["a", "c"] {
+        cluster.patch(&PODS, pod, Part::Status, ready.clone());
+    }
+    cluster.settle();
+    assert_eq!(
+        cluster.slices(),
+        ["8080: 10.42.0.2 rs, 10.42.0.3 ", "9090: 10.42.0.4 rs"]
+    );
+    let endpoints = cluster.get(&ENDPOINTS, "web");
+    let subsets = endpoints["subsets"].as_array().expect("subsets");
+    let first = &subsets[0];
+    assert_eq!(subsets.len(), 2);
+    assert_eq!(first["addresses"][0]["ip"], "10.42.0.2");
+    assert_eq!(first["notReadyAddresses"][0]["targetRef"]["name"], "b");
+    assert_eq!(first["ports"], json!([{"port": 8080, "protocol": "TCP"}]));
+
+    // Pods that stop still serve open connections, and finished ones do not count.
+    cluster.delete(&PODS, "a", Propagation::Background);
+    cluster.patch(
+        &PODS,
+        "c",
+        Part::Status,
+        json!({"status": {"phase": "Failed"}}),
+    );
+    cluster.settle();
+    assert_eq!(cluster.slices(), ["8080: 10.42.0.2 st, 10.42.0.3 "]);
+    assert!(cluster.get(&ENDPOINTS, "web")["subsets"][0]["addresses"].is_null());
+
+    // Somebody else's changes do not last.
+    let slice = name(&cluster.list(&ENDPOINT_SLICES)[0]).to_owned();
+    cluster.delete(&ENDPOINT_SLICES, &slice, Propagation::Background);
+    cluster.settle();
+    assert_eq!(cluster.slices().len(), 1);
+
+    let publish = json!({"spec": {"publishNotReadyAddresses": true}});
+    cluster.patch(&SERVICES, "web", Part::Main, publish);
+    cluster.settle();
+    assert_eq!(cluster.slices(), ["8080: 10.42.0.2 rst, 10.42.0.3 rs"]);
+
+    cluster.delete(&SERVICES, "web", Propagation::Background);
+    cluster.settle();
+    assert!(cluster.list(&ENDPOINT_SLICES).is_empty() && cluster.list(&ENDPOINTS).is_empty());
+}
+
+#[test]
+fn users_can_write_endpoints_themselves() {
+    let cluster = Cluster::new();
+    let service = json!({"metadata": {"name": "web"}, "spec": {"ports": [{"port": 5432}]}});
+    cluster.create(&SERVICES, service);
+    cluster.settle();
+    assert!(cluster.list(&ENDPOINT_SLICES).is_empty());
+    let subset = json!({"addresses": [{"ip": "192.0.2.7"}], "ports": [{"port": 5432}]});
+    let endpoints = json!({"metadata": {"name": "web"}, "subsets": [subset]});
+    cluster.create(&ENDPOINTS, endpoints);
+    cluster.settle();
+    assert_eq!(cluster.slices(), ["5432: 192.0.2.7 r"]);
+    let patch = json!({"subsets": []});
+    cluster.patch(&ENDPOINTS, "web", Part::Main, patch);
+    cluster.settle();
+    assert!(cluster.list(&ENDPOINT_SLICES).is_empty());
+}
+
+#[test]
+fn many_endpoints_need_several_slices() {
+    let cluster = Cluster::new();
+    let service = json!({"metadata": {"name": "web"}, "spec": {"ports": [{"port": 80}]}});
+    cluster.create(&SERVICES, service);
+    let addresses: Vec<_> = (0..250)
+        .map(|index| json!({"ip": format!("192.0.2.{index}")}))
+        .collect();
+    let subset = json!({"addresses": addresses, "ports": [{"port": 80}]});
+    let endpoints = json!({"metadata": {"name": "web"}, "subsets": [subset]});
+    cluster.create(&ENDPOINTS, endpoints);
+    cluster.settle();
+    let mut counts: Vec<_> = cluster
+        .list(&ENDPOINT_SLICES)
+        .iter()
+        .map(|slice| slice["endpoints"].as_array().expect("endpoints").len())
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(counts, [50, 100, 100]);
 }

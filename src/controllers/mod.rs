@@ -7,6 +7,7 @@
 mod cron_job;
 mod daemon_set;
 mod deployment;
+mod endpoints;
 mod garbage;
 mod job;
 mod pods;
@@ -29,15 +30,16 @@ pub(crate) use recorder::{EventKind, record};
 
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, FieldValidation, Filter, JOBS, NAMESPACES,
-    NODES, PODS, Part, PatchType, REPLICA_SETS, Registry, Resource, STATEFUL_SETS, Scope,
+    ApiError, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, FieldValidation,
+    Filter, JOBS, NAMESPACES, NODES, PODS, Part, PatchType, REPLICA_SETS, Registry, Resource,
+    SERVICES, STATEFUL_SETS, Scope,
 };
 use crate::datastore::{Revision, StoreError, Watch};
 
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 9] = [
+const WATCHED: [&Resource; 12] = [
     &PODS,
     &REPLICA_SETS,
     &DEPLOYMENTS,
@@ -45,6 +47,9 @@ const WATCHED: [&Resource; 9] = [
     &DAEMON_SETS,
     &JOBS,
     &CRON_JOBS,
+    &SERVICES,
+    &ENDPOINTS,
+    &ENDPOINT_SLICES,
     &NODES,
     &NAMESPACES,
 ];
@@ -125,6 +130,7 @@ pub fn reconcile(
     stateful_set::reconcile(&mut pass)?;
     daemon_set::reconcile(&mut pass)?;
     scheduler::schedule(&mut pass)?;
+    endpoints::reconcile(&mut pass)?;
     Ok(pass.wake)
 }
 

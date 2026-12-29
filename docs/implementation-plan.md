@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 60 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 28 API, 35 controller,
+- 62 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 31 API, 38 controller,
   and 17 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -31,9 +31,10 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - `kubectl logs`, `exec`, `attach`, `cp`, and `port-forward`, and log rotation (ADR 0015).
 - Probes, lifecycle hooks, and active deadlines (ADR 0016).
 - Jobs and CronJobs (ADR 0017), StatefulSets and DaemonSets (ADR 0018).
+- Services, Endpoints, and EndpointSlices as objects (ADR 0019).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
-**Not yet implemented:** the other API resources and controllers, Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
+**Not yet implemented:** the other API resources and controllers, connections to Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden.
 
@@ -193,7 +194,8 @@ Units, in this order:
 4. Done: image pull secrets (ADR 0012).
 5. Done: Jobs and CronJobs (ADR 0017).
 6. Done: StatefulSets and DaemonSets (ADR 0018). Volume claims are part of Phase 4.
-7. Services, Endpoints, and EndpointSlices as objects. The data plane is part of Phase 3.
+7. Done: Services, Endpoints, and EndpointSlices as objects (ADR 0019). The data plane, the Service
+   `kubernetes`, and the environment variables for Services are part of Phase 3.
 8. ServiceAccounts, tokens, and basic RBAC.
 9. Priority classes, preferred affinity, and graceful shutdown of the node.
 

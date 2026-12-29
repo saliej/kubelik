@@ -1197,3 +1197,229 @@ fn stateful_and_daemon_sets_have_defaults_and_rules() {
         }
     }
 }
+
+fn service(name: &str, spec: Value) -> Value {
+    let mut service = json!({"metadata": {"name": name}, "spec": {"ports": [{"port": 80}]}});
+    for (key, value) in spec.as_object().expect("object") {
+        service["spec"][key] = value.clone();
+    }
+    service
+}
+
+#[test]
+fn services_get_addresses_and_ports() {
+    let fixture = Fixture::new();
+    let services = scope("services", Some("default"));
+    let first = fixture.create(&services, service("first", json!({})));
+    let spec = &first["spec"];
+    let address = spec["clusterIP"].as_str().expect("address");
+    assert!(address.starts_with("10.43.") && !address.starts_with("10.43.0."));
+    assert_eq!(spec["clusterIPs"], json!([address]));
+    let port = json!([{"port": 80, "protocol": "TCP", "targetPort": 80}]);
+    assert_eq!(
+        (&spec["type"], &spec["ports"]),
+        (&json!("ClusterIP"), &port)
+    );
+
+    // A replacement without an address keeps the present one.
+    let mut replacement = service("first", json!({"ports": [{"port": 81}]}));
+    replacement["metadata"]["resourceVersion"] = first["metadata"]["resourceVersion"].clone();
+    let replaced = fixture
+        .update(&services, Part::Main, &replacement)
+        .expect("update");
+    assert_eq!(replaced["spec"]["clusterIP"], address);
+    let change = json!({"spec": {"clusterIP": "10.43.0.9", "clusterIPs": null}});
+    let error = fixture
+        .merge(&services, "first", &change)
+        .expect_err("immutable");
+    assert_eq!(fields(&error), ["spec.clusterIP"]);
+
+    // Ports of the node come and go with the type.
+    let patch = json!({"spec": {"type": "LoadBalancer"}});
+    let changed = fixture.merge(&services, "first", &patch).expect("change");
+    let node_port = changed["spec"]["ports"][0]["nodePort"]
+        .as_i64()
+        .expect("port");
+    assert!((30086..=32767).contains(&node_port));
+    let patch = json!({"spec": {"externalTrafficPolicy": "Local"}});
+    let changed = fixture.merge(&services, "first", &patch).expect("change");
+    assert!(changed["spec"]["healthCheckNodePort"].is_i64());
+    let patch = json!({"spec": {"type": "ClusterIP"}});
+    let changed = fixture.merge(&services, "first", &patch).expect("change");
+    assert_eq!(changed["spec"]["clusterIP"], address);
+    for key in [
+        "externalTrafficPolicy",
+        "healthCheckNodePort",
+        "allocateLoadBalancerNodePorts",
+    ] {
+        assert!(changed["spec"][key].is_null(), "{key}");
+    }
+    assert!(changed["spec"]["ports"][0]["nodePort"].is_null());
+    let patch = json!({"spec": {"type": "ExternalName", "externalName": "example.com"}});
+    let changed = fixture.merge(&services, "first", &patch).expect("change");
+    assert!(changed["spec"]["clusterIP"].is_null());
+    let patch = json!({"spec": {"type": "ClusterIP"}});
+    let changed = fixture.merge(&services, "first", &patch).expect("change");
+    assert!(changed["spec"]["clusterIP"].is_string());
+
+    let headless = fixture.create(&services, service("headless", json!({"clusterIP": "None"})));
+    assert_eq!(headless["spec"]["clusterIPs"], json!(["None"]));
+}
+
+#[test]
+fn services_do_not_share_numbers() {
+    let fixture = Fixture::new();
+    let services = scope("services", Some("default"));
+    let chosen = |port: i64| {
+        json!({
+            "type": "NodePort",
+            "clusterIP": "10.43.0.7",
+            "ports": [{"port": 80, "nodePort": port}],
+        })
+    };
+    fixture.create(&services, service("first", chosen(30000)));
+    let error = fixture.try_create(&services, service("second", chosen(30000)));
+    let expected = ["spec.clusterIP", "spec.ports[0].nodePort"];
+    assert_eq!(fields(&error.expect_err("in use")), expected);
+    let reserved = json!({"clusterIP": "10.43.0.1"});
+    let error = fixture.try_create(&services, service("second", reserved));
+    assert_eq!(fields(&error.expect_err("reserved")), ["spec.clusterIP"]);
+
+    // Numbers are free again after the deletion.
+    let options = DeleteOptions::default();
+    fixture
+        .registry
+        .delete(&services, "first", &options)
+        .expect("delete");
+    fixture.create(&services, service("second", chosen(30000)));
+
+    let registry = &fixture.registry;
+    thread::scope(|threads| {
+        for thread in 0..4 {
+            let services = &services;
+            threads.spawn(move || {
+                for index in 0..20 {
+                    let document =
+                        service(&format!("s{thread}-{index}"), json!({"type": "NodePort"}));
+                    let validation = FieldValidation::Strict;
+                    registry
+                        .create(services, document, validation)
+                        .expect("create");
+                }
+            });
+        }
+    });
+    let (all, _) = registry.list(&services, &Filter::default()).expect("list");
+    let distinct = |path: &str| {
+        let values = all
+            .iter()
+            .map(|service| service.pointer(path).expect("value").to_string());
+        values.collect::<std::collections::HashSet<_>>().len()
+    };
+    assert_eq!((all.len(), distinct("/spec/clusterIP")), (81, 81));
+    assert_eq!(distinct("/spec/ports/0/nodePort"), 81);
+}
+
+#[test]
+fn service_rules_are_checked() {
+    let fixture = Fixture::new();
+    let services = scope("services", Some("default"));
+    for (spec, expected) in [
+        (json!({"ports": []}), "spec.ports"),
+        (
+            json!({"ports": [{"port": 1}, {"name": "b", "port": 2}]}),
+            "spec.ports[0].name",
+        ),
+        (
+            json!({"ports": [{"port": 0, "targetPort": 80}]}),
+            "spec.ports[0].port",
+        ),
+        (
+            json!({"ports": [{"port": 1, "targetPort": "a b"}]}),
+            "spec.ports[0].targetPort",
+        ),
+        (
+            json!({"ports": [{"port": 1, "nodePort": 30001}]}),
+            "spec.ports[0].nodePort",
+        ),
+        (
+            json!({"type": "NodePort", "ports": [{"port": 1, "nodePort": 80}]}),
+            "spec.ports[0].nodePort",
+        ),
+        (json!({"clusterIP": "10.44.0.1"}), "spec.clusterIP"),
+        (
+            json!({"clusterIP": "None", "type": "NodePort"}),
+            "spec.clusterIP",
+        ),
+        (json!({"ipFamilies": ["IPv6"]}), "spec.ipFamilies"),
+        (json!({"type": "ExternalName"}), "spec.externalName"),
+        (json!({"type": "Other"}), "spec.type"),
+        (
+            json!({"externalTrafficPolicy": "Local"}),
+            "spec.externalTrafficPolicy",
+        ),
+        (json!({"externalIPs": ["a"]}), "spec.externalIPs[0]"),
+    ] {
+        let error = fixture.try_create(&services, service("bad", spec));
+        assert_eq!(fields(&error.expect_err(expected)), [expected]);
+    }
+    let error = fixture.try_create(&services, service("a.b", json!({})));
+    assert_eq!(fields(&error.expect_err("name")), ["metadata.name"]);
+
+    let slices = scope("endpointslices", Some("default"));
+    let slice = json!({
+        "metadata": {"name": "a"},
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["::1"]}],
+    });
+    let error = fixture.try_create(&slices, slice).expect_err("address");
+    assert_eq!(fields(&error), ["endpoints[0].addresses[0]"]);
+
+    let row = |plural: &str, object: Value| {
+        let resource = scope(plural, None).resource;
+        let table = table(resource, &[object], json!({}), RowObject::Nothing);
+        let cells = table["rows"][0]["cells"].as_array().expect("cells").clone();
+        assert_eq!(
+            cells.len(),
+            table["columnDefinitions"]
+                .as_array()
+                .expect("columns")
+                .len()
+        );
+        cells[1..cells.len() - 1].to_vec()
+    };
+    let spec = json!({
+        "type": "LoadBalancer",
+        "clusterIP": "10.43.0.7",
+        "ports": [
+            {"port": 80, "protocol": "TCP", "nodePort": 30080},
+            {"port": 53, "protocol": "UDP"},
+        ],
+    });
+    let cells = row("services", service("web", spec));
+    assert_eq!(
+        cells[..4],
+        [
+            "LoadBalancer",
+            "10.43.0.7",
+            "<pending>",
+            "80:30080/TCP,53/UDP"
+        ]
+    );
+    let addresses = ["10.42.0.1", "10.42.0.2", "10.42.0.3", "10.42.0.4"];
+    let endpoints = addresses.map(|address| json!({"addresses": [address]}));
+    let cells = row(
+        "endpointslices",
+        json!({
+            "addressType": "IPv4", "ports": [{"port": 80}], "endpoints": endpoints,
+        }),
+    );
+    assert_eq!(
+        cells,
+        ["IPv4", "80", "10.42.0.1,10.42.0.2,10.42.0.3 + 1 more..."]
+    );
+    let addresses = addresses.map(|address| json!({"ip": address}));
+    let subset = json!({"addresses": addresses[..2], "ports": [{"port": 80}]});
+    let cells = row("endpoints", json!({"subsets": [subset]}));
+    assert_eq!(cells, ["10.42.0.1:80,10.42.0.2:80"]);
+}

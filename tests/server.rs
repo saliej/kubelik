@@ -343,11 +343,13 @@ fn discovery_lists_the_resources() {
         names,
         [
             "configmaps",
+            "endpoints",
             "events",
             "namespaces",
             "nodes",
             "pods",
-            "secrets"
+            "secrets",
+            "services"
         ]
     );
 
@@ -363,6 +365,7 @@ fn discovery_lists_the_resources() {
     assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
     assert_eq!(groups[1]["name"], "batch");
     assert_eq!(groups[2]["name"], "coordination.k8s.io");
+    assert_eq!(groups[3]["name"], "discovery.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],

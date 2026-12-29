@@ -493,6 +493,32 @@ MANIFEST
         admin wait --for=delete pod --selector 'app in (numbered, everywhere)' --timeout 30s
 }
 
+# services_work: check that a Service lists the ready Pods of the Deployment `two`.
+services_work() {
+    local ports='jsonpath={.items[0].ports[0].port} {.items[0].endpoints[*].conditions.ready}'
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: v1
+kind: Service
+metadata:
+  name: two
+spec:
+  type: NodePort
+  selector:
+    app: two
+  ports:
+    - port: 80
+      targetPort: 8080
+MANIFEST
+    sleep 1
+    [ "$(admin get endpointslices --selector kubernetes.io/service-name=two \
+        --output "$ports")" = "8080 true true" ] &&
+        admin get service two --output wide &&
+        admin get service two | grep -E '10\.43\.[0-9.]+ .* 80:3[0-9]{4}/TCP' &&
+        admin delete service two --timeout 10s && return
+    admin get services,endpoints,endpointslices --output yaml
+    return 1
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -621,6 +647,7 @@ check "pods use image pull secrets" private_images_work localhost:5000
 kill $!
 check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
+check "Services list their Pods" services_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

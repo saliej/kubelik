@@ -15,21 +15,22 @@ mod patch;
 mod pod;
 mod resource;
 mod selector;
+mod service;
 mod table;
 mod validation;
 mod workload;
 
 use std::collections::HashSet;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
 pub use error::{ApiError, Cause};
 pub use resource::{
-    API_VERSION, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, EVENTS,
-    JOBS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS, RESOURCES, Resource, SECRETS,
-    STATEFUL_SETS,
+    API_VERSION, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
+    ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS,
+    RESOURCES, Resource, SECRETS, SERVICES, STATEFUL_SETS,
 };
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
@@ -138,6 +139,8 @@ pub struct Registry {
     /// Creating an object in a namespace takes a read lock, and removing a namespace takes the
     /// write lock. This prevents objects without a namespace.
     namespaces: RwLock<()>,
+    /// Held while a Service is written, so that no two of them get the same address or port.
+    services: Mutex<()>,
 }
 
 impl Registry {
@@ -146,6 +149,7 @@ impl Registry {
         let registry = Self {
             store,
             namespaces: RwLock::new(()),
+            services: Mutex::new(()),
         };
         let scope = Scope {
             resource: &NAMESPACES,
@@ -226,6 +230,7 @@ impl Registry {
             .namespaces
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        let _services = self.lock_services(resource);
         for attempt in 1.. {
             if generated {
                 set_metadata(
@@ -236,7 +241,7 @@ impl Registry {
             }
             (resource.set_defaults)(&mut document);
             (resource.prepare)(&mut document);
-            let mut causes = Vec::new();
+            let mut causes = self.allocate(resource, &mut document, None)?;
             validation::metadata(resource, &document, &mut causes);
             (resource.validate)(&document, &mut causes);
             let name = name(&document).to_owned();
@@ -521,6 +526,7 @@ impl Registry {
         change: impl Fn(&Value) -> Result<Value, ApiError>,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
+        let _services = self.lock_services(resource);
         loop {
             let object = self.find(scope, name)?;
             let (key, revision) = (object.key.clone(), object.revision);
@@ -546,7 +552,10 @@ impl Registry {
             let warnings = check_fields(resource, &changed, Some(&old), validation)?;
 
             let mut new = combine(resource, part, &old, changed);
-            let mut causes = Vec::new();
+            let mut causes = match part {
+                Part::Main => self.allocate(resource, &mut new, Some(&old))?,
+                Part::Status => Vec::new(),
+            };
             validation::metadata(resource, &new, &mut causes);
             (resource.validate)(&new, &mut causes);
             if part == Part::Main {
@@ -590,6 +599,30 @@ impl Registry {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    fn lock_services(&self, resource: &Resource) -> Option<MutexGuard<'_, ()>> {
+        let guard = || self.services.lock().unwrap_or_else(PoisonError::into_inner);
+        (resource.kind == SERVICES.kind).then(guard)
+    }
+
+    /// Give a Service the numbers that no other one may have. Returns what is wrong with requested
+    /// ones. The caller holds the lock until the Service is stored.
+    fn allocate(
+        &self,
+        resource: &Resource,
+        document: &mut Value,
+        old: Option<&Value>,
+    ) -> Result<Vec<Cause>, ApiError> {
+        if resource.kind != SERVICES.kind {
+            return Ok(Vec::new());
+        }
+        let scope = Scope {
+            resource: &SERVICES,
+            namespace: None,
+        };
+        let (all, _) = self.list(&scope, &Filter::default())?;
+        Ok(service::allocate(document, old, &all))
     }
 
     fn find(&self, scope: &Scope, name: &str) -> Result<Object, ApiError> {

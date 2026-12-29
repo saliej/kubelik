@@ -73,6 +73,27 @@ pub fn table(
             ("Images", "string", 1),
             ("Selector", "string", 1),
         ],
+        "Service" => &[
+            ("Name", "string", 0),
+            ("Type", "string", 0),
+            ("Cluster-IP", "string", 0),
+            ("External-IP", "string", 0),
+            ("Port(s)", "string", 0),
+            ("Age", "string", 0),
+            ("Selector", "string", 1),
+        ],
+        "Endpoints" => &[
+            ("Name", "string", 0),
+            ("Endpoints", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "EndpointSlice" => &[
+            ("Name", "string", 0),
+            ("AddressType", "string", 0),
+            ("Ports", "string", 0),
+            ("Endpoints", "string", 0),
+            ("Age", "string", 0),
+        ],
         "StatefulSet" => &[
             ("Name", "string", 0),
             ("Ready", "string", 0),
@@ -152,6 +173,9 @@ pub fn table(
             let cells = match resource.kind {
                 "Event" => event_cells(object, now),
                 "Deployment" | "ReplicaSet" => workload_cells(resource, object, age),
+                "Service" => service_cells(object, age),
+                "Endpoints" => json!([name(object), endpoints_cell(object), age]),
+                "EndpointSlice" => slice_cells(object, age),
                 "StatefulSet" => {
                     let [names, images] = containers(object);
                     let ready = at(object, &["status", "readyReplicas"]).as_i64();
@@ -321,6 +345,96 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
         let current = status("replicas");
         json!([name, desired, current, ready, age, names, images, selector])
     }
+}
+
+/// Join the first values, and say how many others there are.
+fn shorten(values: &[String]) -> String {
+    let first = values[..values.len().min(3)].join(",");
+    match values.len().saturating_sub(3) {
+        0 => or_none(&first).to_owned(),
+        more => format!("{first} + {more} more..."),
+    }
+}
+
+fn service_cells(service: &Value, age: String) -> Value {
+    let spec = at(service, &["spec"]);
+    let kind = text(spec, &["type"]);
+    let mut external: Vec<_> = items(at(service, &["status", "loadBalancer", "ingress"]))
+        .iter()
+        .map(|ingress| match text(ingress, &["ip"]) {
+            "" => text(ingress, &["hostname"]),
+            address => address,
+        })
+        .collect();
+    external.extend(
+        items(at(spec, &["externalIPs"]))
+            .iter()
+            .filter_map(Value::as_str),
+    );
+    let external = match kind {
+        "ExternalName" => text(spec, &["externalName"]).to_owned(),
+        "LoadBalancer" if external.is_empty() => "<pending>".to_owned(),
+        _ => or_none(&external.join(",")).to_owned(),
+    };
+    let ports: Vec<_> = items(at(spec, &["ports"]))
+        .iter()
+        .map(|port| {
+            let protocol = text(port, &["protocol"]);
+            match port["nodePort"].as_i64() {
+                Some(node_port) => format!("{}:{node_port}/{protocol}", port["port"]),
+                None => format!("{}/{protocol}", port["port"]),
+            }
+        })
+        .collect();
+    let selector = format_selector(&json!({"matchLabels": at(spec, &["selector"])}));
+    json!([
+        name(service),
+        kind,
+        or_none(text(spec, &["clusterIP"])),
+        external,
+        or_none(&ports.join(",")),
+        age,
+        or_none(&selector),
+    ])
+}
+
+fn endpoints_cell(endpoints: &Value) -> String {
+    let mut all = Vec::new();
+    for subset in items(at(endpoints, &["subsets"])) {
+        let ports = items(at(subset, &["ports"]));
+        for address in items(at(subset, &["addresses"])) {
+            let address = text(address, &["ip"]);
+            if ports.is_empty() {
+                all.push(address.to_owned());
+            }
+            let ports = ports
+                .iter()
+                .map(|port| format!("{address}:{}", port["port"]));
+            all.extend(ports);
+        }
+    }
+    shorten(&all)
+}
+
+fn slice_cells(slice: &Value, age: String) -> Value {
+    let ports = items(at(slice, &["ports"])).iter();
+    let ports: Vec<_> = ports.map(|port| port["port"].to_string()).collect();
+    let addresses: Vec<_> = items(at(slice, &["endpoints"]))
+        .iter()
+        .flat_map(|endpoint| items(at(endpoint, &["addresses"])))
+        .filter_map(|address| address.as_str().map(str::to_owned))
+        .collect();
+    let ports = if ports.is_empty() {
+        "<unset>".to_owned()
+    } else {
+        shorten(&ports)
+    };
+    let addresses = if addresses.is_empty() {
+        "<unset>".to_owned()
+    } else {
+        shorten(&addresses)
+    };
+    json!([name(slice), slice["addressType"], ports, addresses, age])
 }
 
 fn daemon_set_cells(set: &Value, age: String) -> Value {

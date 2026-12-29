@@ -12,7 +12,7 @@ describes how requests are handled.
 
 - **One implementation for all types.** A table describes each type: names, defaults, validation,
   and selectable fields. The rest of the code does not depend on the type, except for bindings,
-  grace periods of Pods, and deletion of namespaces.
+  grace periods of Pods, deletion of namespaces, and addresses and ports of Services (ADR 0019).
 - **Unknown fields.** The document is converted to the `k8s-openapi` type and back; fields that
   are lost are unknown. By default the client gets a warning and the field is stored. With
   `fieldValidation=Strict`, the default of kubectl, the request fails.

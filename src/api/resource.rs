@@ -5,13 +5,16 @@ use k8s_openapi::api::apps::v1::{
 };
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{ConfigMap, Event, Namespace, Node, Pod, Secret};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, Endpoints, Event, Namespace, Node, Pod, Secret, Service,
+};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::error::Cause;
-use super::{batch, configuration, event, lease, namespace, node, pod, workload};
+use super::{batch, configuration, event, lease, namespace, node, pod, service, workload};
 
 /// The only version of all groups so far.
 pub const API_VERSION: &str = "v1";
@@ -130,6 +133,32 @@ pub static SECRETS: Resource = Resource {
     validate: configuration::validate_secret,
     validate_update: configuration::validate_update,
     selectable_fields: &["type"],
+    ..BASE
+};
+
+pub static ENDPOINTS: Resource = Resource {
+    kind: "Endpoints",
+    plural: "endpoints",
+    singular: "endpoints",
+    short_names: &["ep"],
+    has_status: false,
+    decode: decode::<Endpoints>,
+    validate: service::validate_endpoints,
+    ..BASE
+};
+
+pub static SERVICES: Resource = Resource {
+    kind: "Service",
+    plural: "services",
+    singular: "service",
+    short_names: &["svc"],
+    categories: &["all"],
+    decode: decode::<Service>,
+    prepare: |service| service["status"] = json!({"loadBalancer": {}}),
+    set_defaults: service::set_defaults,
+    validate: service::validate,
+    validate_update: service::validate_update,
+    selectable_fields: &["spec.clusterIP", "spec.type"],
     ..BASE
 };
 
@@ -280,14 +309,28 @@ pub static LEASES: Resource = Resource {
     ..BASE
 };
 
+pub static ENDPOINT_SLICES: Resource = Resource {
+    group: "discovery.k8s.io",
+    kind: "EndpointSlice",
+    plural: "endpointslices",
+    singular: "endpointslice",
+    has_status: false,
+    decode: decode::<EndpointSlice>,
+    validate: service::validate_slice,
+    validate_update: service::validate_slice_update,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 14] = [
+pub static RESOURCES: [&Resource; 17] = [
     &CONFIG_MAPS,
+    &ENDPOINTS,
     &EVENTS,
     &NAMESPACES,
     &NODES,
     &PODS,
     &SECRETS,
+    &SERVICES,
     &CONTROLLER_REVISIONS,
     &DAEMON_SETS,
     &DEPLOYMENTS,
@@ -296,6 +339,7 @@ pub static RESOURCES: [&Resource; 14] = [
     &CRON_JOBS,
     &JOBS,
     &LEASES,
+    &ENDPOINT_SLICES,
 ];
 
 impl Resource {
