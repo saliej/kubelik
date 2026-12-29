@@ -823,6 +823,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "hyper",
  "hyper-util",
  "json-patch",
  "k8s-openapi",

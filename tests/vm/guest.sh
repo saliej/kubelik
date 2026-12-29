@@ -265,6 +265,31 @@ MANIFEST
     return 1
 }
 
+# sessions_work: use the test pod with logs, exec, and port-forward.
+sessions_work() {
+    local code=0 page forward
+    [ "$(echo hello | admin exec -i web -- cat)" = hello ] || return 1
+    admin exec web -- sh -c 'echo to-the-log >/proc/1/fd/1; exit 7' || code=$?
+    [ "$code" -eq 7 ] || return 1
+    [ "$(admin logs web --tail 1)" = to-the-log ] || return 1
+    # Following the logs must not delay the end of the server, which the callers restart next.
+    admin logs --follow web >/dev/null 2>&1 &
+    timeout 10 kubectl --kubeconfig "$data_dir/admin.kubeconfig" port-forward pod/web 18080:80 &
+    forward=$!
+    for _ in $(seq 50); do
+        page=$(fetch 127.0.0.1 18080 2>/dev/null) && break
+        sleep 0.1
+    done
+    kill "$forward"
+    grep -q hello <<<"$page"
+}
+
+# restarts_quickly COMMAND...: check that open requests do not delay a restart.
+restarts_quickly() {
+    local start=$SECONDS
+    "$@" && echo "$((SECONDS - start)) s" && [ $((SECONDS - start)) -lt 8 ]
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -386,8 +411,9 @@ check "a pod answers at its host port" host_port_answers
 check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "pods use ConfigMaps and Secrets" configuration_works
+check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
-check "system unit restarts" systemctl restart konex.service
+check "system unit restarts" restarts_quickly systemctl restart konex.service
 check "kubectl can use the restarted server" api_works /var/lib/konex env
 check "containers continue after a restart" same_containers "$running"
 check "a pod still answers at its address" pod_answers
@@ -459,8 +485,9 @@ check "memory limits work in rootless pods" \
 check "a rootless pod can connect to the host" \
     pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "rootless pods use ConfigMaps and Secrets" configuration_works
+check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
-check "user unit restarts with pods" as_tester systemctl --user restart konex.service
+check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service
 check "rootless containers continue after a restart" same_containers "$running"
 check "a rootless pod still answers at its host port" host_port_answers
 check "rootless pods can be deleted" pods_are_deleted

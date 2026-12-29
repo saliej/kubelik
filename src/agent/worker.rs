@@ -18,7 +18,7 @@ use super::cri::{Container, Observed};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
-use super::{Error, Node, blocking, containerd, namespace};
+use super::{Error, Node, blocking, containerd, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Scope};
 use crate::controllers::{EventKind, record};
@@ -188,6 +188,27 @@ impl Worker {
         Ok(context)
     }
 
+    /// Limit the size of the files with the output of running containers.
+    async fn rotate_logs(&self, observed: &Observed) {
+        for container in &observed.containers {
+            let (status, Some(metadata)) = (&container.status, &container.status.metadata) else {
+                continue;
+            };
+            if status.state() != ContainerState::ContainerRunning {
+                continue;
+            }
+            let path = logs::file(&self.directory(), &metadata.name, metadata.attempt);
+            let result = match logs::rotate(&path) {
+                Ok(true) => self.node.client.reopen_log(&status.id).await,
+                Ok(false) => Ok(()),
+                Err(error) => Err(tonic::Status::unknown(error.to_string())),
+            };
+            if let Err(status) = result {
+                warn!("cannot rotate {}: {}", path.display(), status.message());
+            }
+        }
+    }
+
     /// Update the files that come from ConfigMaps, Secrets, and the Pod itself.
     async fn refresh(&self, pod: &Value, observed: &Observed) -> Result<(), Error> {
         let mut containers = observed.containers.iter();
@@ -270,6 +291,7 @@ impl Worker {
             }
         }
         self.refresh(&pod, &observed).await?;
+        self.rotate_logs(&observed).await;
         self.report(&pod).await?;
         Ok(Next::Wait(wake))
     }
@@ -571,7 +593,10 @@ impl Worker {
             metadata.is_some_and(|metadata| metadata.name == container_name)
         });
         for old in earlier.skip(1) {
-            let _ = client.remove_container(&old.status.id).await;
+            if client.remove_container(&old.status.id).await.is_ok() {
+                let attempt = state::attempt(&old.status);
+                logs::remove(&logs::file(&context.directory, container_name, attempt));
+            }
         }
         let id = client
             .create_container(&sandbox.id, config, spec::sandbox(&context, attempt))

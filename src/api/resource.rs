@@ -293,6 +293,20 @@ impl Resource {
                 "kind": "Binding",
                 "verbs": ["create"],
             }));
+            for (name, kind, verbs) in [
+                ("attach", "PodAttachOptions", &["create", "get"][..]),
+                ("exec", "PodExecOptions", &["create", "get"]),
+                ("log", "Pod", &["get"]),
+                ("portforward", "PodPortForwardOptions", &["create", "get"]),
+            ] {
+                entries.push(json!({
+                    "name": format!("pods/{name}"),
+                    "singularName": "",
+                    "namespaced": true,
+                    "kind": kind,
+                    "verbs": verbs,
+                }));
+            }
         }
         entries
     }

@@ -27,8 +27,8 @@ use rustix::thread::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -66,6 +66,8 @@ pub enum Internal {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<PathBuf>,
     },
+    /// Connect standard input, which must be a socket, to a port in the namespaces of a process
+    Connect { process: i32, port: u16 },
     /// Remove a directory and control groups in the namespaces of a process
     Remove {
         process: i32,
@@ -102,6 +104,10 @@ pub fn run(step: Internal) -> io::Result<()> {
                 .split_first()
                 .ok_or_else(|| io::Error::other("no command"))?;
             Err(Command::new(program).args(arguments).exec())
+        }
+        Internal::Connect { process, port } => {
+            enter(process)?;
+            connect(port)
         }
         Internal::Remove {
             process,
@@ -145,6 +151,22 @@ pub(super) fn share(directory: &Path, group: Option<u32>) -> io::Result<()> {
     chown(directory, None, group)?;
     let mode = if group.is_some() { 0o2777 } else { 0o777 };
     fs::set_permissions(directory, fs::Permissions::from_mode(mode))
+}
+
+/// Pass on data between standard input and a port until both sides are finished.
+fn connect(port: u16) -> io::Result<()> {
+    let socket = io::stdin().as_fd().try_clone_to_owned()?;
+    let socket = std::os::unix::net::UnixStream::from(socket);
+    socket.set_nonblocking(true)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?
+        .block_on(async {
+            let mut socket = UnixStream::from_std(socket)?;
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+            copy_bidirectional(&mut socket, &mut stream).await?;
+            Ok(())
+        })
 }
 
 /// Change the group of a directory and everything in it, without following links.
@@ -261,6 +283,16 @@ impl Namespace {
             .arg(holder.cgroup)
             .arg("--")
             .arg(program);
+        Ok(command)
+    }
+
+    /// A command that connects its standard input to a port in the namespaces.
+    pub(super) fn connect(&self, port: u16) -> io::Result<Command> {
+        let mut command = Command::new(this_program());
+        command
+            .args(["internal", "connect"])
+            .arg(self.running()?.process.to_string())
+            .arg(port.to_string());
         Ok(command)
     }
 

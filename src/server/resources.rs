@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
+use axum::handler::Handler;
 use axum::http::header::{ACCEPT, CONTENT_TYPE, WARNING};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::watch;
+use super::{streams, watch};
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
     Propagation, Resource, RowObject, Scope, Written, table,
@@ -36,6 +37,24 @@ pub(super) enum Format {
 }
 
 pub(super) async fn handle(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    // These need the connection itself.
+    if let Some(Target {
+        scope,
+        name: Some(name),
+        subresource: Some(subresource),
+    }) = parse_path(request.uri().path())
+        && scope.resource.kind == "Pod"
+        && streams::SUBRESOURCES.contains(&subresource.as_str())
+    {
+        return streams::respond(state, scope, name, &subresource, request).await;
+    }
+    Ok(Handler::call(handle_objects, request, state).await)
+}
+
+async fn handle_objects(
     State(state): State<AppState>,
     uri: Uri,
     Query(parameters): Query<Parameters>,

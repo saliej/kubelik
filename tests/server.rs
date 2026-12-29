@@ -760,3 +760,25 @@ fn reset_deletes_only_the_state_of_konex() {
     assert_eq!(reset(&["--yes"]).0, Some(0));
     assert!(!setup.data_dir().exists());
 }
+
+#[test]
+fn requests_for_containers_are_checked() {
+    let setup = Setup::new();
+    let server = setup.start();
+    server.create(PODS, &pod("web"));
+    for (method, path, status) in [
+        ("GET", "missing/log", 404),
+        ("POST", "web/log", 405),
+        ("DELETE", "web/exec", 405),
+        // Development builds have no container runtime.
+        ("GET", "web/log", 503),
+        ("GET", "web/exec?command=true&stdout=true", 503),
+        ("GET", "web/other", 404),
+    ] {
+        let response = server.request(Some("admin"), method, &format!("{PODS}/{path}"));
+        assert_eq!(response.status, status, "{method} {path}");
+        assert_eq!(response.json()["kind"], "Status");
+    }
+    let response = server.request(Some("node"), "GET", &format!("{PODS}/web/log"));
+    assert_eq!(response.status, 403);
+}

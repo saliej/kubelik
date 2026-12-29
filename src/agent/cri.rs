@@ -14,6 +14,7 @@ pub(super) mod v1 {
     tonic::include_proto!("runtime.v1");
 }
 
+use super::access::Streams;
 use v1::image_service_client::ImageServiceClient;
 use v1::runtime_service_client::RuntimeServiceClient;
 
@@ -148,6 +149,73 @@ impl Client {
             sandboxes,
             containers,
         })
+    }
+
+    /// The status of a container. `None` if it does not exist anymore.
+    pub(super) async fn container_status(
+        &self,
+        id: &str,
+    ) -> Result<Option<v1::ContainerStatus>, Status> {
+        let request = with_timeout(v1::ContainerStatusRequest {
+            container_id: id.to_owned(),
+            verbose: false,
+        });
+        match self.runtime.clone().container_status(request).await {
+            Ok(response) => Ok(response.into_inner().status),
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Let the runtime write to a new file after the old one was moved.
+    pub(super) async fn reopen_log(&self, id: &str) -> Result<(), Status> {
+        let request = with_timeout(v1::ReopenContainerLogRequest {
+            container_id: id.to_owned(),
+        });
+        self.runtime.clone().reopen_container_log(request).await?;
+        Ok(())
+    }
+
+    /// Prepare a command. Returns the URL where it is started.
+    pub(super) async fn exec(
+        &self,
+        container_id: String,
+        cmd: Vec<String>,
+        streams: Streams,
+    ) -> Result<String, Status> {
+        let request = with_timeout(v1::ExecRequest {
+            container_id,
+            cmd,
+            tty: streams.tty,
+            stdin: streams.stdin,
+            stdout: streams.stdout,
+            stderr: streams.stderr,
+        });
+        Ok(self.runtime.clone().exec(request).await?.into_inner().url)
+    }
+
+    pub(super) async fn attach(
+        &self,
+        container_id: String,
+        streams: Streams,
+    ) -> Result<String, Status> {
+        let request = with_timeout(v1::AttachRequest {
+            container_id,
+            stdin: streams.stdin,
+            tty: streams.tty,
+            stdout: streams.stdout,
+            stderr: streams.stderr,
+        });
+        Ok(self.runtime.clone().attach(request).await?.into_inner().url)
+    }
+
+    pub(super) async fn port_forward(&self, pod_sandbox_id: String) -> Result<String, Status> {
+        let request = with_timeout(v1::PortForwardRequest {
+            pod_sandbox_id,
+            port: Vec::new(),
+        });
+        let response = self.runtime.clone().port_forward(request).await?;
+        Ok(response.into_inner().url)
     }
 
     pub(super) async fn run_sandbox(&self, config: v1::PodSandboxConfig) -> Result<String, Status> {

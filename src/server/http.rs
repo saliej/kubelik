@@ -14,6 +14,7 @@ use tracing::debug;
 
 use super::tls::Identity;
 use super::{openapi, resources};
+use crate::agent::Access;
 use crate::api::{API_VERSION, ApiError, Registry, Resource};
 use crate::datastore::ResourceKey;
 use crate::{KUBERNETES_VERSION, VERSION, architecture};
@@ -28,9 +29,11 @@ pub(super) struct AppState {
     pub(super) registry: Arc<Registry>,
     /// Becomes true when the server stops.
     pub(super) stopping: watch::Receiver<bool>,
+    /// Missing if this server does not run Pods.
+    pub(super) access: Option<Access>,
 }
 
-pub(super) fn router(registry: Arc<Registry>, stopping: watch::Receiver<bool>) -> Router {
+pub(super) fn router(state: AppState) -> Router {
     Router::new()
         .route("/livez", get("ok"))
         .route("/healthz", get(ready))
@@ -50,7 +53,7 @@ pub(super) fn router(registry: Arc<Registry>, stopping: watch::Receiver<bool>) -
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(authorize))
-        .with_state(AppState { registry, stopping })
+        .with_state(state)
 }
 
 /// Check permissions and log the request.

@@ -1,7 +1,9 @@
 //! The node agent, which runs Pods with containerd.
 
+mod access;
 mod containerd;
 mod cri;
+mod logs;
 pub mod namespace;
 mod node;
 pub mod payload;
@@ -27,8 +29,10 @@ use crate::api::document::text;
 use crate::api::{ApiError, CONFIG_MAPS, Filter, PODS, Registry, SECRETS, Scope};
 use crate::controllers::changed_since;
 use crate::datastore::StoreError;
+pub use access::{Access, Session, Streams};
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
+pub use logs::LogOptions;
 use namespace::Namespace;
 use payload::Payload;
 pub use reset::reset;

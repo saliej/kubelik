@@ -4,6 +4,7 @@ mod http;
 mod notify;
 mod openapi;
 mod resources;
+mod streams;
 mod tls;
 mod watch;
 
@@ -130,10 +131,16 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             let cleaning = tokio::spawn(clean_regularly(registry.clone()));
             let controllers = tokio::spawn(controllers::run(registry.clone()));
             let stopping = watch_channel::Sender::new(false);
-            let agent = agent_settings(config, node_name)
+            let settings = agent_settings(config, node_name);
+            let access = settings.as_ref().map(agent::Access::new);
+            let agent = settings
                 .map(|settings| agent::run(registry.clone(), settings, stopping.subscribe()))
                 .map(tokio::spawn);
-            let router = http::router(registry, stopping.subscribe());
+            let router = http::router(http::AppState {
+                registry,
+                stopping: stopping.subscribe(),
+                access,
+            });
             serve(listener, tls, router, &mut signals, &stopping).await;
             cleaning.abort();
             controllers.abort();
@@ -282,7 +289,7 @@ async fn serve_connection(
         .header_read_timeout(CLIENT_TIMEOUT);
     builder.http2().timer(TokioTimer::new());
     let connection = builder
-        .serve_connection(TokioIo::new(stream), service)
+        .serve_connection_with_upgrades(TokioIo::new(stream), service)
         .into_owned();
     if let Err(error) = watcher.watch(connection).await {
         debug!(%peer, "connection failed: {error}");
