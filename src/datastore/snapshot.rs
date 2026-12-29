@@ -7,6 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::store::{lock, verify, with_suffix};
 use super::{Revision, StoreError};
+use crate::files;
 
 /// Added to the revision counter by [`restore`].
 ///
@@ -130,18 +131,11 @@ fn create_empty(path: &Path) -> Result<(), StoreError> {
 }
 
 fn sync(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(StoreError::io(path))
+    files::sync(path).map_err(StoreError::io(path))
 }
 
-/// Rename within a directory and make the change durable.
 fn rename(from: &Path, to: &Path) -> Result<(), StoreError> {
-    fs::rename(from, to).map_err(StoreError::io(from))?;
-    match to.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync(parent),
-        _ => sync(Path::new(".")),
-    }
+    files::rename(from, to).map_err(StoreError::io(from))
 }
 
 fn move_if_exists(from: &Path, to: &Path) -> Result<bool, StoreError> {

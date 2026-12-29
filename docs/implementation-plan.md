@@ -11,13 +11,15 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 19 configuration resolution, 18 CLI, and 18 datastore tests; CI workflow (format, clippy, tests).
+- 19 configuration resolution, 18 CLI, 18 datastore, and 12 certificate tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd unit skeletons, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
 
 - Resource store library on SQLite (ADR 0006): revisions, watches, compaction, snapshots, and
   restore. No command uses it yet.
+- Certificate authority, certificates, and administrator kubeconfig library (ADR 0007). No command
+  uses it yet.
 
 **Not yet implemented:** API server, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
 
@@ -75,6 +77,9 @@ konex/
 │   │   ├── model.rs            # schema, enums, effective config, overrides
 │   │   └── resolve.rs          # discovery, precedence, validation
 │   ├── datastore/              # resource store: writes, watches, snapshots, restore
+│   ├── files.rs                # durable file operations
+│   ├── kubeconfig.rs           # administrator kubeconfig
+│   ├── pki.rs                  # certificate authority and certificates
 │   └── lib.rs
 ├── tests/
 │   ├── cli_config.rs           # compiled-binary CLI behavior
@@ -142,7 +147,7 @@ release binary reports its version from a clean VM.
 
 ### Phase 1 — Vertical slice: run a Pod (6–10 weeks)
 
-- Bootstrap: generate CA, component certs, kubeconfig, and 0600 token files. State directories:
+- Bootstrap: CA, component certs, and kubeconfig (done, ADR 0007). State directories:
   rootless `$XDG_DATA_HOME/konex` (or `$HOME/.local/share/konex`), rootful `/var/lib/konex`.
 - Done: SQLite resource store with resource versions, watch fan-out, integrity check, snapshot and
   restore primitives (these are used by later phases).
@@ -364,5 +369,5 @@ host-dependent discovery) are disallowed.
 
 1. Push to a remote repository and confirm that all CI workflows pass.
 2. Add install and uninstall scripts and cover them in the VM harness (Phase 1).
-3. Build the Phase 1 vertical slice: CA/cert/kubeconfig bootstrap, API server
+3. Build the Phase 1 vertical slice: API server
    subset, agent with CRI, `knx server`, and `knx agent`.

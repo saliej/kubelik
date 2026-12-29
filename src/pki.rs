@@ -1,0 +1,415 @@
+//! Certificate authority and certificates of the cluster.
+//!
+//! [`ensure`] creates what is missing and reissues certificates that are about to expire or no
+//! longer match the configuration. It never replaces an existing certificate authority, because
+//! that would invalidate every kubeconfig and certificate issued so far.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, DirBuilder};
+use std::io::{self, ErrorKind};
+use std::net::IpAddr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, PublicKeyData,
+};
+use thiserror::Error;
+use time::{Duration, OffsetDateTime};
+use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::GeneralName;
+use x509_parser::pem::parse_x509_pem;
+
+use crate::files::write_atomically;
+
+const CA_NAME: &str = "konex-ca";
+const CA_VALIDITY: Duration = Duration::days(3650);
+const VALIDITY: Duration = Duration::days(365);
+/// Certificates are reissued when less than this remains.
+const RENEW_BEFORE: Duration = Duration::days(30);
+/// Certificates start in the past, so that clients with a slightly slow clock accept them.
+const CLOCK_SKEW: Duration = Duration::hours(1);
+
+/// Errors produced while creating or loading certificates.
+#[derive(Debug, Error)]
+pub enum PkiError {
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path} can be accessed by other users (mode {mode:03o}); run: chmod 600 {path}")]
+    KeyPermissions { path: PathBuf, mode: u32 },
+    #[error("certificate authority key {0} is missing; restore it from a backup")]
+    CaKeyMissing(PathBuf),
+    #[error("certificate authority {path} is not usable: {reason}")]
+    InvalidCa { path: PathBuf, reason: String },
+    #[error("cannot create certificate {name}: {source}")]
+    Issue {
+        name: &'static str,
+        #[source]
+        source: rcgen::Error,
+    },
+}
+
+/// A PEM certificate and its PEM private key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub certificate: String,
+    pub key: String,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Credentials")
+            .field("certificate", &self.certificate)
+            .field("key", &"[hidden]")
+            .finish()
+    }
+}
+
+/// Certificates needed to start the control plane and the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pki {
+    pub ca_certificate: String,
+    /// Serves the API.
+    pub server: Credentials,
+    /// Client certificate with full access to the cluster.
+    pub admin: Credentials,
+    /// Client certificate of the agent on this node.
+    pub node: Credentials,
+    /// Names of the certificates that this call created or reissued.
+    pub issued: Vec<&'static str>,
+}
+
+/// What a certificate has to contain.
+struct Profile {
+    name: &'static str,
+    common_name: String,
+    organization: Option<&'static str>,
+    /// Host names and IP addresses in text form.
+    hosts: BTreeSet<String>,
+    usage: ExtendedKeyUsagePurpose,
+}
+
+/// Load the certificates in `directory`, creating or reissuing them as needed.
+///
+/// The caller must make sure that only one process does this at a time.
+pub fn ensure(
+    directory: &Path,
+    node_name: &str,
+    bind_address: IpAddr,
+    now: OffsetDateTime,
+) -> Result<Pki, PkiError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .map_err(io_error(directory))?;
+
+    let mut issued = Vec::new();
+    let ca = Ca::ensure(directory, now, &mut issued)?;
+
+    let mut hosts: BTreeSet<String> = [
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "kubernetes",
+        "kubernetes.default",
+        "kubernetes.default.svc",
+        "kubernetes.default.svc.cluster.local",
+        node_name,
+    ]
+    .map(str::to_owned)
+    .into();
+    if !bind_address.is_unspecified() {
+        hosts.insert(bind_address.to_string());
+    }
+
+    let mut ensure = |profile| ca.ensure_issued(directory, &profile, now, &mut issued);
+    let server = ensure(Profile {
+        name: "apiserver",
+        common_name: "kube-apiserver".to_owned(),
+        organization: None,
+        hosts,
+        usage: ExtendedKeyUsagePurpose::ServerAuth,
+    })?;
+    // Kubernetes grants full access to the group system:masters.
+    let admin = ensure(Profile {
+        name: "admin",
+        common_name: "konex-admin".to_owned(),
+        organization: Some("system:masters"),
+        hosts: BTreeSet::new(),
+        usage: ExtendedKeyUsagePurpose::ClientAuth,
+    })?;
+    let node = ensure(Profile {
+        name: "node",
+        common_name: format!("system:node:{node_name}"),
+        organization: Some("system:nodes"),
+        hosts: BTreeSet::new(),
+        usage: ExtendedKeyUsagePurpose::ClientAuth,
+    })?;
+
+    Ok(Pki {
+        ca_certificate: ca.certificate,
+        server,
+        admin,
+        node,
+        issued,
+    })
+}
+
+struct Ca {
+    certificate: String,
+    not_after: OffsetDateTime,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl Ca {
+    fn ensure(
+        directory: &Path,
+        now: OffsetDateTime,
+        issued: &mut Vec<&'static str>,
+    ) -> Result<Self, PkiError> {
+        let (certificate_path, key_path) = paths(directory, "ca");
+        let certificate = read(&certificate_path)?;
+        let key = match (read_key(&key_path)?, &certificate) {
+            (Some(pem), _) => KeyPair::from_pem(&pem)
+                .map_err(|error| invalid_ca(&key_path, format!("cannot read key: {error}")))?,
+            (None, Some(_)) => return Err(PkiError::CaKeyMissing(key_path)),
+            (None, None) => {
+                let key = KeyPair::generate().map_err(issue_error("ca"))?;
+                write(&key_path, &key.serialize_pem(), 0o600)?;
+                key
+            }
+        };
+        let certificate = match certificate {
+            Some(certificate) => certificate,
+            // The key is written first. If only the key exists, creating the certificate was
+            // interrupted. Repeating it with the same key keeps issued certificates valid.
+            None => {
+                let certificate = ca_params(now)
+                    .self_signed(&key)
+                    .map_err(issue_error("ca"))?
+                    .pem();
+                write(&certificate_path, &certificate, 0o644)?;
+                issued.push("ca");
+                certificate
+            }
+        };
+
+        let not_after = with_certificate(&certificate, |parsed| {
+            if !parsed.is_ca() {
+                return Err("it is not a certificate authority".to_owned());
+            }
+            if parsed.public_key().raw != key.subject_public_key_info() {
+                return Err("certificate and key do not belong together".to_owned());
+            }
+            let not_after = parsed.validity().not_after.to_datetime();
+            if not_after <= now {
+                return Err(format!("it expired on {}", not_after.date()));
+            }
+            Ok(not_after)
+        })
+        .unwrap_or_else(|| Err("cannot read certificate".to_owned()))
+        .map_err(|reason| invalid_ca(&certificate_path, reason))?;
+        let issuer = Issuer::from_ca_cert_pem(&certificate, key)
+            .map_err(|error| invalid_ca(&certificate_path, error.to_string()))?;
+
+        Ok(Self {
+            certificate,
+            not_after,
+            issuer,
+        })
+    }
+
+    fn ensure_issued(
+        &self,
+        directory: &Path,
+        profile: &Profile,
+        now: OffsetDateTime,
+        issued: &mut Vec<&'static str>,
+    ) -> Result<Credentials, PkiError> {
+        let (certificate_path, key_path) = paths(directory, profile.name);
+        if let (Some(certificate), Some(key)) = (read(&certificate_path)?, read_key(&key_path)?) {
+            let existing = Credentials { certificate, key };
+            if self.is_current(&existing, profile, now) {
+                return Ok(existing);
+            }
+        }
+
+        let credentials = self
+            .issue(profile, now)
+            .map_err(issue_error(profile.name))?;
+        // If this is interrupted, key and certificate do not match and are issued again.
+        write(&key_path, &credentials.key, 0o600)?;
+        write(&certificate_path, &credentials.certificate, 0o644)?;
+        issued.push(profile.name);
+        Ok(credentials)
+    }
+
+    fn issue(&self, profile: &Profile, now: OffsetDateTime) -> Result<Credentials, rcgen::Error> {
+        let mut params = CertificateParams::new(Vec::from_iter(profile.hosts.iter().cloned()))?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, &*profile.common_name);
+        if let Some(organization) = profile.organization {
+            params
+                .distinguished_name
+                .push(DnType::OrganizationName, organization);
+        }
+        params.not_before = now - CLOCK_SKEW;
+        params.not_after = (now + VALIDITY).min(self.not_after);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![profile.usage.clone()];
+        params.use_authority_key_identifier_extension = true;
+
+        let key = KeyPair::generate()?;
+        Ok(Credentials {
+            certificate: params.signed_by(&key, &self.issuer)?.pem(),
+            key: key.serialize_pem(),
+        })
+    }
+
+    /// Whether existing credentials can still be used for `profile`.
+    fn is_current(
+        &self,
+        credentials: &Credentials,
+        profile: &Profile,
+        now: OffsetDateTime,
+    ) -> bool {
+        let Ok(key) = KeyPair::from_pem(&credentials.key) else {
+            return false;
+        };
+        // Close to the end of the authority, a new certificate would not last longer either.
+        let renew_at = (now + RENEW_BEFORE).min(self.not_after);
+        with_certificate(&credentials.certificate, |certificate| {
+            let validity = certificate.validity();
+            certificate.public_key().raw == key.subject_public_key_info()
+                && self.has_signed(certificate)
+                && validity.not_before.to_datetime() <= now
+                && validity.not_after.to_datetime() >= renew_at
+                && common_name(certificate) == Some(&profile.common_name)
+                && hosts(certificate) == profile.hosts
+        })
+        .unwrap_or(false)
+    }
+
+    fn has_signed(&self, certificate: &X509Certificate<'_>) -> bool {
+        with_certificate(&self.certificate, |ca| {
+            certificate.verify_signature(Some(ca.public_key())).is_ok()
+        })
+        .unwrap_or(false)
+    }
+}
+
+fn ca_params(now: OffsetDateTime) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, CA_NAME);
+    params.not_before = now - CLOCK_SKEW;
+    params.not_after = now + CA_VALIDITY;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    params
+}
+
+/// Parse a PEM certificate and pass it to `inspect`. Returns `None` if it cannot be parsed.
+fn with_certificate<T>(pem: &str, inspect: impl FnOnce(&X509Certificate<'_>) -> T) -> Option<T> {
+    let (_, pem) = parse_x509_pem(pem.as_bytes()).ok()?;
+    let certificate = pem.parse_x509().ok()?;
+    Some(inspect(&certificate))
+}
+
+fn common_name<'a>(certificate: &'a X509Certificate<'_>) -> Option<&'a str> {
+    certificate
+        .subject()
+        .iter_common_name()
+        .next()?
+        .as_str()
+        .ok()
+}
+
+fn hosts(certificate: &X509Certificate<'_>) -> BTreeSet<String> {
+    let Ok(Some(extension)) = certificate.subject_alternative_name() else {
+        return BTreeSet::new();
+    };
+    extension
+        .value
+        .general_names
+        .iter()
+        .map(|name| match name {
+            GeneralName::DNSName(name) => (*name).to_owned(),
+            GeneralName::IPAddress(bytes) => match **bytes {
+                [a, b, c, d] => IpAddr::from([a, b, c, d]).to_string(),
+                _ => <[u8; 16]>::try_from(*bytes)
+                    .map(|bytes| IpAddr::from(bytes).to_string())
+                    .unwrap_or_default(),
+            },
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+fn paths(directory: &Path, name: &str) -> (PathBuf, PathBuf) {
+    (
+        directory.join(format!("{name}.crt")),
+        directory.join(format!("{name}.key")),
+    )
+}
+
+fn read(path: &Path) -> Result<Option<String>, PkiError> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path)(error)),
+    }
+}
+
+/// Read a private key, refusing it if other users could have read it as well.
+fn read_key(path: &Path) -> Result<Option<String>, PkiError> {
+    let Some(contents) = read(path)? else {
+        return Ok(None);
+    };
+    let mode = fs::metadata(path)
+        .map_err(io_error(path))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(PkiError::KeyPermissions {
+            path: path.to_path_buf(),
+            mode,
+        });
+    }
+    Ok(Some(contents))
+}
+
+fn write(path: &Path, contents: &str, mode: u32) -> Result<(), PkiError> {
+    write_atomically(path, contents.as_bytes(), mode).map_err(io_error(path))
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> PkiError {
+    let path = path.to_path_buf();
+    move |source| PkiError::Io { path, source }
+}
+
+fn issue_error(name: &'static str) -> impl FnOnce(rcgen::Error) -> PkiError {
+    move |source| PkiError::Issue { name, source }
+}
+
+fn invalid_ca(path: &Path, reason: String) -> PkiError {
+    PkiError::InvalidCa {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
