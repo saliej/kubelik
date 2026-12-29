@@ -236,10 +236,12 @@ Units, in this order:
 3. Done: Ingress as API objects, and Traefik as a managed add-on (ADR 0029).
 4. Done: NetworkPolicy, which is part of v1 (ADR 0030).
 5. Done: discovery of the token issuer for other programs (OIDC).
-6. Network resilience tests (pod restarts, DNS restarts, routing changes) and network conformance.
+6. Done: network resilience tests in the VM (replaced Pods, updates of the DNS server, removed firewall
+   rules, another address of the host), and network [conformance](conformance.md).
 
 **Exit criteria:** A workload is reachable from the host and LAN via NodePort, LoadBalancer, and
-Ingress; DNS resolution works; network e2e suite passes in CI.
+Ingress; DNS resolution works; network e2e suite passes in CI. All of this is met, except that CI needs a
+remote repository, and network conformance ran by hand.
 
 ### Phase 4 — Storage
 
@@ -404,7 +406,6 @@ host-dependent discovery) are disallowed.
 ## 10. Open questions
 
 - v1 API feature subset beyond the Phase 1 subset in ADR 0004.
-- CNI choice (Flannel versus a simpler single-node default) and NetworkPolicy commitment.
 - Multi-node support: v0.1 or a later minor?
 - Helm rendering: bundled Helm CLI versus a Rust chart renderer.
 - Bundle a `kubectl` binary or rely on the user's upstream `kubectl`?

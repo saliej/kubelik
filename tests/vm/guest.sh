@@ -627,6 +627,40 @@ names_resolve() {
     return 1
 }
 
+# host_port_is_shared: use one port at two addresses of the host, for two Pods.
+host_port_is_shared() {
+    local node address name
+    node=$(admin get pod web --output 'jsonpath={.status.hostIP}') || return 1
+    for address in 127.0.0.1 "$node"; do
+        name=at-${address//./-}
+        admin apply -f - <<MANIFEST || return 1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $name
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sh, -c, "mkdir /www; hostname >/www/index.html; exec httpd -f -p 80 -h /www"]
+      ports:
+        - containerPort: 80
+          hostPort: 8070
+          hostIP: $address
+      readinessProbe:
+        periodSeconds: 1
+        httpGet:
+          port: 80
+MANIFEST
+        admin wait --for=condition=Ready "pod/$name" --timeout 30s || return 1
+    done
+    for address in 127.0.0.1 "$node"; do
+        name=at-${address//./-}
+        fetch "$address" 8070 | grep "$name" && admin delete pod "$name" || return 1
+    done
+}
+
 # names_resolve_during_update: replace the Pod of the DNS server while a pod looks up names.
 names_resolve_during_update() {
     local lookups
@@ -1045,6 +1079,7 @@ echo "baseline: three pods: $(wait_until_ready "$start")"
 check "a pod answers at its address" pod_answers
 check "the host has no nftables" bash -c '! command -v nft'
 check "a pod answers at its host port" host_port_answers
+check "pods share a host port at different addresses" host_port_is_shared
 check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "pods use ConfigMaps and Secrets" configuration_works
@@ -1145,6 +1180,7 @@ sleep 5
 echo "baseline: rootless memory: $(memory)"
 check "rootless pods run" pods_run
 check "a rootless pod answers at its host port" host_port_answers
+check "rootless pods share a host port at different addresses" host_port_is_shared
 check "memory limits work in rootless pods" \
     pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a rootless pod can connect to the host" \
