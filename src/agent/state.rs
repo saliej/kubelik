@@ -1,0 +1,681 @@
+//! Decides what a Pod needs next, and describes its state. Nothing here has side effects.
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+
+use super::cri::v1::{ContainerState, ContainerStatus, PodSandbox, PodSandboxState};
+use super::cri::{Container, Observed};
+use crate::api::document::{at, items, now_timestamp, text};
+
+const FIRST_DELAY: i64 = 10;
+const MAX_DELAY: i64 = 300;
+/// A container that ran this long is healthy, so that its next restart is not delayed.
+const HEALTHY_AFTER: Duration = Duration::minutes(10);
+
+/// Delays repeated attempts, longer each time.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Backoff {
+    failures: u32,
+    not_before: Option<OffsetDateTime>,
+}
+
+impl Backoff {
+    pub(super) fn fail(&mut self, now: OffsetDateTime) {
+        self.failures += 1;
+        self.not_before = Some(now + self.delay());
+    }
+
+    /// Record the end of a container. The first restart is immediate.
+    pub(super) fn exit(&mut self, status: &ContainerStatus) {
+        let finished = from_nanoseconds(status.finished_at);
+        if finished - from_nanoseconds(status.started_at) >= HEALTHY_AFTER {
+            self.failures = 0;
+        }
+        self.not_before = (self.failures > 0).then(|| finished + self.delay());
+        self.failures += 1;
+    }
+
+    pub(super) fn delay(&self) -> Duration {
+        let exponent = self.failures.saturating_sub(1).min(10);
+        Duration::seconds((FIRST_DELAY << exponent).min(MAX_DELAY))
+    }
+
+    /// The time of the next attempt if it is in the future.
+    pub(super) fn waits_until(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        self.not_before.filter(|time| *time > now)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Step<'a> {
+    /// Create a sandbox. All containers of earlier ones have ended.
+    CreateSandbox,
+    /// Start a container in the current sandbox.
+    Start(&'a Value),
+    /// Everything has ended and nothing will start again.
+    Finish,
+}
+
+/// Whether a container of `initContainers` keeps running next to the others.
+fn is_sidecar(container: &Value) -> bool {
+    container["restartPolicy"] == "Always"
+}
+
+fn restart_policy<'a>(pod: &'a Value, container: &'a Value) -> &'a str {
+    match text(container, &["restartPolicy"]) {
+        "" => text(pod, &["spec", "restartPolicy"]),
+        policy => policy,
+    }
+}
+
+fn is_running(status: &ContainerStatus) -> bool {
+    status.state() == ContainerState::ContainerRunning
+}
+
+/// Whether a container ended in a way that is final.
+fn is_final(pod: &Value, container: &Value, status: &ContainerStatus) -> bool {
+    status.state() == ContainerState::ContainerExited
+        && match restart_policy(pod, container) {
+            "Never" => true,
+            "OnFailure" => status.exit_code == 0,
+            _ => false,
+        }
+}
+
+impl Observed {
+    /// The sandbox that can run containers.
+    pub(super) fn active(&self) -> Option<&PodSandbox> {
+        let sandbox = self.sandboxes.first()?;
+        (sandbox.state() == PodSandboxState::SandboxReady).then_some(sandbox)
+    }
+
+    pub(super) fn latest(&self, container: &Value) -> Option<&Container> {
+        self.containers.iter().find(|existing| {
+            let metadata = existing.status.metadata.as_ref();
+            metadata.is_some_and(|metadata| container["name"] == metadata.name.as_str())
+        })
+    }
+
+    /// The latest container with this name in the active sandbox. Init containers run again in a
+    /// new sandbox.
+    fn latest_active(&self, container: &Value) -> Option<&Container> {
+        let sandbox = self.active()?;
+        self.latest(container)
+            .filter(|existing| existing.sandbox == sandbox.id)
+    }
+}
+
+/// Find out what has to happen now. Nothing if the Pod only has to wait.
+pub(super) fn next_steps<'a>(pod: &'a Value, observed: &Observed) -> Vec<Step<'a>> {
+    let main = items(at(pod, &["spec", "containers"]));
+    let init = items(at(pod, &["spec", "initContainers"]));
+
+    let all_final = main.iter().all(|container| {
+        observed
+            .latest(container)
+            .is_some_and(|existing| is_final(pod, container, &existing.status))
+    });
+    if all_final {
+        return vec![Step::Finish];
+    }
+    if observed.active().is_none() {
+        return match has_failed_init(pod, observed) {
+            true => vec![Step::Finish],
+            false => vec![Step::CreateSandbox],
+        };
+    }
+
+    let mut steps = Vec::new();
+    let has_started = main
+        .iter()
+        .any(|container| observed.latest_active(container).is_some());
+    for container in init {
+        let status = observed
+            .latest_active(container)
+            .map(|latest| &latest.status);
+        match status {
+            Some(status) if is_running(status) => {
+                if !is_sidecar(container) {
+                    return steps;
+                }
+            }
+            Some(status)
+                if !is_sidecar(container)
+                    && status.state() == ContainerState::ContainerExited
+                    && status.exit_code == 0 => {}
+            // Finished init containers can have been removed.
+            _ if has_started && !is_sidecar(container) => {}
+            Some(status) if is_final(pod, container, status) => return vec![Step::Finish],
+            _ => {
+                steps.push(Step::Start(container));
+                if !has_started {
+                    return steps;
+                }
+            }
+        }
+    }
+    for container in main {
+        let latest = observed.latest(container);
+        let is_settled = latest.is_some_and(|latest| {
+            let is_active = observed
+                .active()
+                .is_some_and(|active| active.id == latest.sandbox);
+            is_final(pod, container, &latest.status) || (is_active && is_running(&latest.status))
+        });
+        if !is_settled {
+            steps.push(Step::Start(container));
+        }
+    }
+    steps
+}
+
+/// Whether an init container failed for good, which ends the Pod.
+fn has_failed_init(pod: &Value, observed: &Observed) -> bool {
+    items(at(pod, &["spec", "initContainers"]))
+        .iter()
+        .any(|container| {
+            observed.latest(container).is_some_and(|latest| {
+                is_final(pod, container, &latest.status) && latest.status.exit_code != 0
+            })
+        })
+}
+
+/// Information for the status that does not come from the runtime.
+pub(super) struct Facts<'a> {
+    pub(super) host_address: &'a str,
+    pub(super) pod_address: &'a str,
+    /// Why containers do not run: a reason and a message by container name.
+    pub(super) waiting: &'a HashMap<String, (String, String)>,
+    /// What containers wrote before they ended, by container ID.
+    pub(super) messages: &'a HashMap<String, String>,
+}
+
+/// Build the status of a Pod.
+pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
+    let main = items(at(pod, &["spec", "containers"]));
+    let init = items(at(pod, &["spec", "initContainers"]));
+    let previous = at(pod, &["status"]);
+    let list = |containers: &[Value], key: &str| -> Vec<Value> {
+        containers
+            .iter()
+            .map(|container| {
+                let old = items(&previous[key]).iter();
+                let old = old
+                    .clone()
+                    .find(|status| status["name"] == container["name"]);
+                container_status(
+                    container,
+                    observed,
+                    old,
+                    facts,
+                    key == "initContainerStatuses",
+                )
+            })
+            .collect()
+    };
+    let main_statuses = list(main, "containerStatuses");
+    let init_statuses = list(init, "initContainerStatuses");
+
+    let phase = phase(pod, observed);
+    let is_ended = ["Succeeded", "Failed"].contains(&phase);
+    let has_started = main
+        .iter()
+        .any(|container| observed.latest(container).is_some());
+    let is_initialized = has_started
+        || init.iter().zip(&init_statuses).all(|(container, status)| {
+            if is_sidecar(container) {
+                status["started"] == true
+            } else {
+                at(status, &["state", "terminated", "exitCode"]) == 0
+            }
+        });
+    let is_ready = !is_ended
+        && main_statuses.iter().all(|status| status["ready"] == true)
+        && init
+            .iter()
+            .zip(&init_statuses)
+            .all(|(container, status)| !is_sidecar(container) || status["ready"] == true);
+    let has_sandbox = observed.active().is_some();
+    let reason = match phase {
+        "Succeeded" => "PodCompleted",
+        "Failed" => "PodFailed",
+        _ => "ContainersNotReady",
+    };
+    let conditions: Vec<_> = [
+        ("PodReadyToStartContainers", has_sandbox, ""),
+        ("Initialized", is_initialized, "ContainersNotInitialized"),
+        ("ContainersReady", is_ready, reason),
+        ("Ready", is_ready, reason),
+    ]
+    .into_iter()
+    .map(|(kind, is_true, reason)| condition(previous, kind, is_true, reason))
+    .collect();
+
+    let mut status = json!({
+        "phase": phase,
+        "observedGeneration": pod["metadata"]["generation"],
+        "conditions": conditions,
+        "hostIP": facts.host_address,
+        "hostIPs": [{"ip": facts.host_address}],
+        "startTime": match previous["startTime"].as_str() {
+            Some(time) => json!(time),
+            None => json!(now_timestamp()),
+        },
+        "containerStatuses": main_statuses,
+    });
+    if !init.is_empty() {
+        status["initContainerStatuses"] = init_statuses.into();
+    }
+    if !facts.pod_address.is_empty() {
+        status["podIP"] = facts.pod_address.into();
+        status["podIPs"] = json!([{"ip": facts.pod_address}]);
+    }
+    status
+}
+
+fn condition(previous: &Value, kind: &str, is_true: bool, reason: &str) -> Value {
+    let status = if is_true { "True" } else { "False" };
+    let since = items(&previous["conditions"])
+        .iter()
+        .find(|condition| condition["type"] == kind && condition["status"] == status)
+        .map_or_else(
+            || json!(now_timestamp()),
+            |condition| condition["lastTransitionTime"].clone(),
+        );
+    json!({
+        "type": kind,
+        "status": status,
+        // Null removes the reason of an earlier state.
+        "reason": if is_true || reason.is_empty() { Value::Null } else { reason.into() },
+        "lastTransitionTime": since,
+    })
+}
+
+fn phase(pod: &Value, observed: &Observed) -> &'static str {
+    let main = items(at(pod, &["spec", "containers"]));
+    let latest: Vec<_> = main
+        .iter()
+        .filter_map(|container| Some((container, &observed.latest(container)?.status)))
+        .collect();
+    if latest.is_empty() && has_failed_init(pod, observed) {
+        return "Failed";
+    }
+    if latest.len() < main.len() {
+        return "Pending";
+    }
+    if latest
+        .iter()
+        .all(|(container, status)| is_final(pod, container, status))
+    {
+        let is_successful = latest.iter().all(|(_, status)| status.exit_code == 0);
+        return if is_successful { "Succeeded" } else { "Failed" };
+    }
+    // Pods whose containers never started are still pending.
+    let has_run = latest.iter().any(|(_, status)| status.started_at > 0);
+    if has_run { "Running" } else { "Pending" }
+}
+
+fn container_status(
+    container: &Value,
+    observed: &Observed,
+    old: Option<&Value>,
+    facts: &Facts,
+    is_init: bool,
+) -> Value {
+    let name = text(container, &["name"]);
+    let waiting = facts.waiting.get(name);
+    let describe = |(reason, message): &(String, String)| json!({"waiting": {"reason": reason, "message": message}});
+    let Some(latest) = observed.latest(container) else {
+        // After a restart of the host, the old state is only known from the previous status.
+        let restarts = old.map_or(0, |old| old["restartCount"].as_i64().unwrap_or(0));
+        let reason = if is_init {
+            "PodInitializing"
+        } else {
+            "ContainerCreating"
+        };
+        return json!({
+            "name": name,
+            "image": container["image"],
+            "imageID": "",
+            "ready": false,
+            "started": false,
+            "restartCount": restarts,
+            "state": waiting.map_or_else(|| json!({"waiting": {"reason": reason}}), describe),
+        });
+    };
+    let status = &latest.status;
+    let is_running = is_running(status);
+    let exited = |container: &Container| terminated(&container.status, facts);
+    // While a container waits for its restart, its end becomes the last state.
+    let (state, last) = match status.state() {
+        ContainerState::ContainerRunning => (
+            json!({"running": {"startedAt": format_time(status.started_at)}}),
+            None,
+        ),
+        ContainerState::ContainerExited => match waiting {
+            Some(waiting) => (describe(waiting), Some(exited(latest))),
+            None => (exited(latest), None),
+        },
+        _ => {
+            let default = || json!({"waiting": {"reason": "ContainerCreating"}});
+            (waiting.map_or_else(default, describe), None)
+        }
+    };
+    let before = observed.containers.iter().find(|other| {
+        other.status.id != status.id
+            && other
+                .status
+                .metadata
+                .as_ref()
+                .map(|metadata| &metadata.name)
+                == status.metadata.as_ref().map(|metadata| &metadata.name)
+            && other.status.state() == ContainerState::ContainerExited
+    });
+    let is_completed = is_init
+        && !is_sidecar(container)
+        && status.exit_code == 0
+        && status.state() == ContainerState::ContainerExited;
+    json!({
+        "name": name,
+        "image": container["image"],
+        "imageID": status.image_ref,
+        "containerID": format!("containerd://{}", status.id),
+        "ready": is_running && (!is_init || is_sidecar(container)) || is_completed,
+        "started": is_running,
+        "restartCount": attempt(status),
+        "state": state,
+        "lastState": last.or_else(|| before.map(exited)).unwrap_or_else(|| json!({})),
+    })
+}
+
+pub(super) fn attempt(status: &ContainerStatus) -> u32 {
+    status
+        .metadata
+        .as_ref()
+        .map_or(0, |metadata| metadata.attempt)
+}
+
+fn terminated(status: &ContainerStatus, facts: &Facts) -> Value {
+    let reason = match (status.reason.as_str(), status.exit_code) {
+        ("", 0) => "Completed",
+        ("", _) => "Error",
+        (reason, _) => reason,
+    };
+    let message = facts.messages.get(&status.id).unwrap_or(&status.message);
+    let mut end = json!({
+        "exitCode": status.exit_code,
+        "reason": reason,
+        "startedAt": format_time(status.started_at),
+        "finishedAt": format_time(status.finished_at),
+        "containerID": format!("containerd://{}", status.id),
+    });
+    if !message.is_empty() {
+        end["message"] = message.as_str().into();
+    }
+    json!({"terminated": end})
+}
+
+fn from_nanoseconds(time: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(time.into()).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn format_time(nanoseconds: i64) -> Value {
+    let time = from_nanoseconds(nanoseconds);
+    let time = time.replace_nanosecond(0).unwrap_or(time);
+    time.format(&Rfc3339).map_or(Value::Null, Value::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cri::v1::ContainerMetadata;
+    use super::*;
+
+    const SECOND: i64 = 1_000_000_000;
+
+    fn pod(policy: &str, init: &[Value], main: &[&str]) -> Value {
+        let main: Vec<_> = main
+            .iter()
+            .map(|name| json!({"name": name, "image": "a:1"}))
+            .collect();
+        json!({
+            "metadata": {"name": "web", "generation": 1},
+            "spec": {"restartPolicy": policy, "initContainers": init, "containers": main},
+        })
+    }
+
+    fn sandbox(id: &str, is_ready: bool) -> PodSandbox {
+        let state = if is_ready {
+            PodSandboxState::SandboxReady
+        } else {
+            PodSandboxState::SandboxNotready
+        };
+        PodSandbox {
+            id: id.to_owned(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A container in sandbox `1`. The exit code is missing while it runs.
+    fn container(name: &str, attempt: u32, exit_code: Option<i32>) -> Container {
+        let state = match exit_code {
+            Some(_) => ContainerState::ContainerExited,
+            None => ContainerState::ContainerRunning,
+        };
+        Container {
+            sandbox: "1".to_owned(),
+            status: ContainerStatus {
+                id: format!("{name}-{attempt}"),
+                metadata: Some(ContainerMetadata {
+                    name: name.to_owned(),
+                    attempt,
+                }),
+                state: state.into(),
+                started_at: SECOND,
+                finished_at: if exit_code.is_some() { 2 * SECOND } else { 0 },
+                exit_code: exit_code.unwrap_or(0),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn observed(containers: &[Container]) -> Observed {
+        Observed {
+            sandboxes: vec![sandbox("1", true)],
+            containers: containers.to_vec(),
+        }
+    }
+
+    fn steps(pod: &Value, observed: &Observed) -> Vec<String> {
+        next_steps(pod, observed)
+            .iter()
+            .map(|step| match step {
+                Step::CreateSandbox => "sandbox".to_owned(),
+                Step::Start(container) => text(container, &["name"]).to_owned(),
+                Step::Finish => "finish".to_owned(),
+            })
+            .collect()
+    }
+
+    fn describe(pod: &Value, observed: &Observed, waiting: &[(&str, &str)]) -> Value {
+        let waiting = waiting
+            .iter()
+            .map(|(name, reason)| ((*name).to_owned(), ((*reason).to_owned(), String::new())))
+            .collect();
+        let facts = Facts {
+            host_address: "192.168.1.5",
+            pod_address: "10.42.0.7",
+            waiting: &waiting,
+            messages: &HashMap::new(),
+        };
+        status(pod, observed, &facts)
+    }
+
+    #[test]
+    fn restarts_follow_the_policy() {
+        for (policy, exit_code, expected) in [
+            ("Always", 0, "a"),
+            ("Always", 1, "a"),
+            ("OnFailure", 0, "finish"),
+            ("OnFailure", 1, "a"),
+            ("Never", 0, "finish"),
+            ("Never", 1, "finish"),
+        ] {
+            let pod = pod(policy, &[], &["a"]);
+            let observed = observed(&[container("a", 0, Some(exit_code))]);
+            assert_eq!(steps(&pod, &observed), [expected], "{policy} {exit_code}");
+        }
+        let pod = pod("Never", &[], &["a", "b"]);
+        assert_eq!(steps(&pod, &Observed::default()), ["sandbox"]);
+        assert_eq!(steps(&pod, &observed(&[])), ["a", "b"]);
+        let partly = observed(&[container("a", 0, Some(1)), container("b", 0, None)]);
+        assert_eq!(steps(&pod, &partly), [""; 0]);
+    }
+
+    #[test]
+    fn init_containers_run_one_after_the_other() {
+        let init = [
+            json!({"name": "first"}),
+            json!({"name": "sidecar", "restartPolicy": "Always"}),
+            json!({"name": "second"}),
+        ];
+        let pod = pod("OnFailure", &init, &["a"]);
+        let (first, sidecar, second) = (
+            container("first", 0, Some(0)),
+            container("sidecar", 0, None),
+            container("second", 0, None),
+        );
+        assert_eq!(steps(&pod, &observed(&[])), ["first"]);
+        assert_eq!(
+            steps(&pod, &observed(&[container("first", 0, None)])),
+            [""; 0]
+        );
+        assert_eq!(
+            steps(&pod, &observed(&[container("first", 0, Some(1))])),
+            ["first"]
+        );
+        assert_eq!(
+            steps(&pod, &observed(std::slice::from_ref(&first))),
+            ["sidecar"]
+        );
+        assert_eq!(
+            steps(&pod, &observed(&[first.clone(), sidecar.clone()])),
+            ["second"]
+        );
+        let running = observed(&[first.clone(), sidecar.clone(), second]);
+        assert_eq!(steps(&pod, &running), [""; 0]);
+        let second = container("second", 0, Some(0));
+        let done = observed(&[first.clone(), sidecar, second.clone()]);
+        assert_eq!(steps(&pod, &done), ["a"]);
+        assert_eq!(describe(&pod, &done, &[])["phase"], "Pending");
+
+        // A sidecar restarts at any time. Other init containers do not.
+        let stopped = container("sidecar", 0, Some(0));
+        let main = container("a", 0, None);
+        assert_eq!(steps(&pod, &observed(&[stopped, main])), ["sidecar"]);
+    }
+
+    #[test]
+    fn a_failed_init_container_ends_the_pod() {
+        let pod = pod("Never", &[json!({"name": "first"})], &["a"]);
+        let failed = observed(&[container("first", 0, Some(1))]);
+        assert_eq!(steps(&pod, &failed), ["finish"]);
+        assert_eq!(describe(&pod, &failed, &[])["phase"], "Failed");
+        let stopped = Observed {
+            sandboxes: vec![sandbox("1", false)],
+            ..failed
+        };
+        assert_eq!(steps(&pod, &stopped), ["finish"]);
+    }
+
+    #[test]
+    fn a_lost_sandbox_is_replaced() {
+        let init = [json!({"name": "first"})];
+        let pod = pod("Always", &init, &["a"]);
+        let containers = [container("first", 0, Some(0)), container("a", 3, Some(255))];
+        let mut observed = observed(&containers);
+        observed.sandboxes = vec![sandbox("1", false)];
+        assert_eq!(steps(&pod, &observed), ["sandbox"]);
+        observed.sandboxes.insert(0, sandbox("2", true));
+        assert_eq!(steps(&pod, &observed), ["first"]);
+        let mut again = container("first", 1, Some(0));
+        again.sandbox = "2".to_owned();
+        observed.containers.insert(0, again);
+        assert_eq!(steps(&pod, &observed), ["a"]);
+    }
+
+    #[test]
+    fn finished_pods_do_not_start_again() {
+        let pod = pod("Never", &[], &["a"]);
+        let mut observed = observed(&[container("a", 0, Some(0))]);
+        observed.sandboxes = vec![sandbox("1", false)];
+        assert_eq!(steps(&pod, &observed), ["finish"]);
+        let status = describe(&pod, &observed, &[]);
+        assert_eq!(status["phase"], "Succeeded");
+        assert_eq!(status["containerStatuses"][0]["ready"], false);
+    }
+
+    #[test]
+    fn the_status_describes_running_and_crashing_containers() {
+        let pod = pod("Always", &[], &["a", "b"]);
+        let status = describe(
+            &pod,
+            &observed(&[container("a", 0, None)]),
+            &[("b", "ErrImagePull")],
+        );
+        assert_eq!(status["phase"], "Pending");
+        let reason = &status["containerStatuses"][1]["state"]["waiting"]["reason"];
+        assert_eq!(reason, "ErrImagePull");
+
+        let both = [container("a", 0, None), container("b", 0, None)];
+        let status = describe(&pod, &observed(&both), &[]);
+        assert_eq!(status["phase"], "Running");
+        let ready = |status: &Value| {
+            let conditions = status["conditions"].as_array().expect("conditions");
+            let ready = conditions
+                .iter()
+                .find(|condition| condition["type"] == "Ready");
+            ready.expect("condition")["status"].clone()
+        };
+        assert_eq!(ready(&status), "True");
+
+        let crashed = [
+            container("a", 0, None),
+            container("b", 2, Some(7)),
+            container("b", 1, Some(6)),
+        ];
+        let status = describe(&pod, &observed(&crashed), &[("b", "CrashLoopBackOff")]);
+        let b = &status["containerStatuses"][1];
+        assert_eq!(
+            (&status["phase"], ready(&status)),
+            (&json!("Running"), json!("False"))
+        );
+        assert_eq!(b["restartCount"], 2);
+        assert_eq!(b["state"]["waiting"]["reason"], "CrashLoopBackOff");
+        assert_eq!(b["lastState"]["terminated"]["exitCode"], 7);
+        assert_eq!(
+            b["lastState"]["terminated"]["finishedAt"],
+            "1970-01-01T00:00:02Z"
+        );
+    }
+
+    #[test]
+    fn delays_grow_until_a_container_is_healthy() {
+        let mut backoff = Backoff::default();
+        let mut exit = |seconds: i64| {
+            let mut status = container("a", 0, Some(1)).status;
+            status.finished_at = status.started_at + seconds * SECOND;
+            backoff.exit(&status);
+            let finished = from_nanoseconds(status.finished_at);
+            let next = backoff.waits_until(finished);
+            next.map_or(0, |next| (next - finished).whole_seconds())
+        };
+        let delays: Vec<_> = (0..8).map(|_| exit(1)).collect();
+        assert_eq!(delays, [0, 10, 20, 40, 80, 160, 300, 300]);
+        assert_eq!(exit(600), 0);
+        assert_eq!(exit(1), 10);
+    }
+}

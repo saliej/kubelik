@@ -1,6 +1,6 @@
 # Running Konex with systemd
 
-> **Current status:** the units run the API server, which does not manage any resources yet.
+> **Current status:** the system service runs Pods. The user service only provides the API so far.
 
 | Unit | Mode | Install path | Configuration |
 | --- | --- | --- | --- |
@@ -16,6 +16,9 @@ Both units expect the binary at `/usr/local/bin/knx` and:
   message in the journal;
 - restart on failure, up to five times in five minutes;
 - delegate their cgroup subtree, which the container runtime needs.
+
+Containers of the system service continue when it stops or restarts (`KillMode=process`), and the
+next start takes them over. To stop them as well, delete their Pods first.
 
 A user service stops when the user logs out unless lingering is enabled with
 `loginctl enable-linger`.

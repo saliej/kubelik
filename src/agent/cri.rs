@@ -1,0 +1,260 @@
+//! Client for the container runtime interface (CRI).
+
+use std::path::Path;
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::{Request, Status};
+use tower::service_fn;
+
+#[expect(clippy::all, clippy::pedantic, rustdoc::all, reason = "generated code")]
+pub(super) mod v1 {
+    tonic::include_proto!("runtime.v1");
+}
+
+use v1::image_service_client::ImageServiceClient;
+use v1::runtime_service_client::RuntimeServiceClient;
+
+/// Everything except pulling images and stopping containers should be fast.
+const TIMEOUT: Duration = Duration::from_secs(120);
+/// Statuses of many containers can be larger than the default limit of 4 MiB.
+const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct Client {
+    runtime: RuntimeServiceClient<Channel>,
+    images: ImageServiceClient<Channel>,
+}
+
+/// What exists in the runtime for one Pod.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Observed {
+    /// The newest one comes first.
+    pub(super) sandboxes: Vec<v1::PodSandbox>,
+    /// The newest one of each name comes first.
+    pub(super) containers: Vec<Container>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Container {
+    pub(super) sandbox: String,
+    pub(super) status: v1::ContainerStatus,
+}
+
+/// Labels with these names are also used by other tools, such as `crictl`.
+pub(super) const POD_UID: &str = "io.kubernetes.pod.uid";
+pub(super) const POD_NAME: &str = "io.kubernetes.pod.name";
+pub(super) const POD_NAMESPACE: &str = "io.kubernetes.pod.namespace";
+pub(super) const CONTAINER_NAME: &str = "io.kubernetes.container.name";
+
+fn with_timeout<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.set_timeout(TIMEOUT);
+    request
+}
+
+fn image_spec(image: &str) -> Option<v1::ImageSpec> {
+    Some(v1::ImageSpec {
+        image: image.to_owned(),
+        ..Default::default()
+    })
+}
+
+impl Client {
+    /// Prepare a connection. It is established with the first request, and again after a failure.
+    pub(super) fn new(socket: &Path) -> Self {
+        let socket = socket.to_owned();
+        // The address is required but not used.
+        let endpoint = Endpoint::from_static("http://localhost");
+        let channel = endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
+            let socket = socket.clone();
+            async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+        }));
+        Self {
+            runtime: RuntimeServiceClient::new(channel.clone())
+                .max_decoding_message_size(MAX_MESSAGE),
+            images: ImageServiceClient::new(channel).max_decoding_message_size(MAX_MESSAGE),
+        }
+    }
+
+    pub(super) async fn version(&self) -> Result<String, Status> {
+        let request = with_timeout(v1::VersionRequest::default());
+        let version = self.runtime.clone().version(request).await?.into_inner();
+        Ok(format!(
+            "{}://{}",
+            version.runtime_name, version.runtime_version
+        ))
+    }
+
+    /// The conditions that are not fulfilled, or nothing if the runtime is ready.
+    pub(super) async fn problems(&self) -> Result<Vec<String>, Status> {
+        let request = with_timeout(v1::StatusRequest::default());
+        let status = self.runtime.clone().status(request).await?.into_inner();
+        let conditions = status.status.unwrap_or_default().conditions;
+        Ok(conditions
+            .into_iter()
+            .filter(|condition| {
+                !condition.status
+                    && ["RuntimeReady", "NetworkReady"].contains(&condition.r#type.as_str())
+            })
+            .map(|condition| format!("{}: {}", condition.r#type, condition.message))
+            .collect())
+    }
+
+    /// All sandboxes, or those of one Pod. The newest one comes first.
+    pub(super) async fn sandboxes(&self, uid: Option<&str>) -> Result<Vec<v1::PodSandbox>, Status> {
+        let filter = uid.map(|uid| v1::PodSandboxFilter {
+            label_selector: [(POD_UID.to_owned(), uid.to_owned())].into(),
+            ..Default::default()
+        });
+        let request = with_timeout(v1::ListPodSandboxRequest { filter });
+        let response = self.runtime.clone().list_pod_sandbox(request).await?;
+        let mut items = response.into_inner().items;
+        items.sort_by_key(|sandbox| std::cmp::Reverse(sandbox.created_at));
+        Ok(items)
+    }
+
+    pub(super) async fn observe(&self, uid: &str) -> Result<Observed, Status> {
+        let sandboxes = self.sandboxes(Some(uid)).await?;
+        let filter = Some(v1::ContainerFilter {
+            label_selector: [(POD_UID.to_owned(), uid.to_owned())].into(),
+            ..Default::default()
+        });
+        let mut runtime = self.runtime.clone();
+        let request = with_timeout(v1::ListContainersRequest { filter });
+        let list = runtime.list_containers(request).await?.into_inner();
+        let mut containers = Vec::new();
+        for container in list.containers {
+            let request = with_timeout(v1::ContainerStatusRequest {
+                container_id: container.id,
+                verbose: false,
+            });
+            match runtime.container_status(request).await {
+                Ok(response) => {
+                    containers.extend(response.into_inner().status.map(|status| Container {
+                        sandbox: container.pod_sandbox_id,
+                        status,
+                    }))
+                }
+                // Removed in the meantime.
+                Err(status) if status.code() == tonic::Code::NotFound => {}
+                Err(status) => return Err(status),
+            }
+        }
+        containers.sort_by_key(|container| std::cmp::Reverse(container.status.created_at));
+        Ok(Observed {
+            sandboxes,
+            containers,
+        })
+    }
+
+    pub(super) async fn run_sandbox(&self, config: v1::PodSandboxConfig) -> Result<String, Status> {
+        let request = with_timeout(v1::RunPodSandboxRequest {
+            config: Some(config),
+            runtime_handler: String::new(),
+        });
+        let response = self.runtime.clone().run_pod_sandbox(request).await?;
+        Ok(response.into_inner().pod_sandbox_id)
+    }
+
+    /// The address of a sandbox. Empty if it uses the network of the host.
+    pub(super) async fn sandbox_address(&self, id: &str) -> Result<String, Status> {
+        let request = with_timeout(v1::PodSandboxStatusRequest {
+            pod_sandbox_id: id.to_owned(),
+            verbose: false,
+        });
+        let response = self.runtime.clone().pod_sandbox_status(request).await?;
+        let status = response.into_inner().status.unwrap_or_default();
+        Ok(status.network.unwrap_or_default().ip)
+    }
+
+    pub(super) async fn stop_sandbox(&self, id: &str) -> Result<(), Status> {
+        let request = with_timeout(v1::StopPodSandboxRequest {
+            pod_sandbox_id: id.to_owned(),
+        });
+        ignore_missing(self.runtime.clone().stop_pod_sandbox(request).await)
+    }
+
+    /// Remove a stopped sandbox and its containers.
+    pub(super) async fn remove_sandbox(&self, id: &str) -> Result<(), Status> {
+        let request = with_timeout(v1::RemovePodSandboxRequest {
+            pod_sandbox_id: id.to_owned(),
+        });
+        ignore_missing(self.runtime.clone().remove_pod_sandbox(request).await)
+    }
+
+    pub(super) async fn create_container(
+        &self,
+        sandbox: &str,
+        config: v1::ContainerConfig,
+        sandbox_config: v1::PodSandboxConfig,
+    ) -> Result<String, Status> {
+        let request = with_timeout(v1::CreateContainerRequest {
+            pod_sandbox_id: sandbox.to_owned(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config),
+        });
+        let response = self.runtime.clone().create_container(request).await?;
+        Ok(response.into_inner().container_id)
+    }
+
+    pub(super) async fn start_container(&self, id: &str) -> Result<(), Status> {
+        let request = with_timeout(v1::StartContainerRequest {
+            container_id: id.to_owned(),
+        });
+        self.runtime.clone().start_container(request).await?;
+        Ok(())
+    }
+
+    /// Ask a container to stop, and kill it after `seconds`.
+    pub(super) async fn stop_container(&self, id: &str, seconds: i64) -> Result<(), Status> {
+        let request = Request::new(v1::StopContainerRequest {
+            container_id: id.to_owned(),
+            timeout: seconds,
+        });
+        ignore_missing(self.runtime.clone().stop_container(request).await)
+    }
+
+    pub(super) async fn remove_container(&self, id: &str) -> Result<(), Status> {
+        let request = with_timeout(v1::RemoveContainerRequest {
+            container_id: id.to_owned(),
+        });
+        ignore_missing(self.runtime.clone().remove_container(request).await)
+    }
+
+    pub(super) async fn image(&self, image: &str) -> Result<Option<v1::Image>, Status> {
+        let request = with_timeout(v1::ImageStatusRequest {
+            image: image_spec(image),
+            verbose: false,
+        });
+        let response = self.images.clone().image_status(request).await?;
+        Ok(response.into_inner().image)
+    }
+
+    /// Download an image. This can take a long time.
+    pub(super) async fn pull(&self, image: &str) -> Result<(), Status> {
+        let request = Request::new(v1::PullImageRequest {
+            image: image_spec(image),
+            ..Default::default()
+        });
+        self.images.clone().pull_image(request).await?;
+        Ok(())
+    }
+
+    pub(super) async fn events(
+        &self,
+    ) -> Result<tonic::Streaming<v1::ContainerEventResponse>, Status> {
+        let request = Request::new(v1::GetEventsRequest {});
+        let response = self.runtime.clone().get_container_events(request).await?;
+        Ok(response.into_inner())
+    }
+}
+
+fn ignore_missing<T>(result: Result<T, Status>) -> Result<(), Status> {
+    match result {
+        Err(status) if status.code() != tonic::Code::NotFound => Err(status),
+        _ => Ok(()),
+    }
+}

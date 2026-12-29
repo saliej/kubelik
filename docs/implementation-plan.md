@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 14 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 21 API, 14 controller,
+- 32 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 21 API, 14 controller,
   and 15 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -25,8 +25,9 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - API resources Namespace, Node, Pod, Event, Deployment, ReplicaSet, and Lease: reads, writes,
   patches, watches, validation, defaults, and tables for `kubectl` (ADR 0009).
 - Garbage collection, ReplicaSet and Deployment controllers, and a scheduler (ADR 0010).
+- Bundled container runtime (ADR 0011), and an agent that runs Pods in rootful mode (ADR 0012).
 
-**Not yet implemented:** the other API resources and controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
+**Not yet implemented:** the other API resources and controllers, rootless Pods, Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden. The schedule must be re-baselined after Phase 1.
 
@@ -73,8 +74,10 @@ konex/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── config.example.json
+├── proto/                      # CRI definition
 ├── src/
 │   ├── bin/knx.rs              # knx entry point
+│   ├── agent/                  # node agent: containerd, Pods, node status
 │   ├── api/                    # API objects: validation, defaults, patches, selectors, tables
 │   ├── cli.rs                  # CLI parsing and config commands
 │   ├── config/
@@ -95,7 +98,7 @@ konex/
 │   ├── cli_config.rs           # compiled-binary CLI behavior
 │   ├── config_resolution.rs    # resolution contract tests
 │   └── vm/                     # VM harness for release archives
-├── scripts/build-release.sh    # static release archives and checksums
+├── scripts/                    # release archives, container runtime, and test images
 ├── packaging/systemd/          # system and user units
 ├── docs/
 │   ├── implementation-plan.md
@@ -111,7 +114,7 @@ konex/
 └── .github/workflows/          # ci, release-build, vm
 ```
 
-Planned modules under `src/` as phases land: `agent/`, `net/`, `storage/`, `addons/`, `lifecycle/`, `diagnostics/`.
+Planned modules under `src/` as phases land: `net/`, `storage/`, `addons/`, `lifecycle/`, `diagnostics/`.
 The crate can be split into a Cargo workspace (`crates/*`) when build times or boundaries
 justify it.
 
@@ -160,8 +163,8 @@ release binary reports its version from a clean VM.
   rootless `$XDG_DATA_HOME/konex` (or `$HOME/.local/share/konex`), rootful `/var/lib/konex`.
 - Done: SQLite resource store with resource versions, watch fan-out, integrity check, snapshot and
   restore primitives (these are used by later phases).
-- API server subset: discovery, Nodes, Namespaces, Pods; kubeconfig authentication.
-- Minimal scheduler and pod controller; agent with containerd CRI (create/start/stop sandbox).
+- Done: API server subset, scheduler, and controllers (ADRs 0008 to 0010).
+- Agent with containerd: done for rootful mode (ADR 0012), rootless mode remains.
 - `knx server` and `knx agent`; install/uninstall scripts and systemd unit.
 - Record baseline startup time and idle memory.
 - VM harness covering rootless and rootful installs.

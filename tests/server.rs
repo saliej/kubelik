@@ -383,7 +383,10 @@ fn signals_stop_the_server_cleanly_and_state_survives() {
         assert_eq!(server.next_state(), "STOPPING=1");
         let (code, log) = server.wait();
         assert_eq!(code, Some(0), "{log}");
-        assert!(log.contains("stopped") && !log.contains("WARN"), "{log}");
+        assert!(log.contains("stopped"), "{log}");
+        let is_expected = |line: &&str| line.contains("pods do not run yet in rootless mode");
+        let mut warnings = log.lines().filter(|line| line.contains("WARN"));
+        assert!(warnings.all(|line| is_expected(&line)), "{log}");
 
         let contents = fs::read_to_string(&kubeconfig).expect("read kubeconfig");
         assert!(contents.contains(&format!("https://{}:{PORT}", setup.address)));

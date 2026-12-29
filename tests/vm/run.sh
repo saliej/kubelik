@@ -22,6 +22,11 @@ kubectl="kubectl-1.37.4"
 kubectl_url=https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
 kubectl_sha256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 
+# The image that the test pods run.
+busybox="busybox-1.36.1-1.tar"
+busybox_image=e2e-test-images/busybox:1.36.1-1
+busybox_digest=sha256:caec39cad3b12c26600baf6e67ba811ac15d28a9288d0ccdfffb4b318992c3bb
+
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
 if [ ! -f "$archive" ]; then
@@ -40,6 +45,11 @@ download() {
 }
 download "$image" "$image_url"
 download "$kubectl" "$kubectl_url"
+if [ ! -f "$work/images/$busybox" ]; then
+    echo "Downloading $busybox"
+    scripts/fetch-image.sh "$busybox_image" "$busybox_digest" "$work/images/$busybox.part"
+    mv "$work/images/$busybox.part" "$work/images/$busybox"
+fi
 echo "$kubectl_sha256  $work/images/$kubectl" | sha256sum --check --quiet
 echo "$image_sha512  $work/images/$image" | sha512sum --check --quiet
 
@@ -51,6 +61,7 @@ seed=$run/seed
 mkdir "$seed"
 cp "$archive" "$seed/knx.tar.gz"
 cp "$work/images/$kubectl" "$seed/kubectl"
+cp "$work/images/$busybox" "$seed/busybox.tar"
 cp tests/vm/guest.sh "$seed/guest.sh"
 cp packaging/systemd/system/konex.service "$seed/system.service"
 cp packaging/systemd/user/konex.service "$seed/user.service"
@@ -79,7 +90,7 @@ genisoimage -quiet -output seed.iso -volid cidata -joliet -rational-rock seed
 # The image stays read-only: snapshot=on sends writes to a temporary file in TMPDIR.
 # restrict=on gives the guest a network link without access to the host or the internet.
 TMPDIR=$1 exec timeout "$3" qemu-system-x86_64 \
-    -accel kvm -accel tcg -cpu max -smp 2 -m 1024 \
+    -accel kvm -accel tcg -cpu max -smp 2 -m 2048 \
     -drive "file=$2,format=qcow2,if=virtio,snapshot=on" \
     -drive file=seed.iso,format=raw,if=virtio,readonly=on \
     -nic user,model=virtio-net-pci,restrict=on \

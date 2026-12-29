@@ -131,7 +131,7 @@ fn system_namespaces_exist_and_survive_restarts() {
     let fixture = Fixture::new();
     assert_eq!(
         fixture.names(&namespaces(), "", ""),
-        ["default", "kube-system"]
+        ["default", "kube-node-lease", "kube-system"]
     );
     let before = fixture.registry.get(&namespaces(), "default").expect("get");
     assert_eq!(before["status"]["phase"], "Active");

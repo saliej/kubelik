@@ -1,0 +1,910 @@
+//! Translates Pods for the container runtime.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{PermissionsExt, chown};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::cri::v1::{self, NamespaceMode, Protocol};
+use super::cri::{CONTAINER_NAME, POD_NAME, POD_NAMESPACE, POD_UID};
+use crate::api::document::{at, items, name, text};
+use crate::api::quantity;
+
+/// Paths that show information about the host.
+const MASKED_PATHS: [&str; 11] = [
+    "/proc/asound",
+    "/proc/acpi",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+];
+const READONLY_PATHS: [&str; 5] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+const CPU_PERIOD: f64 = 100_000.0;
+
+/// What the translation needs to know besides the Pod.
+pub(super) struct Context<'a> {
+    pub(super) pod: &'a Value,
+    /// Files of this Pod: logs, volumes, and `/etc/hosts`.
+    pub(super) directory: PathBuf,
+    pub(super) host_address: String,
+    /// Empty until the sandbox exists.
+    pub(super) pod_address: String,
+    pub(super) systemd: bool,
+    /// The contents of `resolv.conf` on the host.
+    pub(super) resolver: String,
+}
+
+pub(super) fn uid(pod: &Value) -> &str {
+    text(pod, &["metadata", "uid"])
+}
+
+pub(super) fn uses_host_network(pod: &Value) -> bool {
+    at(pod, &["spec", "hostNetwork"]) == true
+}
+
+/// Features that the agent ignores. Users have to know about them.
+pub(super) fn unsupported(pod: &Value) -> Vec<&'static str> {
+    let spec = at(pod, &["spec"]);
+    let containers = || {
+        ["initContainers", "containers"]
+            .into_iter()
+            .flat_map(|list| items(&spec[list]))
+    };
+    let mut features = Vec::new();
+    for (key, name) in [
+        ("livenessProbe", "liveness probes"),
+        ("readinessProbe", "readiness probes"),
+        ("startupProbe", "startup probes"),
+        ("lifecycle", "lifecycle hooks"),
+    ] {
+        if containers().any(|container| !container[key].is_null()) {
+            features.push(name);
+        }
+    }
+    if !items(&spec["imagePullSecrets"]).is_empty() {
+        features.push("image pull secrets");
+    }
+    if !spec["activeDeadlineSeconds"].is_null() {
+        features.push("active deadlines");
+    }
+    features
+}
+
+pub(super) fn sandbox(context: &Context, attempt: u32) -> v1::PodSandboxConfig {
+    let pod = context.pod;
+    let spec = at(pod, &["spec"]);
+    let namespace = text(pod, &["metadata", "namespace"]);
+    let hostname = match text(spec, &["hostname"]) {
+        "" => name(pod),
+        hostname => hostname,
+    };
+    // Linux allows 64 characters, Kubernetes 63.
+    let hostname: String = hostname.chars().take(63).collect();
+    let hostname = hostname.trim_end_matches(['-', '.']).to_owned();
+    let security = &spec["securityContext"];
+    let ports = items(&spec["containers"])
+        .iter()
+        .flat_map(|container| items(&container["ports"]))
+        .filter(|port| port["hostPort"].as_i64().is_some_and(|port| port > 0))
+        .map(|port| v1::PortMapping {
+            protocol: match text(port, &["protocol"]) {
+                "UDP" => Protocol::Udp,
+                "SCTP" => Protocol::Sctp,
+                _ => Protocol::Tcp,
+            }
+            .into(),
+            container_port: small(&port["containerPort"]),
+            host_port: small(&port["hostPort"]),
+            host_ip: text(port, &["hostIP"]).to_owned(),
+        });
+    let sysctls = items(&security["sysctls"]).iter();
+    v1::PodSandboxConfig {
+        metadata: Some(v1::PodSandboxMetadata {
+            name: name(pod).to_owned(),
+            uid: uid(pod).to_owned(),
+            namespace: namespace.to_owned(),
+            attempt,
+        }),
+        // The host has its own name.
+        hostname: if uses_host_network(pod) {
+            String::new()
+        } else {
+            hostname
+        },
+        log_directory: context.directory.join("logs").display().to_string(),
+        dns_config: Some(dns(context)),
+        port_mappings: if uses_host_network(pod) {
+            Vec::new()
+        } else {
+            ports.collect()
+        },
+        labels: labels(pod, None),
+        linux: Some(v1::LinuxPodSandboxConfig {
+            cgroup_parent: cgroup(pod, context.systemd),
+            security_context: Some(v1::LinuxSandboxSecurityContext {
+                namespace_options: Some(namespaces(pod)),
+                run_as_user: number(&security["runAsUser"]),
+                run_as_group: number(&security["runAsGroup"]),
+                supplemental_groups: groups(pod),
+                privileged: items(&spec["containers"])
+                    .iter()
+                    .any(|container| at(container, &["securityContext", "privileged"]) == true),
+                seccomp: Some(seccomp(&security["seccompProfile"])),
+                ..Default::default()
+            }),
+            sysctls: sysctls
+                .map(|entry| {
+                    let get = |key: &str| text(entry, &[key]).to_owned();
+                    (get("name"), get("value"))
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn small(value: &Value) -> i32 {
+    value
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(0)
+}
+
+fn number(value: &Value) -> Option<v1::Int64Value> {
+    value.as_i64().map(|value| v1::Int64Value { value })
+}
+
+fn labels(pod: &Value, container: Option<&str>) -> HashMap<String, String> {
+    let own = [
+        (POD_UID, Some(uid(pod))),
+        (POD_NAME, Some(name(pod))),
+        (POD_NAMESPACE, Some(text(pod, &["metadata", "namespace"]))),
+        (CONTAINER_NAME, container),
+    ];
+    own.into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+        .collect()
+}
+
+fn namespaces(pod: &Value) -> v1::NamespaceOption {
+    let spec = at(pod, &["spec"]);
+    let mode = |key: &str| {
+        if spec[key] == true {
+            NamespaceMode::Node
+        } else {
+            NamespaceMode::Pod
+        }
+    };
+    let pid = match mode("hostPID") {
+        NamespaceMode::Pod if spec["shareProcessNamespace"] != true => NamespaceMode::Container,
+        mode => mode,
+    };
+    v1::NamespaceOption {
+        network: mode("hostNetwork").into(),
+        pid: pid.into(),
+        ipc: mode("hostIPC").into(),
+        ..Default::default()
+    }
+}
+
+fn groups(pod: &Value) -> Vec<i64> {
+    let security = at(pod, &["spec", "securityContext"]);
+    let groups = items(&security["supplementalGroups"]).iter();
+    groups
+        .chain([&security["fsGroup"]])
+        .filter_map(Value::as_i64)
+        .collect()
+}
+
+/// Use the restricted default unless the Pod asks for something else.
+fn seccomp(profile: &Value) -> v1::SecurityProfile {
+    use v1::security_profile::ProfileType;
+    let kind = match text(profile, &["type"]) {
+        "Unconfined" => ProfileType::Unconfined,
+        "Localhost" => ProfileType::Localhost,
+        _ => ProfileType::RuntimeDefault,
+    };
+    v1::SecurityProfile {
+        profile_type: kind.into(),
+        localhost_ref: text(profile, &["localhostProfile"]).to_owned(),
+    }
+}
+
+/// The control group of a Pod. The names are those of upstream Kubernetes.
+fn cgroup(pod: &Value, systemd: bool) -> String {
+    let class = match text(pod, &["status", "qosClass"]) {
+        "Burstable" => "burstable",
+        "BestEffort" => "besteffort",
+        _ => "",
+    };
+    cgroup_of(uid(pod), class, systemd)
+}
+
+/// All control groups that a Pod with this UID can have. Its class is part of the name.
+pub(super) fn cgroups(uid: &str, systemd: bool) -> [String; 3] {
+    ["", "burstable", "besteffort"].map(|class| cgroup_of(uid, class, systemd))
+}
+
+fn cgroup_of(uid: &str, class: &str, systemd: bool) -> String {
+    let separator = match (class, systemd) {
+        ("", _) => "",
+        (_, true) => "-",
+        (_, false) => "/",
+    };
+    if systemd {
+        // A dash separates levels in the names of slices.
+        let uid = uid.replace('-', "_");
+        format!("kubepods{separator}{class}-pod{uid}.slice")
+    } else {
+        format!("/kubepods{separator}{class}/pod{uid}")
+    }
+}
+
+fn dns(context: &Context) -> v1::DnsConfig {
+    let spec = at(context.pod, &["spec"]);
+    let mut config = v1::DnsConfig::default();
+    // There is no DNS server in the cluster yet, so that all policies use the one of the host.
+    if text(spec, &["dnsPolicy"]) != "None" {
+        for line in context.resolver.lines() {
+            let mut words = line.split_whitespace().map(str::to_owned);
+            match words.next().as_deref() {
+                Some("nameserver") => config.servers.extend(words.next()),
+                Some("search") => config.searches = words.collect(),
+                Some("options") => config.options.extend(words),
+                _ => {}
+            }
+        }
+    }
+    let own = &spec["dnsConfig"];
+    let texts = |key: &str| {
+        let texts = items(&own[key]).iter().filter_map(Value::as_str);
+        texts.map(str::to_owned).collect::<Vec<_>>()
+    };
+    config.servers.extend(texts("nameservers"));
+    config.searches.extend(texts("searches"));
+    for option in items(&own["options"]) {
+        let name = text(option, &["name"]);
+        config.options.push(match option["value"].as_str() {
+            Some(value) => format!("{name}:{value}"),
+            None => name.to_owned(),
+        });
+    }
+    // Files with more servers are ignored by common resolvers.
+    config.servers.truncate(3);
+    config
+}
+
+/// Read the name servers of the host. The local ones of systemd are not reachable from Pods.
+pub(super) fn host_resolver() -> String {
+    let read = |path| fs::read_to_string(path).unwrap_or_default();
+    let contents = read("/etc/resolv.conf");
+    let is_local = contents.lines().any(|line| {
+        let address = line.strip_prefix("nameserver").map(str::trim);
+        address.is_some_and(|address| address.starts_with("127."))
+    });
+    let upstream = read("/run/systemd/resolve/resolv.conf");
+    if is_local && !upstream.is_empty() {
+        upstream
+    } else {
+        contents
+    }
+}
+
+/// Describe a container. The error explains why the Pod cannot work as it is.
+pub(super) fn container(
+    context: &Context,
+    container: &Value,
+    attempt: u32,
+    image: &v1::Image,
+) -> Result<v1::ContainerConfig, String> {
+    let pod = context.pod;
+    let container_name = text(container, &["name"]);
+    let variables = environment(context, container)?;
+    let expand = |key: &str| -> Vec<String> {
+        let values = items(&container[key]).iter().filter_map(Value::as_str);
+        values.map(|value| expand(value, &variables)).collect()
+    };
+    Ok(v1::ContainerConfig {
+        metadata: Some(v1::ContainerMetadata {
+            name: container_name.to_owned(),
+            attempt,
+        }),
+        image: Some(v1::ImageSpec {
+            image: image.id.clone(),
+            user_specified_image: text(container, &["image"]).to_owned(),
+            ..Default::default()
+        }),
+        command: expand("command"),
+        args: expand("args"),
+        working_dir: text(container, &["workingDir"]).to_owned(),
+        envs: variables
+            .iter()
+            .map(|(key, value)| v1::KeyValue {
+                key: key.clone(),
+                value: value.clone().into(),
+            })
+            .collect(),
+        mounts: mounts(context, container)?,
+        labels: labels(pod, Some(container_name)),
+        log_path: log_path(container_name, attempt),
+        stdin: container["stdin"] == true,
+        stdin_once: container["stdinOnce"] == true,
+        tty: container["tty"] == true,
+        linux: Some(v1::LinuxContainerConfig {
+            resources: Some(resources(pod, container)),
+            security_context: Some(security(pod, container, image)?),
+        }),
+        ..Default::default()
+    })
+}
+
+fn log_path(container: &str, attempt: u32) -> String {
+    format!("{container}/{attempt}.log")
+}
+
+fn security(
+    pod: &Value,
+    container: &Value,
+    image: &v1::Image,
+) -> Result<v1::LinuxContainerSecurityContext, String> {
+    let own = &container["securityContext"];
+    let shared = at(pod, &["spec", "securityContext"]);
+    let get = |key: &str| {
+        if own[key].is_null() {
+            &shared[key]
+        } else {
+            &own[key]
+        }
+    };
+    let user = number(get("runAsUser"));
+    if get("runAsNonRoot") == true {
+        let image_user = image.uid.as_ref().map(|user| user.value);
+        match user.as_ref().map(|user| user.value).or(image_user) {
+            Some(0) => return Err("container has runAsNonRoot and image will run as root".into()),
+            None if !image.username.is_empty() && image.username != "root" => {
+                return Err(format!(
+                    "container has runAsNonRoot and image has non-numeric user ({}), cannot verify \
+                     user is non-root",
+                    image.username
+                ));
+            }
+            None => return Err("container has runAsNonRoot and image will run as root".into()),
+            Some(_) => {}
+        }
+    }
+    let privileged = own["privileged"] == true;
+    let capabilities = |key: &str| {
+        let names = items(at(own, &["capabilities", key])).iter();
+        names.filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    let hide = |paths: &[&str]| {
+        if privileged || text(own, &["procMount"]) == "Unmasked" {
+            Vec::new()
+        } else {
+            paths.iter().map(|path| (*path).to_owned()).collect()
+        }
+    };
+    Ok(v1::LinuxContainerSecurityContext {
+        capabilities: Some(v1::Capability {
+            add_capabilities: capabilities("add"),
+            drop_capabilities: capabilities("drop"),
+            ..Default::default()
+        }),
+        privileged,
+        namespace_options: Some(namespaces(pod)),
+        run_as_user: user,
+        run_as_group: number(get("runAsGroup")),
+        readonly_rootfs: own["readOnlyRootFilesystem"] == true,
+        supplemental_groups: groups(pod),
+        no_new_privs: own["allowPrivilegeEscalation"] == false,
+        masked_paths: hide(&MASKED_PATHS),
+        readonly_paths: hide(&READONLY_PATHS),
+        seccomp: Some(seccomp(get("seccompProfile"))),
+        ..Default::default()
+    })
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "the values are limited")]
+fn resources(pod: &Value, container: &Value) -> v1::LinuxContainerResources {
+    let amount = |kind: &str, resource: &str| {
+        quantity(at(container, &["resources", kind, resource])).unwrap_or(0.0)
+    };
+    let limit = amount("limits", "cpu");
+    let memory = amount("limits", "memory");
+    let requested = amount("requests", "memory");
+    let shares = (amount("requests", "cpu") * 1024.0).clamp(2.0, 262_144.0);
+    v1::LinuxContainerResources {
+        cpu_period: if limit > 0.0 { CPU_PERIOD as i64 } else { 0 },
+        // The kernel does not accept less than one millisecond.
+        cpu_quota: if limit > 0.0 {
+            (limit * CPU_PERIOD).max(1000.0) as i64
+        } else {
+            0
+        },
+        cpu_shares: shares as i64,
+        memory_limit_in_bytes: memory as i64,
+        // Containers must not use swap beyond their limit.
+        memory_swap_limit_in_bytes: memory as i64,
+        oom_score_adj: match text(pod, &["status", "qosClass"]) {
+            "Guaranteed" => -997,
+            "BestEffort" => 1000,
+            // Containers that request more memory are killed later.
+            _ => (1000.0 - 1000.0 * requested / total_memory()).clamp(3.0, 999.0) as i64,
+        },
+        ..Default::default()
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "an estimate is enough")]
+fn total_memory() -> f64 {
+    let info = rustix::system::sysinfo();
+    (info.totalram as f64 * f64::from(info.mem_unit)).max(1.0)
+}
+
+/// Evaluate the environment variables. Later ones can refer to earlier ones.
+fn environment(context: &Context, container: &Value) -> Result<Vec<(String, String)>, String> {
+    let mut variables: Vec<(String, String)> = Vec::new();
+    for source in items(&container["envFrom"]) {
+        let is_optional = ["configMapRef", "secretRef"]
+            .iter()
+            .any(|kind| at(source, &[kind, "optional"]) == true);
+        if !is_optional {
+            return Err("envFrom needs ConfigMaps or Secrets, which are not supported yet".into());
+        }
+    }
+    for entry in items(&container["env"]) {
+        let name = text(entry, &["name"]);
+        let source = &entry["valueFrom"];
+        let value = if source.is_null() {
+            expand(text(entry, &["value"]), &variables)
+        } else if !source["fieldRef"].is_null() {
+            field(context, text(source, &["fieldRef", "fieldPath"]))
+                .ok_or_else(|| format!("environment variable {name}: unsupported fieldRef"))?
+        } else if !source["resourceFieldRef"].is_null() {
+            resource_field(context.pod, container, &source["resourceFieldRef"]).ok_or_else(
+                || format!("environment variable {name}: unsupported resourceFieldRef"),
+            )?
+        } else if ["configMapKeyRef", "secretKeyRef"]
+            .iter()
+            .any(|kind| at(source, &[kind, "optional"]) == true)
+        {
+            continue;
+        } else {
+            return Err(format!(
+                "environment variable {name} needs a ConfigMap or Secret, which are not supported yet"
+            ));
+        };
+        variables.retain(|(existing, _)| existing != name);
+        variables.push((name.to_owned(), value));
+    }
+    Ok(variables)
+}
+
+fn field(context: &Context, path: &str) -> Option<String> {
+    let pod = context.pod;
+    if let Some((parent, rest)) = path.split_once("['") {
+        let key = rest.strip_suffix("']")?;
+        let parent = parent.strip_prefix("metadata.")?;
+        return ["labels", "annotations"]
+            .contains(&parent)
+            .then(|| text(pod, &["metadata", parent, key]).to_owned());
+    }
+    Some(match path {
+        "metadata.name" | "metadata.namespace" | "metadata.uid" | "spec.nodeName" => {
+            let keys: Vec<_> = path.split('.').collect();
+            text(pod, &keys).to_owned()
+        }
+        "spec.serviceAccountName" => match text(pod, &["spec", "serviceAccountName"]) {
+            "" => "default".to_owned(),
+            name => name.to_owned(),
+        },
+        "status.hostIP" | "status.hostIPs" => context.host_address.clone(),
+        "status.podIP" | "status.podIPs" => context.pod_address.clone(),
+        _ => return None,
+    })
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "the values are limited")]
+fn resource_field(pod: &Value, container: &Value, reference: &Value) -> Option<String> {
+    let container = match text(reference, &["containerName"]) {
+        "" => container,
+        name => items(at(pod, &["spec", "containers"]))
+            .iter()
+            .find(|container| container["name"] == name)?,
+    };
+    let (kind, resource) = text(reference, &["resource"]).split_once('.')?;
+    let amount = quantity(at(container, &["resources", kind, resource]))?;
+    let divisor = quantity(&reference["divisor"]).filter(|divisor| *divisor > 0.0);
+    Some(((amount / divisor.unwrap_or(1.0)).ceil() as i64).to_string())
+}
+
+/// Replace `$(NAME)` with the value of a variable. `$$` stands for a dollar sign, and unknown names
+/// stay as they are.
+fn expand(input: &str, variables: &[(String, String)]) -> String {
+    let mut output = String::new();
+    let mut rest = input;
+    while let Some(position) = rest.find('$') {
+        output.push_str(&rest[..position]);
+        rest = &rest[position + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            output.push('$');
+            rest = after;
+        } else if let Some((name, after)) =
+            rest.strip_prefix('(').and_then(|rest| rest.split_once(')'))
+        {
+            match variables.iter().find(|(key, _)| key == name) {
+                Some((_, value)) => output.push_str(value),
+                None => output.push_str(&format!("$({name})")),
+            }
+            rest = after;
+        } else {
+            output.push('$');
+        }
+    }
+    output + rest
+}
+
+fn volume_directory(context: &Context, name: &str) -> PathBuf {
+    context.directory.join("volumes").join(name)
+}
+
+fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String> {
+    let name = text(container, &["name"]);
+    let mount = |container_path: &str, host_path: PathBuf| v1::Mount {
+        container_path: container_path.to_owned(),
+        host_path: host_path.display().to_string(),
+        ..Default::default()
+    };
+    let mut mounts = Vec::new();
+    for entry in items(&container["volumeMounts"]) {
+        let volume = items(at(context.pod, &["spec", "volumes"]))
+            .iter()
+            .find(|volume| volume["name"] == entry["name"])
+            .ok_or("a volume is missing")?;
+        let mut path = match volume["hostPath"]["path"].as_str() {
+            Some(path) => PathBuf::from(path),
+            None => volume_directory(context, text(entry, &["name"])),
+        };
+        let sub_path = text(entry, &["subPath"]);
+        if !sub_path.is_empty() || !text(entry, &["subPathExpr"]).is_empty() {
+            // A container could replace a part of the path with a link to files of the host.
+            return Err("volume mounts with subPath are not supported yet".into());
+        }
+        if path.as_os_str().is_empty() {
+            path = PathBuf::from("/");
+        }
+        mounts.push(v1::Mount {
+            readonly: entry["readOnly"] == true,
+            propagation: match text(entry, &["mountPropagation"]) {
+                "HostToContainer" => v1::MountPropagation::PropagationHostToContainer,
+                "Bidirectional" => v1::MountPropagation::PropagationBidirectional,
+                _ => v1::MountPropagation::PropagationPrivate,
+            }
+            .into(),
+            ..mount(text(entry, &["mountPath"]), path)
+        });
+    }
+    let has_mount = |path: &str| {
+        let mut entries = items(&container["volumeMounts"]).iter();
+        entries.any(|entry| entry["mountPath"] == path)
+    };
+    if !has_mount("/etc/hosts") {
+        mounts.push(mount("/etc/hosts", context.directory.join("hosts")));
+    }
+    let message = text(container, &["terminationMessagePath"]);
+    if !message.is_empty() {
+        mounts.push(mount(message, message_file(&context.directory, name)));
+    }
+    Ok(mounts)
+}
+
+/// The file where a container can explain its end.
+pub(super) fn message_file(directory: &Path, container: &str) -> PathBuf {
+    directory.join("messages").join(container)
+}
+
+/// Create the files and directories that the Pod needs on the host.
+pub(super) fn prepare(context: &Context) -> io::Result<()> {
+    let pod = context.pod;
+    for directory in ["logs", "volumes", "messages"] {
+        fs::create_dir_all(context.directory.join(directory))?;
+    }
+    for volume in items(at(pod, &["spec", "volumes"])) {
+        prepare_volume(context, volume)
+            .map_err(|error| io::Error::other(format!("volume {}: {error}", volume["name"])))?;
+    }
+    fs::write(context.directory.join("hosts"), hosts(context))
+}
+
+fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
+    if let Some(path) = volume["hostPath"]["path"].as_str() {
+        return prepare_host_path(Path::new(path), text(volume, &["hostPath", "type"]));
+    }
+    let empty = &volume["emptyDir"];
+    if empty.is_null() {
+        return Err(io::Error::other("this volume type is not supported yet"));
+    }
+    if !text(empty, &["medium"]).is_empty() {
+        return Err(io::Error::other(
+            "emptyDir with a medium is not supported yet",
+        ));
+    }
+    let path = volume_directory(context, text(volume, &["name"]));
+    // A restarted agent must not change the permissions that containers have set.
+    if !path.exists() {
+        fs::create_dir(&path)?;
+        let group = at(context.pod, &["spec", "securityContext", "fsGroup"]).as_i64();
+        let group = group.and_then(|group| u32::try_from(group).ok());
+        chown(&path, None, group)?;
+        let mode = if group.is_some() { 0o2777 } else { 0o777 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+fn prepare_host_path(path: &Path, kind: &str) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match kind {
+        "DirectoryOrCreate" => return fs::create_dir_all(path),
+        "FileOrCreate" if !path.exists() => return fs::write(path, ""),
+        "" => return Ok(()),
+        _ => {}
+    }
+    let file_type = fs::metadata(path)?.file_type();
+    let is_right = match kind {
+        "Directory" => file_type.is_dir(),
+        "File" | "FileOrCreate" => file_type.is_file(),
+        "Socket" => file_type.is_socket(),
+        "CharDevice" => file_type.is_char_device(),
+        "BlockDevice" => file_type.is_block_device(),
+        _ => false,
+    };
+    if is_right {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("hostPath is not of type {kind}")))
+    }
+}
+
+/// The contents of `/etc/hosts`, which Pods with the network of the host share with it.
+fn hosts(context: &Context) -> String {
+    let pod = context.pod;
+    let mut hosts = if uses_host_network(pod) {
+        fs::read_to_string("/etc/hosts").unwrap_or_default()
+    } else {
+        format!(
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{}\n",
+            context.pod_address,
+            match text(pod, &["spec", "hostname"]) {
+                "" => name(pod),
+                hostname => hostname,
+            }
+        )
+    };
+    for alias in items(at(pod, &["spec", "hostAliases"])) {
+        let names: Vec<_> = items(&alias["hostnames"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        hosts.push_str(&format!("{}\t{}\n", text(alias, &["ip"]), names.join("\t")));
+    }
+    hosts
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn pod() -> Value {
+        json!({
+            "metadata": {
+                "name": "web",
+                "namespace": "demo",
+                "uid": "1-2-3",
+                "labels": {"app": "web"},
+            },
+            "spec": {"nodeName": "node-1", "containers": []},
+            "status": {"qosClass": "Burstable"},
+        })
+    }
+
+    fn context<'a>(pod: &'a Value, directory: &Path) -> Context<'a> {
+        Context {
+            pod,
+            directory: directory.to_owned(),
+            host_address: "192.168.1.5".to_owned(),
+            pod_address: "10.42.0.7".to_owned(),
+            systemd: true,
+            resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
+        }
+    }
+
+    fn build(pod: &Value, container_spec: &Value) -> Result<v1::ContainerConfig, String> {
+        let image = v1::Image {
+            id: "sha256:1".to_owned(),
+            ..Default::default()
+        };
+        container(
+            &context(pod, Path::new("/pods/1")),
+            container_spec,
+            2,
+            &image,
+        )
+    }
+
+    #[test]
+    fn variables_are_evaluated_in_order() {
+        let config = build(
+            &pod(),
+            &json!({
+                "name": "main",
+                "args": ["$(URL)", "$$(URL)", "$(MISSING)", "a$"],
+                "resources": {"limits": {"memory": "2Mi"}},
+                "env": [
+                    {"name": "HOST", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+                    {"name": "URL", "value": "http://$(HOST):$(PORT)"},
+                    {"name": "PORT", "value": "80"},
+                    {"name": "APP", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['app']"}}},
+                    {"name": "LIMIT", "valueFrom": {"resourceFieldRef": {
+                        "resource": "limits.memory", "divisor": "1Ki",
+                    }}},
+                    {"name": "OPTIONAL", "valueFrom": {"secretKeyRef": {"optional": true}}},
+                ],
+            }),
+        )
+        .expect("build");
+        assert_eq!(
+            config.args,
+            ["http://10.42.0.7:$(PORT)", "$(URL)", "$(MISSING)", "a$"]
+        );
+        let variables: Vec<_> = config
+            .envs
+            .iter()
+            .map(|entry| format!("{}={}", entry.key, String::from_utf8_lossy(&entry.value)))
+            .collect();
+        assert_eq!(
+            variables,
+            [
+                "HOST=10.42.0.7",
+                "URL=http://10.42.0.7:$(PORT)",
+                "PORT=80",
+                "APP=web",
+                "LIMIT=2048"
+            ]
+        );
+        let needs_secret = json!({"name": "main", "env": [
+            {"name": "A", "valueFrom": {"secretKeyRef": {"name": "b", "key": "c"}}},
+        ]});
+        assert!(build(&pod(), &needs_secret).is_err());
+    }
+
+    #[test]
+    fn security_settings_have_safe_defaults() {
+        let security = |container: Value| {
+            let linux = build(&pod(), &container)?.linux.expect("linux");
+            Ok::<_, String>(linux.security_context.expect("security context"))
+        };
+        let default = security(json!({"name": "main"})).expect("build");
+        assert!(!default.privileged && !default.masked_paths.is_empty());
+        let runtime_default = v1::security_profile::ProfileType::RuntimeDefault;
+        assert_eq!(
+            default.seccomp.expect("seccomp").profile_type(),
+            runtime_default
+        );
+
+        let strict = json!({"name": "main", "securityContext": {
+            "runAsUser": 1000,
+            "runAsNonRoot": true,
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+        }});
+        let strict = security(strict).expect("build");
+        assert!(strict.no_new_privs);
+        assert_eq!(
+            strict.capabilities.expect("capabilities").drop_capabilities,
+            ["ALL"]
+        );
+        for user in [json!(0), json!(null)] {
+            let root = json!({"runAsNonRoot": true, "runAsUser": user});
+            assert!(security(json!({"name": "main", "securityContext": root})).is_err());
+        }
+        let privileged = json!({"name": "main", "securityContext": {"privileged": true}});
+        assert!(security(privileged).expect("build").masked_paths.is_empty());
+    }
+
+    #[test]
+    fn resources_become_limits() {
+        let container = json!({"resources": {
+            "limits": {"cpu": "500m", "memory": "64Mi"},
+            "requests": {"cpu": "250m"},
+        }});
+        let limits = resources(&pod(), &container);
+        assert_eq!((limits.cpu_quota, limits.cpu_period), (50_000, 100_000));
+        assert_eq!(
+            (limits.cpu_shares, limits.memory_limit_in_bytes),
+            (256, 64 << 20)
+        );
+        let limits = resources(&pod(), &json!({}));
+        assert_eq!(
+            (
+                limits.cpu_quota,
+                limits.cpu_shares,
+                limits.memory_limit_in_bytes
+            ),
+            (0, 2, 0)
+        );
+    }
+
+    #[test]
+    fn sandboxes_follow_the_pod() {
+        let mut document = pod();
+        document["spec"] = json!({
+            "containers": [{"ports": [
+                {"containerPort": 80, "hostPort": 8080, "protocol": "TCP"},
+                {"containerPort": 81},
+            ]}],
+            "dnsConfig": {"nameservers": ["9.9.9.9"], "options": [{"name": "ndots", "value": "2"}]},
+        });
+        let config = sandbox(&context(&document, Path::new("/pods/1")), 0);
+        assert_eq!(config.hostname, "web");
+        assert_eq!(config.port_mappings.len(), 1);
+        let dns = config.dns_config.expect("dns");
+        assert_eq!(dns.servers, ["1.1.1.1", "9.9.9.9"]);
+        assert_eq!(
+            (dns.searches, dns.options),
+            (vec!["lan".to_owned()], vec!["ndots:2".to_owned()])
+        );
+        let linux = config.linux.expect("linux");
+        assert_eq!(linux.cgroup_parent, "kubepods-burstable-pod1_2_3.slice");
+        assert_eq!(cgroup(&document, false), "/kubepods/burstable/pod1-2-3");
+        let all = cgroups("1-2-3", true);
+        assert_eq!(all[0], "kubepods-pod1_2_3.slice");
+        assert!(all.contains(&cgroup(&document, true)));
+
+        document["spec"]["hostNetwork"] = true.into();
+        let config = sandbox(&context(&document, Path::new("/pods/1")), 0);
+        assert!(config.hostname.is_empty() && config.port_mappings.is_empty());
+    }
+
+    #[test]
+    fn volumes_are_created_once() {
+        let directory = tempfile::tempdir().expect("create temp directory");
+        let mut document = pod();
+        document["spec"]["volumes"] = json!([{"name": "data", "emptyDir": {}}]);
+        let context = context(&document, directory.path());
+        prepare(&context).expect("prepare");
+        let data = directory.path().join("volumes/data");
+        fs::write(data.join("file"), "contents").expect("write");
+        prepare(&context).expect("prepare again");
+        assert!(data.join("file").exists());
+        let hosts = fs::read_to_string(directory.path().join("hosts")).expect("read hosts");
+        assert!(hosts.contains("10.42.0.7\tweb\n"), "{hosts}");
+
+        for volume in [
+            json!({"name": "a", "configMap": {"name": "b"}}),
+            json!({"name": "a", "emptyDir": {"medium": "Memory"}}),
+            json!({"name": "a", "hostPath": {"path": "/etc", "type": "File"}}),
+            json!({"name": "a", "hostPath": {"path": "/missing", "type": "Directory"}}),
+        ] {
+            assert!(prepare_volume(&context, &volume).is_err(), "{volume}");
+        }
+    }
+}

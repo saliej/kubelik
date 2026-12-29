@@ -1,4 +1,4 @@
-//! Includes the container runtime in the binary.
+//! Generates the client for the container runtime, and includes the runtime in the binary.
 //!
 //! `KONEX_PAYLOAD_DIR` names the directory with the output of `scripts/build-payload.sh`. Without
 //! it, the binary contains no runtime and cannot run Pods, which is fine for most development.
@@ -7,6 +7,14 @@ use std::path::PathBuf;
 use std::{env, fs};
 
 fn main() {
+    println!("cargo:rerun-if-changed=proto/cri.proto");
+    let definitions = protox::compile(["cri.proto"], ["proto"]).expect("parse proto/cri.proto");
+    tonic_prost_build::configure()
+        .build_server(false)
+        .build_transport(false)
+        .compile_fds(definitions)
+        .expect("generate the runtime client");
+
     println!("cargo:rerun-if-env-changed=KONEX_PAYLOAD_DIR");
     println!("cargo:rustc-check-cfg=cfg(konex_payload)");
     let Some(directory) = env::var_os("KONEX_PAYLOAD_DIR") else {

@@ -1,3 +1,293 @@
 //! The node agent, which runs Pods with containerd.
 
+mod containerd;
+mod cri;
+mod node;
 pub mod payload;
+mod spec;
+mod state;
+mod worker;
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+use tracing::{error, info, warn};
+
+use crate::api::document::text;
+use crate::api::{ApiError, Filter, PODS, Registry, Scope};
+use crate::controllers::changed_since;
+use containerd::Runtime;
+use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
+use payload::Payload;
+use worker::{Identity, Worker};
+
+const RETRY: Duration = Duration::from_secs(5);
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// How to run the agent.
+pub struct Settings {
+    pub node_name: String,
+    /// The address of the API server.
+    pub address: IpAddr,
+    pub data_dir: PathBuf,
+    /// Files that must not survive a reboot.
+    pub state_dir: PathBuf,
+    pub payload: Payload<'static>,
+}
+
+/// What all workers share.
+struct Node {
+    registry: Arc<Registry>,
+    client: Client,
+    address: IpAddr,
+    /// Contains a directory for each Pod.
+    pods: PathBuf,
+    systemd: bool,
+}
+
+/// Wait until the server stops.
+async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    // An error means that the server is already gone.
+    let _ = stopping.wait_for(|stopping| *stopping).await;
+}
+
+/// Run a datastore operation without blocking other tasks.
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, Error> {
+    let result = tokio::task::spawn_blocking(operation).await?;
+    result.map_err(|error| error.message.into())
+}
+
+/// Run Pods until the server stops. Their containers continue without the agent.
+pub async fn run(registry: Arc<Registry>, settings: Settings, stopping: watch::Receiver<bool>) {
+    let mut end = stopping.clone();
+    let mut supervisor = None;
+    let work = async {
+        let runtime = match prepare(&registry, &settings).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                error!("the agent cannot run pods: {error}");
+                return;
+            }
+        };
+        supervisor = Some(tokio::spawn(runtime.clone().supervise(stopping)));
+        // Workers have no state that matters, so that starting again is always possible.
+        loop {
+            let Err(error) = work(registry.clone(), &settings, &runtime).await;
+            error!("the agent has to start again: {error}");
+            let (registry, name) = (registry.clone(), settings.node_name.clone());
+            let message = error.to_string();
+            let update = move || node::set_ready(&registry, &name, Err(&message));
+            if let Err(error) = blocking(update).await {
+                error!("cannot update the node: {error}");
+            }
+            sleep(RETRY).await;
+        }
+    };
+    tokio::select! {
+        () = work => {}
+        () = stopped(&mut end) => {}
+    }
+    if let Some(supervisor) = supervisor {
+        let _ = supervisor.await;
+    }
+}
+
+/// Create the node and the files that containerd needs.
+async fn prepare(registry: &Arc<Registry>, settings: &Settings) -> Result<Runtime, Error> {
+    let (registry, name) = (registry.clone(), settings.node_name.clone());
+    blocking(move || node::register(&registry, &name)).await?;
+    let (payload, parent) = (settings.payload, settings.data_dir.join("runtime"));
+    let programs = tokio::task::spawn_blocking(move || payload.extract(&parent)).await??;
+    let runtime = Runtime {
+        programs,
+        data: settings.data_dir.join("agent"),
+        state: settings.state_dir.clone(),
+    };
+    runtime.configure()?;
+    Ok(runtime)
+}
+
+/// Manage Pods until something unexpected happens.
+async fn work(
+    registry: Arc<Registry>,
+    settings: &Settings,
+    runtime: &Runtime,
+) -> Result<Infallible, Error> {
+    let name = settings.node_name.clone();
+    let client = Client::new(&runtime.socket());
+    let version = runtime.wait_until_ready(&client).await?;
+    runtime
+        .import_images(&settings.data_dir.join("images"))
+        .await?;
+    let address = node::address(settings.address);
+    {
+        let (registry, name, version) = (registry.clone(), name.clone(), version.clone());
+        let data = settings.data_dir.clone();
+        blocking(move || node::describe(&registry, &name, address, &data, &version)).await?;
+    }
+    info!("node {name} runs pods with {version}");
+
+    let node = Arc::new(Node {
+        registry: registry.clone(),
+        client: client.clone(),
+        address,
+        pods: runtime.data.join("pods"),
+        systemd: containerd::uses_systemd(),
+    });
+    let (events, containers) = mpsc::channel(100);
+    // Dropping the set ends the tasks.
+    let mut tasks = JoinSet::new();
+    tasks.spawn(node::keep_alive(registry, client.clone(), name.clone()));
+    tasks.spawn(forward_events(client, events));
+    manage(node, name, containers).await
+}
+
+/// Report the Pods whose containers change. An empty UID means that events can have been missed.
+async fn forward_events(client: Client, changes: mpsc::Sender<String>) {
+    loop {
+        match client.events().await {
+            Ok(mut stream) => {
+                if changes.send(String::new()).await.is_err() {
+                    return;
+                }
+                while let Ok(Some(event)) = stream.message().await {
+                    let sandbox = event.pod_sandbox_status.unwrap_or_default();
+                    let uid = sandbox.metadata.unwrap_or_default().uid;
+                    if changes.send(uid).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(status) => warn!("cannot receive container events: {}", status.message()),
+        }
+        sleep(RETRY).await;
+    }
+}
+
+/// Keep a worker for each Pod of this node, and for everything that earlier Pods left behind.
+async fn manage(
+    node: Arc<Node>,
+    name: String,
+    mut containers: mpsc::Receiver<String>,
+) -> Result<Infallible, Error> {
+    let mut workers: HashMap<String, Arc<Notify>> = HashMap::new();
+    let mut tasks = JoinSet::new();
+    let mut revisions = node.registry.store().revisions();
+    let mut position = 0;
+    // The version of each Pod that its worker was told about.
+    let mut versions: HashMap<String, String> = HashMap::new();
+    let mut has_changes = true;
+    let mut look_for_leftovers = true;
+    loop {
+        if has_changes {
+            // Later changes cause another round.
+            position = *revisions.borrow_and_update();
+            let mut found = HashMap::new();
+            for pod in list(&node, &name).await? {
+                let version = text(&pod, &["metadata", "resourceVersion"]).to_owned();
+                found.insert(Identity::of(&pod), version);
+            }
+            if look_for_leftovers {
+                for sandbox in node.client.sandboxes(None).await? {
+                    let label = |key: &str| sandbox.labels.get(key).cloned().unwrap_or_default();
+                    let identity = Identity {
+                        namespace: label(POD_NAMESPACE),
+                        name: label(POD_NAME),
+                        uid: label(POD_UID),
+                    };
+                    if !identity.uid.is_empty() {
+                        found.entry(identity).or_default();
+                    }
+                }
+                look_for_leftovers = false;
+            }
+            for uid in workers.keys() {
+                if !found.keys().any(|identity| identity.uid == *uid) {
+                    // The worker notices that its Pod is gone.
+                    workers[uid].notify_one();
+                }
+            }
+            for (identity, version) in found {
+                let uid = identity.uid.clone();
+                let changes = workers.entry(uid.clone()).or_insert_with(|| {
+                    let changes = Arc::new(Notify::new());
+                    let worker = Worker::new(node.clone(), identity, changes.clone());
+                    let uid = uid.clone();
+                    tasks.spawn(async move {
+                        worker.run().await;
+                        uid
+                    });
+                    changes
+                });
+                if versions.get(&uid) != Some(&version) {
+                    versions.insert(uid, version);
+                    changes.notify_one();
+                }
+            }
+        }
+
+        has_changes = false;
+        tokio::select! {
+            changed = revisions.changed() => {
+                changed?;
+                let (registry, after) = (node.registry.clone(), position);
+                let check = move || changed_since(&registry, &[&PODS], after);
+                match tokio::task::spawn_blocking(check).await? {
+                    Ok((is_relevant, current)) => {
+                        has_changes = is_relevant;
+                        position = current;
+                    }
+                    // The history was compacted. A list has the current state.
+                    Err(_) => has_changes = true,
+                }
+            }
+            Some(uid) = containers.recv() => {
+                if uid.is_empty() {
+                    has_changes = true;
+                    look_for_leftovers = true;
+                    workers.values().for_each(|changes| changes.notify_one());
+                } else if let Some(changes) = workers.get(&uid) {
+                    changes.notify_one();
+                }
+            }
+            Some(result) = tasks.join_next() => match result {
+                Ok(uid) => {
+                    workers.remove(&uid);
+                    versions.remove(&uid);
+                }
+                Err(error) => {
+                    // Without its UID, only starting again is safe.
+                    return Err(format!("a pod worker failed: {error}").into());
+                }
+            },
+        }
+    }
+}
+
+async fn list(node: &Node, name: &str) -> Result<Vec<serde_json::Value>, Error> {
+    let (registry, name) = (node.registry.clone(), name.to_owned());
+    blocking(move || {
+        let scope = Scope {
+            resource: &PODS,
+            namespace: None,
+        };
+        let filter = Filter::parse(&PODS, "", &format!("spec.nodeName={name}"))?;
+        Ok(registry.list(&scope, &filter)?.0)
+    })
+    .await
+}
+
+/// The directory for files that must not survive a reboot.
+pub fn state_dir() -> PathBuf {
+    Path::new("/run/konex").to_owned()
+}

@@ -1,8 +1,7 @@
 //! Konex core library.
 //!
-//! The library exposes the configuration, CLI, datastore, and certificate layers of the
-//! `knx` binary. Control-plane, agent, and networking modules will be added as the
-//! implementation phases land.
+//! The library contains everything that the `knx` binary does: configuration, CLI, datastore, API
+//! server, controllers, and the node agent.
 
 pub mod agent;
 pub mod api;
@@ -20,3 +19,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The Kubernetes version whose API Konex implements (ADR 0004).
 pub const KUBERNETES_VERSION: &str = "1.37.4";
+
+/// The architecture in the notation of Kubernetes.
+pub(crate) fn architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}

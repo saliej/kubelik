@@ -16,6 +16,8 @@ Restart=on-failure
 RestartSec=5s
 # Konex manages the cgroups of its containers.
 Delegate=yes
+# Containers continue while the server restarts. It takes them over again.
+KillMode=process
 LimitNOFILE=1048576
 TasksMax=infinity
 

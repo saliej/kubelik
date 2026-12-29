@@ -6,7 +6,7 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 
 The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
 
-**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, and other objects, and schedules Pods, but nothing runs them yet. The agent, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, and other objects. As root, release builds also run Pods with the bundled containerd. Rootless Pods, Services, cluster DNS, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
 
 ## Build and test
 
@@ -36,6 +36,15 @@ Start the server and connect with `kubectl`. Stop it with Ctrl+C.
 knx server
 kubectl --kubeconfig ~/.local/share/konex/admin.kubeconfig get namespaces
 ```
+
+A release build that runs as root has a node, which runs Pods:
+
+```sh
+sudo knx server --mode rootful
+sudo kubectl --kubeconfig /var/lib/konex/admin.kubeconfig get nodes
+```
+
+Pods and their containers continue when the server stops. See [what is supported](docs/decisions/0012-node-agent.md).
 
 Create `~/.config/konex/config.json`, for example:
 

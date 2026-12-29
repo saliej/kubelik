@@ -1,0 +1,660 @@
+//! Runs one Pod. Every Pod has its own worker, so that slow operations do not delay others.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
+use tokio::sync::Notify;
+use tokio::time::sleep;
+use tracing::{debug, warn};
+
+use super::cri::v1::{self, ContainerState};
+use super::cri::{Container, Observed};
+use super::spec::{self, Context};
+use super::state::{self, Backoff, Facts, Step};
+use super::{Error, Node, blocking, containerd};
+use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
+use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Scope};
+use crate::controllers::{EventKind, record};
+
+const COMPONENT: &str = "kubelet";
+const RETRY: StdDuration = StdDuration::from_secs(5);
+/// Workers check their Pod this often even if no change was reported.
+const RESYNC: StdDuration = StdDuration::from_secs(60);
+/// The largest part of a termination message that is kept, as in upstream Kubernetes.
+const MAX_MESSAGE: u64 = 4096;
+
+/// Identifies a Pod. Another Pod can have the same name later.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Identity {
+    pub(super) namespace: String,
+    pub(super) name: String,
+    pub(super) uid: String,
+}
+
+impl Identity {
+    pub(super) fn of(pod: &Value) -> Self {
+        let get = |key: &str| text(pod, &["metadata", key]).to_owned();
+        Self {
+            namespace: get("namespace"),
+            name: get("name"),
+            uid: get("uid"),
+        }
+    }
+
+    fn scope(&self) -> Scope {
+        Scope {
+            resource: &PODS,
+            namespace: Some(self.namespace.clone()),
+        }
+    }
+}
+
+pub(super) struct Worker {
+    node: Arc<Node>,
+    identity: Identity,
+    changes: Arc<Notify>,
+    /// The delay until a sandbox is created again.
+    sandboxes: Backoff,
+    /// The delay until a container starts again, by container name.
+    restarts: HashMap<String, Backoff>,
+    /// The delay until an image is downloaded again, by image name.
+    pulls: HashMap<String, Backoff>,
+    /// Ended containers that `restarts` already takes into account.
+    seen: HashSet<String>,
+    /// Why containers do not run, by container name.
+    waiting: HashMap<String, (String, String)>,
+    has_warned: bool,
+}
+
+/// What the worker does after a pass.
+enum Next {
+    Wait(Option<OffsetDateTime>),
+    /// The Pod is gone.
+    Stop,
+}
+
+impl Worker {
+    pub(super) fn new(node: Arc<Node>, identity: Identity, changes: Arc<Notify>) -> Self {
+        Self {
+            node,
+            identity,
+            changes,
+            sandboxes: Backoff::default(),
+            restarts: HashMap::new(),
+            pulls: HashMap::new(),
+            seen: HashSet::new(),
+            waiting: HashMap::new(),
+            has_warned: false,
+        }
+    }
+
+    pub(super) async fn run(mut self) {
+        loop {
+            let delay = match self.sync().await {
+                Ok(Next::Stop) => return,
+                Ok(Next::Wait(None)) => RESYNC,
+                Ok(Next::Wait(Some(time))) => {
+                    let delay = time - OffsetDateTime::now_utc();
+                    StdDuration::try_from(delay).unwrap_or_default().min(RESYNC)
+                }
+                Err(error) => {
+                    let Identity {
+                        namespace, name, ..
+                    } = &self.identity;
+                    warn!("pod {namespace}/{name}: {error}");
+                    RETRY
+                }
+            };
+            tokio::select! {
+                () = self.changes.notified() => {}
+                () = sleep(delay) => {}
+            }
+        }
+    }
+
+    /// Read the Pod. `None` if it does not exist anymore.
+    async fn pod(&self) -> Result<Option<Value>, Error> {
+        let (registry, identity) = (self.node.registry.clone(), self.identity.clone());
+        blocking(
+            move || match registry.get(&identity.scope(), &identity.name) {
+                Ok(pod) => Ok(Some(pod).filter(|pod| spec::uid(pod) == identity.uid)),
+                Err(error) if error.code == 404 => Ok(None),
+                Err(error) => Err(error),
+            },
+        )
+        .await
+    }
+
+    async fn event(&self, pod: &Value, kind: EventKind, reason: &'static str, message: String) {
+        let (registry, pod) = (self.node.registry.clone(), pod.clone());
+        let result = blocking(move || {
+            record(&registry, &pod, COMPONENT, kind, reason, &message);
+            Ok(())
+        });
+        if let Err(error) = result.await {
+            debug!("cannot record an event: {error}");
+        }
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.node.pods.join(&self.identity.uid)
+    }
+
+    fn context<'a>(&self, pod: &'a Value, address: &str) -> Context<'a> {
+        Context {
+            pod,
+            directory: self.directory(),
+            host_address: self.node.address.to_string(),
+            pod_address: address.to_owned(),
+            systemd: self.node.systemd,
+            resolver: spec::host_resolver(),
+        }
+    }
+
+    async fn sync(&mut self) -> Result<Next, Error> {
+        let Some(pod) = self.pod().await? else {
+            // Deleted without waiting for the agent, or before the agent started.
+            self.stop(None).await?;
+            self.clean_up().await?;
+            return Ok(Next::Stop);
+        };
+        if is_deleting(&pod) {
+            return self.delete(&pod).await;
+        }
+        if ["Succeeded", "Failed"].contains(&text(&pod, &["status", "phase"])) {
+            self.stop(None).await?;
+            return Ok(Next::Wait(None));
+        }
+        if !self.has_warned {
+            self.has_warned = true;
+            let features = spec::unsupported(&pod);
+            if !features.is_empty() {
+                let message = format!("Not supported yet and ignored: {}", features.join(", "));
+                self.event(&pod, EventKind::Warning, "Unsupported", message)
+                    .await;
+            }
+        }
+
+        let client = &self.node.client;
+        let observed = client.observe(&self.identity.uid).await?;
+        self.count_exits(&observed);
+        let mut wake = None;
+        for step in state::next_steps(&pod, &observed) {
+            match step {
+                Step::Finish => {
+                    self.waiting.clear();
+                    self.stop(Some(&pod)).await?;
+                }
+                Step::CreateSandbox => {
+                    let now = OffsetDateTime::now_utc();
+                    if let Some(time) = self.sandboxes.waits_until(now) {
+                        wake = Some(time);
+                        continue;
+                    }
+                    if let Err(error) = self.create_sandbox(&pod, &observed).await {
+                        let message = format!("Failed to create pod sandbox: {error}");
+                        let kind = EventKind::Warning;
+                        self.event(&pod, kind, "FailedCreatePodSandBox", message)
+                            .await;
+                        self.sandboxes.fail(now);
+                        wake = self.sandboxes.waits_until(now);
+                        continue;
+                    }
+                    self.sandboxes = Backoff::default();
+                    // Continue immediately with the containers.
+                    self.changes.notify_one();
+                }
+                Step::Start(container) => {
+                    let time = self.start(&pod, container, &observed).await?;
+                    wake = match (wake, time) {
+                        (Some(a), Some(b)) => Some(std::cmp::min::<OffsetDateTime>(a, b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+        }
+        self.report(&pod).await?;
+        Ok(Next::Wait(wake))
+    }
+
+    /// Take containers into account that ended since the last pass.
+    fn count_exits(&mut self, observed: &Observed) {
+        let ended = observed
+            .containers
+            .iter()
+            .filter(|container| container.status.state() == ContainerState::ContainerExited);
+        // The oldest one comes first.
+        for container in ended.rev() {
+            if self.seen.insert(container.status.id.clone())
+                && let Some(metadata) = &container.status.metadata
+            {
+                let backoff = self.restarts.entry(metadata.name.clone()).or_default();
+                backoff.exit(&container.status);
+            }
+        }
+        self.seen.retain(|id| {
+            let mut containers = observed.containers.iter();
+            containers.any(|container| container.status.id == *id)
+        });
+    }
+
+    async fn create_sandbox(&mut self, pod: &Value, observed: &Observed) -> Result<(), Error> {
+        let client = &self.node.client;
+        for (index, old) in observed.sandboxes.iter().enumerate() {
+            client.stop_sandbox(&old.id).await?;
+            // The newest one is kept, because its containers show why they ended.
+            if index > 0 {
+                client.remove_sandbox(&old.id).await?;
+            }
+        }
+        let attempts = observed
+            .sandboxes
+            .iter()
+            .filter_map(|sandbox| sandbox.metadata.as_ref());
+        let attempt = attempts
+            .map(|metadata| metadata.attempt + 1)
+            .max()
+            .unwrap_or(0);
+        let context = self.context(pod, "");
+        fs::create_dir_all(context.directory.join("logs"))?;
+        client
+            .run_sandbox(spec::sandbox(&context, attempt))
+            .await
+            .map_err(|status| status.message().to_owned())?;
+        Ok(())
+    }
+
+    /// The address of the Pod, which is that of the host if it uses its network.
+    async fn address(&self, pod: &Value, observed: &Observed) -> Result<String, Error> {
+        if spec::uses_host_network(pod) {
+            return Ok(self.node.address.to_string());
+        }
+        match observed.active() {
+            Some(sandbox) => Ok(self.node.client.sandbox_address(&sandbox.id).await?),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// Start a container unless it has to wait. Returns the time of the next attempt in this case.
+    async fn start(
+        &mut self,
+        pod: &Value,
+        container: &Value,
+        observed: &Observed,
+    ) -> Result<Option<OffsetDateTime>, Error> {
+        let container_name = text(container, &["name"]).to_owned();
+        let now = OffsetDateTime::now_utc();
+        if let Some(backoff) = self.restarts.get(&container_name)
+            && let Some(time) = backoff.waits_until(now)
+        {
+            // An earlier attempt can have left a better explanation.
+            if observed
+                .latest(container)
+                .is_some_and(|latest| latest.status.state() == ContainerState::ContainerExited)
+            {
+                let message = format!(
+                    "back-off {}s restarting failed container={container_name} pod={}",
+                    (time - now).whole_seconds().max(1),
+                    name(pod)
+                );
+                let is_new = !self.is_waiting(&container_name, "CrashLoopBackOff");
+                if is_new {
+                    self.wait(&container_name, "CrashLoopBackOff", &message);
+                    let message = format!("Back-off restarting failed container {container_name}");
+                    self.event(pod, EventKind::Warning, "BackOff", message)
+                        .await;
+                }
+            }
+            return Ok(Some(time));
+        }
+
+        let image = match self.image(pod, container).await? {
+            Ok(image) => image,
+            Err(time) => return Ok(time),
+        };
+        match self.launch(pod, container, observed, &image).await {
+            Ok(()) => {
+                self.waiting.remove(&container_name);
+                Ok(None)
+            }
+            Err((reason, message)) => {
+                self.wait(&container_name, reason, &message);
+                let message = format!("Error: {message}");
+                self.event(pod, EventKind::Warning, "Failed", message).await;
+                let backoff = self.restarts.entry(container_name).or_default();
+                backoff.fail(now);
+                Ok(backoff.waits_until(now))
+            }
+        }
+    }
+
+    fn wait(&mut self, container: &str, reason: &str, message: &str) {
+        let entry = (reason.to_owned(), message.to_owned());
+        self.waiting.insert(container.to_owned(), entry);
+    }
+
+    fn is_waiting(&self, container: &str, reason: &str) -> bool {
+        self.waiting
+            .get(container)
+            .is_some_and(|(current, _)| current == reason)
+    }
+
+    /// Get the image of a container, and download it if necessary. The error is the time of the
+    /// next attempt.
+    async fn image(
+        &mut self,
+        pod: &Value,
+        container: &Value,
+    ) -> Result<Result<v1::Image, Option<OffsetDateTime>>, Error> {
+        let client = self.node.client.clone();
+        let container_name = text(container, &["name"]).to_owned();
+        let image = text(container, &["image"]).to_owned();
+        let policy = text(container, &["imagePullPolicy"]);
+        let existing = client.image(&image).await?;
+        match (existing, policy) {
+            (Some(existing), "IfNotPresent" | "Never") => return Ok(Ok(existing)),
+            (None, "Never") => {
+                let message =
+                    format!("Container image {image:?} is not present with pull policy of Never");
+                if !self.is_waiting(&container_name, "ErrImageNeverPull") {
+                    let reason = "ErrImageNeverPull";
+                    self.event(pod, EventKind::Warning, reason, message.clone())
+                        .await;
+                    self.wait(&container_name, reason, &message);
+                }
+                // Somebody can import the image later.
+                return Ok(Err(Some(OffsetDateTime::now_utc() + Duration::seconds(10))));
+            }
+            _ => {}
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let next = self
+            .pulls
+            .get(&image)
+            .and_then(|backoff| backoff.waits_until(now));
+        if let Some(time) = next {
+            let message = format!("Back-off pulling image {image:?}");
+            if !self.is_waiting(&container_name, "ImagePullBackOff") {
+                self.event(pod, EventKind::Normal, "BackOff", message.clone())
+                    .await;
+                self.wait(&container_name, "ImagePullBackOff", &message);
+            }
+            return Ok(Err(Some(time)));
+        }
+        let message = format!("Pulling image {image:?}");
+        self.event(pod, EventKind::Normal, "Pulling", message).await;
+        let start = OffsetDateTime::now_utc();
+        // Nobody needs the image if the Pod is deleted in the meantime.
+        let result = tokio::select! {
+            result = client.pull(&image) => result,
+            () = self.wait_for_deletion() => return Ok(Err(None)),
+        };
+        let now = OffsetDateTime::now_utc();
+        match result {
+            Ok(()) => {
+                self.pulls.remove(&image);
+                let seconds = (now - start).as_seconds_f64();
+                let message = format!("Successfully pulled image {image:?} in {seconds:.3}s");
+                self.event(pod, EventKind::Normal, "Pulled", message).await;
+                let image = client.image(&image).await?;
+                Ok(Ok(image.ok_or("the image disappeared after its download")?))
+            }
+            Err(status) => {
+                let message = format!("Failed to pull image {image:?}: {}", status.message());
+                self.event(pod, EventKind::Warning, "Failed", message.clone())
+                    .await;
+                self.wait(&container_name, "ErrImagePull", &message);
+                let backoff = self.pulls.entry(image).or_default();
+                backoff.fail(now);
+                Ok(Err(backoff.waits_until(now)))
+            }
+        }
+    }
+
+    async fn wait_for_deletion(&self) {
+        loop {
+            self.changes.notified().await;
+            // If this is not a deletion, the next regular pass takes care of the change.
+            if let Ok(pod) = self.pod().await
+                && pod.is_none_or(|pod| is_deleting(&pod))
+            {
+                self.changes.notify_one();
+                return;
+            }
+        }
+    }
+
+    /// Create and start a container. The error is a reason and a message.
+    async fn launch(
+        &self,
+        pod: &Value,
+        container: &Value,
+        observed: &Observed,
+        image: &v1::Image,
+    ) -> Result<(), (&'static str, String)> {
+        let client = &self.node.client;
+        let container_name = text(container, &["name"]);
+        let sandbox = observed
+            .active()
+            .ok_or(("CreateContainerError", "the sandbox stopped".to_owned()))?;
+        let address = self
+            .address(pod, observed)
+            .await
+            .map_err(|error| ("CreateContainerError", error.to_string()))?;
+        let context = self.context(pod, &address);
+        spec::prepare(&context)
+            .map_err(|error| ("CreateContainerConfigError", error.to_string()))?;
+        let attempt = observed
+            .latest(container)
+            .map_or(0, |latest| state::attempt(&latest.status) + 1);
+        let config = spec::container(&context, container, attempt, image)
+            .map_err(|error| ("CreateContainerConfigError", error))?;
+        let message = spec::message_file(&context.directory, container_name);
+        fs::write(message, "").map_err(|error| ("CreateContainerError", error.to_string()))?;
+        let attempt = sandbox
+            .metadata
+            .as_ref()
+            .map_or(0, |metadata| metadata.attempt);
+
+        // Only the previous container is interesting. Remove older ones.
+        let earlier = observed.containers.iter().filter(|other| {
+            let metadata = other.status.metadata.as_ref();
+            metadata.is_some_and(|metadata| metadata.name == container_name)
+        });
+        for old in earlier.skip(1) {
+            let _ = client.remove_container(&old.status.id).await;
+        }
+        let id = client
+            .create_container(&sandbox.id, config, spec::sandbox(&context, attempt))
+            .await
+            .map_err(|status| ("CreateContainerError", status.message().to_owned()))?;
+        let message = format!("Created container: {container_name}");
+        self.event(pod, EventKind::Normal, "Created", message).await;
+        client
+            .start_container(&id)
+            .await
+            .map_err(|status| ("RunContainerError", status.message().to_owned()))?;
+        let message = format!("Started container {container_name}");
+        self.event(pod, EventKind::Normal, "Started", message).await;
+        Ok(())
+    }
+
+    /// Update the status of the Pod with the current state of the runtime.
+    async fn report(&self, pod: &Value) -> Result<(), Error> {
+        let observed = self.node.client.observe(&self.identity.uid).await?;
+        let address = self.address(pod, &observed).await?;
+        let messages = observed
+            .containers
+            .iter()
+            .filter_map(|container| Some((container.status.id.clone(), self.message(container)?)))
+            .collect();
+        let host_address = self.node.address.to_string();
+        let facts = Facts {
+            host_address: &host_address,
+            pod_address: &address,
+            waiting: &self.waiting,
+            messages: &messages,
+        };
+        let status = state::status(pod, &observed, &facts);
+        let patch = json!({"metadata": {"uid": self.identity.uid}, "status": status});
+        let (registry, identity) = (self.node.registry.clone(), self.identity.clone());
+        blocking(move || {
+            let result = registry.patch(
+                &identity.scope(),
+                &identity.name,
+                Part::Status,
+                PatchType::Strategic,
+                &patch,
+                FieldValidation::Ignore,
+            );
+            match result {
+                // The next pass handles the deletion.
+                Err(error) if ![404, 409].contains(&error.code) => Err(error),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
+    /// Read the termination message of the latest container with its name.
+    fn message(&self, container: &Container) -> Option<String> {
+        if container.status.state() != ContainerState::ContainerExited {
+            return None;
+        }
+        let file = container.status.mounts.iter().find(|mount| {
+            PathBuf::from(&mount.host_path).starts_with(self.directory().join("messages"))
+        })?;
+        let mut message = Vec::new();
+        let file = fs::File::open(&file.host_path).ok()?;
+        file.take(MAX_MESSAGE).read_to_end(&mut message).ok()?;
+        let message = String::from_utf8_lossy(&message).into_owned();
+        (!message.is_empty()).then_some(message)
+    }
+
+    /// Stop everything. With a Pod, its containers get the time to stop that it defines.
+    async fn stop(&self, pod: Option<&Value>) -> Result<(), Error> {
+        let grace = pod.map_or(0, |pod| {
+            at(pod, &["spec", "terminationGracePeriodSeconds"])
+                .as_i64()
+                .unwrap_or(30)
+        });
+        self.stop_containers(pod, grace).await?;
+        for sandbox in self.node.client.sandboxes(Some(&self.identity.uid)).await? {
+            if sandbox.state() == v1::PodSandboxState::SandboxReady {
+                self.node.client.stop_sandbox(&sandbox.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop the containers at the same time, and sidecars after the others.
+    async fn stop_containers(&self, pod: Option<&Value>, grace: i64) -> Result<(), Error> {
+        let client = &self.node.client;
+        let observed = client.observe(&self.identity.uid).await?;
+        let sidecars: Vec<_> = pod
+            .into_iter()
+            .flat_map(|pod| items(at(pod, &["spec", "initContainers"])))
+            .map(|container| text(container, &["name"]))
+            .collect();
+        let end = OffsetDateTime::now_utc() + Duration::seconds(grace);
+        for is_sidecar in [false, true] {
+            let remaining = (end - OffsetDateTime::now_utc()).whole_seconds().max(0);
+            let stops = observed.containers.iter().filter(|container| {
+                let metadata = container.status.metadata.as_ref();
+                let is_running = container.status.state() == ContainerState::ContainerRunning;
+                is_running
+                    && metadata.is_some_and(|metadata| {
+                        sidecars.contains(&metadata.name.as_str()) == is_sidecar
+                    })
+            });
+            let stops: Vec<_> = stops
+                .map(|container| client.stop_container(&container.status.id, remaining))
+                .collect();
+            for result in futures_util::future::join_all(stops).await {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop a Pod that is being deleted, and confirm that it is gone.
+    async fn delete(&self, pod: &Value) -> Result<Next, Error> {
+        let observed = self.node.client.observe(&self.identity.uid).await?;
+        let running = observed
+            .containers
+            .iter()
+            .filter(|container| container.status.state() == ContainerState::ContainerRunning);
+        for container in running {
+            let metadata = container.status.metadata.as_ref();
+            let container = metadata.map_or("", |metadata| metadata.name.as_str());
+            let message = format!("Stopping container {container}");
+            self.event(pod, EventKind::Normal, "Killing", message).await;
+        }
+        let deadline = parse_timestamp(text(pod, &["metadata", "deletionTimestamp"]));
+        let now = OffsetDateTime::now_utc();
+        let remaining = deadline.map_or(0, |deadline| (deadline - now).whole_seconds().max(0));
+        tokio::select! {
+            result = self.stop_containers(Some(pod), remaining) => result?,
+            // The time to stop can be shortened in the meantime.
+            () = self.wait_for_shorter(pod) => {
+                self.changes.notify_one();
+                return Ok(Next::Wait(None));
+            }
+        }
+        self.stop(None).await?;
+        self.report(pod).await?;
+        self.clean_up().await?;
+
+        let (registry, identity) = (self.node.registry.clone(), self.identity.clone());
+        blocking(move || {
+            let options = DeleteOptions {
+                grace_period_seconds: Some(0),
+                uid: Some(identity.uid.clone()),
+                ..DeleteOptions::default()
+            };
+            match registry.delete(&identity.scope(), &identity.name, &options) {
+                Err(error) if ![404, 409].contains(&error.code) => Err(error),
+                _ => Ok(()),
+            }
+        })
+        .await?;
+        // With finalizers, the object can still exist.
+        match self.pod().await? {
+            Some(_) => Ok(Next::Wait(None)),
+            None => Ok(Next::Stop),
+        }
+    }
+
+    async fn wait_for_shorter(&self, pod: &Value) {
+        let path = ["metadata", "deletionTimestamp"];
+        loop {
+            self.changes.notified().await;
+            if let Ok(current) = self.pod().await
+                && current.is_none_or(|current| at(&current, &path) != at(pod, &path))
+            {
+                return;
+            }
+        }
+    }
+
+    /// Remove everything that belongs to the Pod.
+    async fn clean_up(&self) -> Result<(), Error> {
+        for sandbox in self.node.client.sandboxes(Some(&self.identity.uid)).await? {
+            self.node.client.stop_sandbox(&sandbox.id).await?;
+            self.node.client.remove_sandbox(&sandbox.id).await?;
+        }
+        let cgroups = spec::cgroups(&self.identity.uid, self.node.systemd);
+        containerd::remove_cgroups(&cgroups, self.node.systemd).await;
+        match fs::remove_dir_all(self.directory()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+}

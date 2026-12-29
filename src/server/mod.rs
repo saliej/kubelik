@@ -36,12 +36,14 @@ use crate::api::{ApiError, Registry, is_dns_subdomain};
 use crate::config::{EffectiveConfig, LogLevel, Mode};
 use crate::datastore::{Store, StoreError};
 use crate::pki::{self, PkiError};
-use crate::{controllers, kubeconfig};
+use crate::{agent, controllers, kubeconfig};
 
 /// How long a client may take for the TLS handshake or to send request headers.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long open requests may take to finish during shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the agent may take to stop containerd during shutdown.
+const AGENT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Watch history is kept for one to two of these intervals.
 const COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -124,13 +126,40 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             let cleaning = tokio::spawn(clean_regularly(registry.clone()));
             let controllers = tokio::spawn(controllers::run(registry.clone()));
             let stopping = watch_channel::Sender::new(false);
+            let agent = agent_settings(config, node_name)
+                .map(|settings| agent::run(registry.clone(), settings, stopping.subscribe()))
+                .map(tokio::spawn);
             let router = http::router(registry, stopping.subscribe());
             serve(listener, tls, router, &mut signals, &stopping).await;
             cleaning.abort();
             controllers.abort();
+            if let Some(agent) = agent
+                && timeout(AGENT_TIMEOUT, agent).await.is_err()
+            {
+                warn!("the agent does not stop");
+            }
             info!("stopped");
             Ok(())
         })
+}
+
+/// Decide whether this server can run Pods.
+fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::Settings> {
+    if config.mode != Mode::Rootful {
+        warn!("pods do not run yet in rootless mode; only the API is available");
+        return None;
+    }
+    let Some(payload) = agent::payload::embedded() else {
+        warn!("pods do not run: this build does not contain a container runtime");
+        return None;
+    };
+    Some(agent::Settings {
+        node_name,
+        address: config.api.bind_address,
+        data_dir: config.data_dir.clone(),
+        state_dir: agent::state_dir(),
+        payload,
+    })
 }
 
 /// Accept connections until a signal arrives, then let open requests finish.

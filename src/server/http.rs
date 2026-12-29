@@ -16,7 +16,7 @@ use super::tls::Identity;
 use super::{openapi, resources};
 use crate::api::{API_VERSION, ApiError, Registry, Resource};
 use crate::datastore::ResourceKey;
-use crate::{KUBERNETES_VERSION, VERSION};
+use crate::{KUBERNETES_VERSION, VERSION, architecture};
 
 /// Paths that clients can use without credentials.
 const PUBLIC_PATHS: [&str; 4] = ["/healthz", "/livez", "/readyz", "/version"];
@@ -129,15 +129,6 @@ async fn version() -> Json<Value> {
         "compiler": "rustc",
         "platform": format!("linux/{}", architecture()),
     }))
-}
-
-/// The architecture in the notation of Kubernetes.
-fn architecture() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    }
 }
 
 async fn core_versions() -> Json<Value> {

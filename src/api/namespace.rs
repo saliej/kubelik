@@ -4,7 +4,7 @@ use super::document::{name, object_mut};
 
 const NAME_LABEL: &str = "kubernetes.io/metadata.name";
 /// Namespaces that the system needs.
-pub(super) const PROTECTED: [&str; 2] = ["default", "kube-system"];
+pub(super) const PROTECTED: [&str; 3] = ["default", "kube-node-lease", "kube-system"];
 
 pub(super) fn prepare(namespace: &mut Value) {
     namespace["spec"] = json!({"finalizers": ["kubernetes"]});

@@ -139,7 +139,7 @@ pub async fn run(registry: Arc<Registry>) {
         loop {
             let registry = registry.clone();
             let after = position;
-            let check = move || changed_since(&registry, after);
+            let check = move || changed_since(&registry, &WATCHED, after);
             match tokio::task::spawn_blocking(check).await {
                 Ok(Ok((is_relevant, current))) => {
                     position = current;
@@ -163,11 +163,14 @@ pub async fn run(registry: Arc<Registry>) {
     }
 }
 
-/// Whether an object that matters to the controllers changed, and the revision up to which this
-/// was checked.
-fn changed_since(registry: &Registry, after: Revision) -> Result<(bool, Revision), StoreError> {
+/// Whether an object of these types changed, and the revision up to which this was checked.
+pub(crate) fn changed_since(
+    registry: &Registry,
+    resources: &[&'static Resource],
+    after: Revision,
+) -> Result<(bool, Revision), StoreError> {
     let current = registry.store().revision();
-    for resource in WATCHED {
+    for resource in resources {
         let scope = Scope {
             resource,
             namespace: None,
