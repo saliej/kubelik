@@ -2,9 +2,10 @@
 
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
-    DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS,
-    PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
-    Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
+    DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES,
+    POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES,
+    STATEFUL_SETS, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::controllers::reconcile;
@@ -508,6 +509,35 @@ fn replication_controllers_work_like_replica_sets() {
     cluster.delete(&REPLICATION_CONTROLLERS, "web", Propagation::Background);
     cluster.run(|_| {});
     assert_eq!(cluster.names(), [pod]);
+}
+
+#[test]
+fn budgets_count_the_wanted_pods() {
+    let cluster = Cluster::new();
+    cluster.create(&DEPLOYMENTS, deployment(4, "nginx:1"));
+    let budget = |name: &str, key: &str, value: Value| {
+        let selector = json!({"matchLabels": {"app": "web"}});
+        let mut budget = json!({"metadata": {"name": name}, "spec": {"selector": selector}});
+        budget["spec"][key] = value;
+        cluster.create(&POD_DISRUPTION_BUDGETS, budget);
+    };
+    budget("percent", "minAvailable", "50%".into());
+    budget("number", "maxUnavailable", 1.into());
+    let status = |name: &str| {
+        let status = cluster.get(&POD_DISRUPTION_BUDGETS, name)["status"].clone();
+        let keys = [
+            "expectedPods",
+            "desiredHealthy",
+            "currentHealthy",
+            "disruptionsAllowed",
+        ];
+        keys.map(|key| status[key].as_i64().expect("number"))
+    };
+    cluster.settle();
+    assert_eq!(status("percent"), [4, 2, 0, 0]);
+    cluster.run(|_| {});
+    assert_eq!(status("percent"), [4, 2, 4, 2]);
+    assert_eq!(status("number"), [4, 3, 4, 1]);
 }
 
 #[test]

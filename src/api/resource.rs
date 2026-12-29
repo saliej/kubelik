@@ -10,6 +10,7 @@ use k8s_openapi::api::core::v1::{
     ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::api::scheduling::v1::PriorityClass;
 use serde::Serialize;
@@ -18,7 +19,8 @@ use serde_json::{Value, json};
 
 use super::error::Cause;
 use super::{
-    batch, configuration, event, lease, namespace, node, pod, priority, rbac, service, workload,
+    batch, configuration, disruption, event, lease, namespace, node, pod, priority, rbac, service,
+    workload,
 };
 
 /// The only version of all groups so far.
@@ -419,8 +421,21 @@ pub static PRIORITY_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
+    group: "policy",
+    kind: "PodDisruptionBudget",
+    plural: "poddisruptionbudgets",
+    singular: "poddisruptionbudget",
+    short_names: &["pdb"],
+    decode: decode::<PodDisruptionBudget>,
+    prepare: disruption::prepare,
+    validate: disruption::validate,
+    has_generation: true,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 24] = [
+pub static RESOURCES: [&Resource; 25] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -440,6 +455,7 @@ pub static RESOURCES: [&Resource; 24] = [
     &JOBS,
     &LEASES,
     &ENDPOINT_SLICES,
+    &POD_DISRUPTION_BUDGETS,
     &CLUSTER_ROLE_BINDINGS,
     &CLUSTER_ROLES,
     &ROLE_BINDINGS,
@@ -638,6 +654,15 @@ impl Resource {
                 "singularName": "",
                 "namespaced": true,
                 "kind": "Binding",
+                "verbs": ["create"],
+            }));
+            entries.push(json!({
+                "name": "pods/eviction",
+                "singularName": "",
+                "namespaced": true,
+                "group": "policy",
+                "version": "v1",
+                "kind": "Eviction",
                 "verbs": ["create"],
             }));
             for (name, kind, verbs) in [

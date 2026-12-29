@@ -5,6 +5,7 @@
 mod batch;
 pub(crate) mod configuration;
 pub(crate) mod cron;
+mod disruption;
 pub(crate) mod document;
 mod error;
 mod event;
@@ -30,13 +31,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
+pub(crate) use disruption::protects;
 pub use error::{ApiError, Cause};
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
     CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
-    NAMESPACES, NODES, PODS, PRIORITY_CLASSES, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCES,
-    REVIEWS, ROLE_BINDINGS, ROLES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES,
-    STATEFUL_SETS,
+    NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES, Resource, Review, SECRETS,
+    SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
 pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;

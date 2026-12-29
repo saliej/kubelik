@@ -8,6 +8,7 @@ mod cluster_role;
 mod cron_job;
 mod daemon_set;
 mod deployment;
+mod disruption;
 mod endpoints;
 mod garbage;
 mod job;
@@ -34,9 +35,9 @@ pub(crate) use scheduler::host_ports;
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
     ApiError, CLUSTER_ROLES, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
-    ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PODS, Part, PatchType,
-    REPLICA_SETS, REPLICATION_CONTROLLERS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES,
-    STATEFUL_SETS, Scope,
+    ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, PODS,
+    Part, PatchType, REPLICA_SETS, REPLICATION_CONTROLLERS, Registry, Resource, SECRETS,
+    SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
 };
 use crate::auth::Authority;
 use crate::datastore::{Revision, StoreError, Watch};
@@ -44,7 +45,7 @@ use crate::datastore::{Revision, StoreError, Watch};
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 17] = [
+const WATCHED: [&Resource; 18] = [
     &PODS,
     &REPLICA_SETS,
     &REPLICATION_CONTROLLERS,
@@ -56,6 +57,7 @@ const WATCHED: [&Resource; 17] = [
     &SERVICES,
     &ENDPOINTS,
     &ENDPOINT_SLICES,
+    &POD_DISRUPTION_BUDGETS,
     &NODES,
     &NAMESPACES,
     &SERVICE_ACCOUNTS,
@@ -145,6 +147,7 @@ pub fn reconcile(
     daemon_set::reconcile(&mut pass)?;
     scheduler::schedule(&mut pass)?;
     endpoints::reconcile(&mut pass)?;
+    disruption::reconcile(&mut pass)?;
     Ok(pass.wake)
 }
 

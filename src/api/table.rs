@@ -157,6 +157,13 @@ pub fn table(
             ("Data", "integer", 0),
             ("Age", "string", 0),
         ],
+        "PodDisruptionBudget" => &[
+            ("Name", "string", 0),
+            ("Min Available", "string", 0),
+            ("Max Unavailable", "string", 0),
+            ("Allowed Disruptions", "integer", 0),
+            ("Age", "string", 0),
+        ],
         "PriorityClass" => &[
             ("Name", "string", 0),
             ("Value", "integer", 0),
@@ -219,6 +226,16 @@ pub fn table(
                     json!([name(object), text(object, &["status", "phase"]), age])
                 }
                 "ConfigMap" => json!([name(object), count(object), age]),
+                "PodDisruptionBudget" => {
+                    let limit = |key: &str| match at(object, &["spec", key]) {
+                        Value::Null => "N/A".to_owned(),
+                        Value::String(text) => text.clone(),
+                        number => number.to_string(),
+                    };
+                    let (least, most) = (limit("minAvailable"), limit("maxUnavailable"));
+                    let allowed = &object["status"]["disruptionsAllowed"];
+                    json!([name(object), least, most, allowed, age])
+                }
                 "PriorityClass" => {
                     let is_default = object["globalDefault"] == true;
                     let policy = &object["preemptionPolicy"];

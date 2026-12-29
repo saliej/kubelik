@@ -124,6 +124,32 @@ struct RulesReviewSpec {
     namespace: String,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct Eviction {
+    #[prost(message, optional, tag = "2")]
+    options: Option<DeleteOptions>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DeleteOptions {
+    #[prost(int64, optional, tag = "1")]
+    grace_period_seconds: Option<i64>,
+    #[prost(message, optional, tag = "2")]
+    preconditions: Option<Preconditions>,
+    #[prost(string, optional, tag = "4")]
+    propagation_policy: Option<String>,
+    #[prost(string, repeated, tag = "5")]
+    dry_run: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Preconditions {
+    #[prost(string, optional, tag = "1")]
+    uid: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    resource_version: Option<String>,
+}
+
 /// Convert a body to the JSON form of the object.
 pub(super) fn decode(body: &[u8], kind: &str) -> Result<Value, ApiError> {
     let invalid = |error: &dyn std::fmt::Display| {
@@ -188,6 +214,20 @@ pub(super) fn decode(body: &[u8], kind: &str) -> Result<Value, ApiError> {
                 json["groups"] = spec.groups.into();
             }
             json!({"spec": json})
+        }
+        "Eviction" => {
+            let eviction = Eviction::decode(raw).map_err(|error| invalid(&error))?;
+            let options = eviction.options.unwrap_or_default();
+            let conditions = options.preconditions.unwrap_or_default();
+            json!({"deleteOptions": {
+                "gracePeriodSeconds": options.grace_period_seconds,
+                "preconditions": {
+                    "uid": conditions.uid,
+                    "resourceVersion": conditions.resource_version,
+                },
+                "propagationPolicy": options.propagation_policy,
+                "dryRun": options.dry_run,
+            }})
         }
         // There is nothing to ask besides the kind.
         _ => json!({}),

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::header::{AUTHORIZATION, HeaderName};
+use axum::http::header::{AUTHORIZATION, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -301,6 +301,9 @@ async fn method_not_allowed() -> ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = StatusCode::from_u16(self.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (code, Json(self.to_status())).into_response()
+        let details = self.details.as_ref();
+        let seconds = details.and_then(|details| details["retryAfterSeconds"].as_u64());
+        let retry = seconds.map(|seconds| [(RETRY_AFTER, seconds.to_string())]);
+        (code, retry, Json(self.to_status())).into_response()
     }
 }

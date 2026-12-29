@@ -174,6 +174,16 @@ async fn handle_objects(
             blocking(move || state.registry.bind(&scope, &name, &binding)).await?;
             return Ok((StatusCode::CREATED, Json(success(None))).into_response());
         }
+        Some("eviction") if scope.resource.kind == "Pod" => {
+            if method != Method::POST {
+                return Err(ApiError::method_not_allowed());
+            }
+            let eviction = parse(&headers, &body, "Eviction")?;
+            let options = parse_delete_options(&parameters, &eviction["deleteOptions"])?;
+            let name = name.unwrap_or_default();
+            blocking(move || state.registry.evict(&scope, &name, &options)).await?;
+            return Ok((StatusCode::CREATED, Json(success(None))).into_response());
+        }
         Some("token") if scope.resource.kind == "ServiceAccount" => {
             if method != Method::POST {
                 return Err(ApiError::method_not_allowed());
@@ -547,6 +557,13 @@ fn delete_options(
     } else {
         parse_json(headers, body)?
     };
+    parse_delete_options(parameters, &options)
+}
+
+fn parse_delete_options(
+    parameters: &Parameters,
+    options: &Value,
+) -> Result<DeleteOptions, ApiError> {
     if options["dryRun"]
         .as_array()
         .is_some_and(|list| !list.is_empty())

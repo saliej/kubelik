@@ -384,8 +384,9 @@ fn discovery_lists_the_resources() {
     assert_eq!(groups[3]["name"], "batch");
     assert_eq!(groups[4]["name"], "coordination.k8s.io");
     assert_eq!(groups[5]["name"], "discovery.k8s.io");
-    assert_eq!(groups[6]["name"], "rbac.authorization.k8s.io");
-    assert_eq!(groups[7]["name"], "scheduling.k8s.io");
+    assert_eq!(groups[6]["name"], "policy");
+    assert_eq!(groups[7]["name"], "rbac.authorization.k8s.io");
+    assert_eq!(groups[8]["name"], "scheduling.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],
@@ -1050,6 +1051,57 @@ fn roles_decide_what_users_can_do() {
     let path = format!("{bindings}/jane");
     assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
     assert_eq!(status("jane", "GET", PODS), 403);
+}
+
+#[test]
+fn evictions_respect_budgets() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let mut protected = pod("web");
+    protected["metadata"]["labels"] = json!({"app": "web"});
+    assert_eq!(server.create(PODS, &protected).status, 201);
+    let budgets = "/apis/policy/v1/namespaces/default/poddisruptionbudgets";
+    let budget = json!({
+        "metadata": {"name": "web"},
+        "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}},
+    });
+    assert_eq!(server.create(budgets, &budget).status, 201);
+    let set_status = |path: &str, status: &Value| {
+        let headers = "Content-Type: application/merge-patch+json\r\n";
+        let body = json!({"status": status}).to_string();
+        let path = format!("{path}/web/status");
+        assert_eq!(
+            server
+                .send(Some("admin"), "PATCH", &path, headers, &body)
+                .status,
+            200
+        );
+    };
+    let ready = json!([{"type": "Ready", "status": "True"}]);
+    set_status(PODS, &json!({"phase": "Running", "conditions": ready}));
+    let budget = format!("{budgets}/web");
+    let healthy = || server.get(Some("admin"), &budget).json()["status"]["currentHealthy"].clone();
+    let end = Instant::now() + Duration::from_secs(10);
+    while healthy() != 1 {
+        assert!(Instant::now() < end, "the budget is not updated");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let path = format!("{PODS}/web/eviction");
+    let evict = || {
+        server.create(
+            &path,
+            &json!({"kind": "Eviction", "metadata": {"name": "web"}}),
+        )
+    };
+    let refused = evict();
+    assert_eq!(refused.status, 429);
+    assert_eq!(
+        refused.json()["details"]["causes"][0]["reason"],
+        "DisruptionBudget"
+    );
+    let deleted = server.send(Some("admin"), "DELETE", &budget, "", "");
+    assert_eq!(deleted.status, 200);
+    assert_eq!(evict().status, 201);
 }
 
 #[test]
