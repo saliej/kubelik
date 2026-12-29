@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import socket
 import sys
 import tarfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -48,6 +49,13 @@ login = "Basic " + base64.b64encode(f"me:{sys.argv[2]}".encode()).decode()
 
 
 class Handler(BaseHTTPRequestHandler):
+    def handle(self):
+        # containerd tries TLS first. It continues without TLS if the answer looks like HTTP.
+        if self.connection.recv(1, socket.MSG_PEEK) == b"\x16":
+            self.wfile.write(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+        else:
+            super().handle()
+
     def do_GET(self):
         media_type, data = objects.get(self.path.rsplit("/", 1)[1], ("text/plain", b""))
         if self.headers.get("Authorization") != login:
