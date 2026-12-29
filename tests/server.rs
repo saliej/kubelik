@@ -387,10 +387,11 @@ fn discovery_lists_the_resources() {
     assert_eq!(groups[3]["name"], "batch");
     assert_eq!(groups[4]["name"], "coordination.k8s.io");
     assert_eq!(groups[5]["name"], "discovery.k8s.io");
-    assert_eq!(groups[6]["name"], "node.k8s.io");
-    assert_eq!(groups[7]["name"], "policy");
-    assert_eq!(groups[8]["name"], "rbac.authorization.k8s.io");
-    assert_eq!(groups[9]["name"], "scheduling.k8s.io");
+    assert_eq!(groups[6]["name"], "events.k8s.io");
+    assert_eq!(groups[7]["name"], "node.k8s.io");
+    assert_eq!(groups[8]["name"], "policy");
+    assert_eq!(groups[9]["name"], "rbac.authorization.k8s.io");
+    assert_eq!(groups[10]["name"], "scheduling.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],
@@ -669,6 +670,61 @@ fn dry_runs_answer_without_changes() {
         "Active"
     );
     assert_eq!(server.get(Some("admin"), &path).json(), before);
+}
+
+#[test]
+fn events_exist_in_two_groups() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let new = "/apis/events.k8s.io/v1/namespaces/default/events";
+    let core = "/api/v1/namespaces/default/events";
+    let event = json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {"name": "a"},
+        "eventTime": "2026-01-01T00:00:00.000000Z",
+        "reportingController": "example.com/test",
+        "reportingInstance": "test-1",
+        "action": "Testing",
+        "reason": "Tested",
+        "type": "Normal",
+        "note": "first",
+        "regarding": {"kind": "Pod", "name": "web", "namespace": "default"},
+    });
+    let mut incomplete = event.clone();
+    incomplete["action"] = Value::Null;
+    assert_eq!(server.create(new, &incomplete).status, 422);
+    let created = server.create(&format!("{new}?fieldValidation=Strict"), &event);
+    assert_eq!(created.status, 201, "{}", created.json());
+    assert_eq!(created.json()["regarding"], event["regarding"]);
+    let stored = server.get(Some("admin"), &format!("{core}/a")).json();
+    assert_eq!(stored["message"], "first");
+    assert_eq!(stored["involvedObject"], event["regarding"]);
+    assert_eq!(stored["reportingComponent"], "example.com/test");
+    let query = format!("{core}?fieldSelector=source=example.com/test");
+    let found = server.get(Some("admin"), &query).json();
+    assert_eq!(found["items"][0]["message"], "first");
+
+    let merge = "Content-Type: application/merge-patch+json\r\n";
+    let path = format!("{new}/a");
+    let patch = r#"{"note": "second"}"#;
+    let patched = server.send(Some("admin"), "PATCH", &path, merge, patch);
+    assert_eq!(patched.json()["note"], "second");
+    let mut changed = patched.json();
+    changed["series"] = json!({"count": 2, "lastObservedTime": "2026-01-01T00:00:00.000000Z"});
+    let replaced = server.send(Some("admin"), "PUT", &path, JSON, &changed.to_string());
+    assert_eq!(replaced.json()["series"]["count"], 2);
+    let list = |query: &str| server.get(Some("admin"), &format!("{new}?{query}")).json();
+    let found = list("fieldSelector=regarding.name=web");
+    assert_eq!(found["apiVersion"], "events.k8s.io/v1");
+    assert_eq!(found["items"][0]["note"], "second");
+    assert_eq!(found["items"][0]["apiVersion"], "events.k8s.io/v1");
+    assert_eq!(list("fieldSelector=regarding.name=db")["items"], json!([]));
+    assert_eq!(
+        server.request(Some("admin"), "DELETE", &path).json()["details"]["group"],
+        "events.k8s.io"
+    );
+    assert_eq!(server.get(Some("admin"), core).json()["items"], json!([]));
 }
 
 #[test]

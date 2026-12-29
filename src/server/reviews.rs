@@ -1,5 +1,6 @@
 //! Requests about identities, whose answers are not stored.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
 use super::http::{AppState, blocking};
-use super::resources::parse;
+use super::resources::{Format, format, parse};
 use crate::api::document::{is_deleting, items, now_timestamp, text, timestamp};
 use crate::api::pod::validate_lifetime;
 use crate::api::{ApiError, Cause, NODES, PODS, Review, SECRETS, SERVICE_ACCOUNTS, Scope};
@@ -46,6 +47,10 @@ pub(super) async fn respond(
     // The middleware always sets it. Without it, nobody has any permissions.
     let identity = identity.unwrap_or_else(|| Arc::new(Identity::anonymous()));
     let headers = request.headers().clone();
+    if format(&headers, &HashMap::new())? != Format::Object {
+        let message = "only the following media types are accepted: application/json";
+        return Err(ApiError::new(406, "NotAcceptable", message));
+    }
     let body = Bytes::from_request(request, &state)
         .await
         .map_err(|error| ApiError::bad_request(error.body_text()))?;

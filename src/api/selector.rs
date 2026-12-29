@@ -80,7 +80,11 @@ impl Filter {
             let path: Vec<_> = requirement.path.iter().map(String::as_str).collect();
             let actual = match at(document, &path) {
                 Value::String(text) => text.clone(),
-                Value::Null if requirement.path == ["spec", "unschedulable"] => "false".to_owned(),
+                Value::Null if path == ["spec", "unschedulable"] => "false".to_owned(),
+                // Events of newer clients only have a controller.
+                Value::Null if path == ["source", "component"] => {
+                    text(document, &["reportingComponent"]).to_owned()
+                }
                 Value::Null => String::new(),
                 other => other.to_string(),
             };

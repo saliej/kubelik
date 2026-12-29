@@ -27,6 +27,7 @@ const BATCH_SIZE: usize = 100;
 pub(super) async fn respond(
     state: AppState,
     scope: Scope,
+    shown: &'static Resource,
     format: Format,
     parameters: &HashMap<String, String>,
 ) -> Result<Response, ApiError> {
@@ -49,8 +50,7 @@ pub(super) async fn respond(
             return Err(ApiError::bad_request(message));
         }
     };
-    let resource = scope.resource;
-    let filter = filter(resource, parameters)?;
+    let filter = filter(shown, parameters)?;
     let start = start_revision(parameters)?;
     let revisions = state.registry.store().revisions();
 
@@ -66,7 +66,7 @@ pub(super) async fn respond(
     .await?;
 
     let mut stream = Stream {
-        resource,
+        resource: shown,
         format,
         filter,
         watch: Some(watch),

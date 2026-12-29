@@ -17,7 +17,7 @@ pub enum RowObject {
     Full,
 }
 
-/// Convert objects to a `meta.k8s.io/v1` table.
+/// Convert objects to a table of the group `meta.k8s.io`.
 pub fn table(
     resource: &Resource,
     objects: &[Value],

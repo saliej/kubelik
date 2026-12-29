@@ -17,7 +17,7 @@ use super::http::{AppState, blocking};
 use super::{protobuf, proxy, reviews, streams, watch};
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
-    Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, table,
+    Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -28,6 +28,8 @@ type Parameters = HashMap<String, String>;
 /// What a path refers to.
 struct Target {
     scope: Scope,
+    /// The type that the client sees. It can differ from the stored one.
+    shown: &'static Resource,
     name: Option<String>,
     subresource: Option<String>,
     /// What follows after `proxy`, for the server that gets the request.
@@ -38,7 +40,8 @@ struct Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
     Object,
-    Table(RowObject),
+    /// The version is the one of the table.
+    Table(RowObject, &'static str),
 }
 
 pub(super) async fn handle(
@@ -54,6 +57,7 @@ pub(super) async fn handle(
         name: Some(name),
         subresource: Some(subresource),
         rest,
+        shown: _,
     }) = parse_path(request.uri().path())
         && scope.resource.has_connections(&subresource)
     {
@@ -91,7 +95,7 @@ pub(super) fn action(method: &Method, uri: &Uri) -> Action {
             target,
         };
     };
-    let resource = target.scope.resource;
+    let resource = target.shown;
     // Invalid parameters are refused later.
     let parameters = Query::<Parameters>::try_from_uri(uri).map(|Query(all)| all);
     let parameters = parameters.unwrap_or_default();
@@ -164,6 +168,7 @@ async fn handle_objects(
 
     let Target {
         scope,
+        shown,
         name,
         subresource,
         rest: _,
@@ -217,20 +222,23 @@ async fn handle_objects(
     let Some(name) = name else {
         return match method {
             Method::GET if is_true(&parameters, "watch") => {
-                watch::respond(state, scope, format, &parameters).await
+                watch::respond(state, scope, shown, format, &parameters).await
             }
-            Method::GET => list(state, scope, format, &parameters).await,
+            Method::GET => list(state, scope, shown, format, &parameters).await,
             // Objects are created in a specific namespace.
             Method::POST if scope.namespace.is_some() == scope.resource.namespaced => {
-                let document = parse_json(&headers, &body)?;
+                let mut document = parse_json(&headers, &body)?;
                 let validation = field_validation(&parameters)?;
-                let resource = scope.resource;
+                if shown.is_new_event() {
+                    event::check_new(&document)?;
+                    document = event::from_new(&document)?;
+                }
                 let written =
                     blocking(move || registry.create_if(&scope, document, validation, &guard))
                         .await?;
                 Ok(written_response(
                     StatusCode::CREATED,
-                    resource,
+                    shown,
                     format,
                     written,
                 ))
@@ -240,14 +248,13 @@ async fn handle_objects(
                 if scope.namespace.is_some() == scope.resource.namespaced
                     && scope.resource.can_delete_all() =>
             {
-                let resource = scope.resource;
                 let options = delete_options(&headers, &body)?;
                 let registry = registry_for(registry, &options)?;
                 let options = parse_delete_options(&parameters, &options)?;
-                let filter = filter(resource, &parameters)?;
+                let filter = filter(shown, &parameters)?;
                 let (items, revision) =
                     blocking(move || registry.delete_all(&scope, &filter, &options)).await?;
-                Ok(list_response(resource, format, &items, revision))
+                Ok(list_response(shown, format, items, revision))
             }
             _ => Err(ApiError::method_not_allowed()),
         };
@@ -278,14 +285,17 @@ async fn handle_objects(
         return Ok(Json(answer).into_response());
     }
 
-    let resource = scope.resource;
+    let resource = shown;
     match method {
         Method::GET => {
             let document = blocking(move || state.registry.get(&scope, &name)).await?;
             Ok(Json(represent(resource, format, document)).into_response())
         }
         Method::PUT => {
-            let document = parse_json(&headers, &body)?;
+            let mut document = parse_json(&headers, &body)?;
+            if shown.is_new_event() {
+                document = event::from_new(&document)?;
+            }
             let validation = field_validation(&parameters)?;
             let written = blocking(move || {
                 registry.update_if(&scope, &name, part, &document, validation, &guard)
@@ -299,6 +309,9 @@ async fn handle_objects(
             let validation = field_validation(&parameters)?;
             let written = blocking(move || {
                 let patch = (patch_type, &patch);
+                if shown.is_new_event() {
+                    return registry.patch_new_event(&scope, &name, patch, validation, &guard);
+                }
                 registry.patch_if(&scope, &name, part, patch, validation, &guard)
             })
             .await?;
@@ -327,6 +340,7 @@ async fn handle_objects(
 async fn list(
     state: AppState,
     scope: Scope,
+    shown: &'static Resource,
     format: Format,
     parameters: &Parameters,
 ) -> Result<Response, ApiError> {
@@ -338,26 +352,25 @@ async fn list(
             "resourceVersionMatch=Exact is not supported",
         ));
     }
-    let resource = scope.resource;
-    let filter = filter(resource, parameters)?;
+    let filter = filter(shown, parameters)?;
     let (items, revision) = blocking(move || state.registry.list(&scope, &filter)).await?;
-    Ok(list_response(resource, format, &items, revision))
+    Ok(list_response(shown, format, items, revision))
 }
 
 fn list_response(
     resource: &Resource,
     format: Format,
-    items: &[Value],
+    items: Vec<Value>,
     revision: Revision,
 ) -> Response {
     let metadata = json!({"resourceVersion": revision.to_string()});
     Json(match format {
-        Format::Table(row_object) => table(resource, items, metadata, row_object),
+        Format::Table(..) => to_table(resource, format, &items, metadata),
         Format::Object => json!({
             "kind": resource.list_kind(),
             "apiVersion": resource.api_version(),
             "metadata": metadata,
-            "items": items,
+            "items": show(resource, items),
         }),
     })
     .into_response()
@@ -419,9 +432,10 @@ fn parse_path(path: &str) -> Option<Target> {
     }
     Some(Target {
         scope: Scope {
-            resource,
+            resource: resource.stored(),
             namespace,
         },
+        shown: resource,
         name: name.map(str::to_owned),
         subresource: subresource.map(str::to_owned),
         rest,
@@ -429,7 +443,7 @@ fn parse_path(path: &str) -> Option<Target> {
 }
 
 /// Choose the first representation in the `Accept` header that the server supports.
-fn format(headers: &HeaderMap, parameters: &Parameters) -> Result<Format, ApiError> {
+pub(super) fn format(headers: &HeaderMap, parameters: &Parameters) -> Result<Format, ApiError> {
     let Some(accept) = headers.get(ACCEPT) else {
         return Ok(Format::Object);
     };
@@ -450,7 +464,10 @@ fn format(headers: &HeaderMap, parameters: &Parameters) -> Result<Format, ApiErr
         match (parts.get("as"), parts.get("g"), parts.get("v")) {
             (None, _, _) => return Ok(Format::Object),
             (Some(&"Table"), Some(&"meta.k8s.io"), Some(&"v1")) => {
-                return Ok(Format::Table(row_object));
+                return Ok(Format::Table(row_object, "meta.k8s.io/v1"));
+            }
+            (Some(&"Table"), Some(&"meta.k8s.io"), Some(&"v1beta1")) => {
+                return Ok(Format::Table(row_object, "meta.k8s.io/v1beta1"));
             }
             _ => {}
         }
@@ -465,12 +482,40 @@ fn format(headers: &HeaderMap, parameters: &Parameters) -> Result<Format, ApiErr
 /// Convert one object to the requested representation.
 pub(super) fn represent(resource: &Resource, format: Format, document: Value) -> Value {
     match format {
-        Format::Object => document,
-        Format::Table(row_object) => {
+        Format::Object => show(resource, vec![document]).remove(0),
+        Format::Table(..) => {
             let metadata = json!({"resourceVersion": document["metadata"]["resourceVersion"]});
-            table(resource, &[document], metadata, row_object)
+            to_table(resource, format, &[document], metadata)
         }
     }
+}
+
+/// Convert stored objects to the type that the client sees.
+fn show(resource: &Resource, objects: Vec<Value>) -> Vec<Value> {
+    if resource.is_new_event() {
+        objects.iter().map(event::to_new).collect()
+    } else {
+        objects
+    }
+}
+
+fn to_table(resource: &Resource, format: Format, objects: &[Value], metadata: Value) -> Value {
+    let Format::Table(row_object, version) = format else {
+        return Value::Null;
+    };
+    let mut table = table(resource, objects, metadata, row_object);
+    table["apiVersion"] = version.into();
+    for row in table["rows"].as_array_mut().into_iter().flatten() {
+        match row_object {
+            RowObject::Nothing => {}
+            RowObject::Metadata => row["object"]["apiVersion"] = version.into(),
+            RowObject::Full if resource.is_new_event() => {
+                row["object"] = event::to_new(&row["object"]);
+            }
+            RowObject::Full => {}
+        }
+    }
+    table
 }
 
 fn written_response(
@@ -646,9 +691,17 @@ fn parse_delete_options(
     })
 }
 
-pub(super) fn filter(resource: &Resource, parameters: &Parameters) -> Result<Filter, ApiError> {
+pub(super) fn filter(
+    resource: &'static Resource,
+    parameters: &Parameters,
+) -> Result<Filter, ApiError> {
     let get = |name: &str| parameters.get(name).map_or("", String::as_str);
-    Filter::parse(resource, get("labelSelector"), get("fieldSelector"))
+    let labels = get("labelSelector");
+    if resource.is_new_event() {
+        let fields = event::translate_selector(get("fieldSelector"));
+        return Filter::parse(resource.stored(), labels, &fields);
+    }
+    Filter::parse(resource, labels, get("fieldSelector"))
 }
 
 pub(super) fn is_true(parameters: &Parameters, name: &str) -> bool {

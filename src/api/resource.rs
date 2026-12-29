@@ -238,6 +238,18 @@ pub static EVENTS: Resource = Resource {
     ..BASE
 };
 
+/// The same events with other names of the fields. The server converts them, so that this type is
+/// not one of [`RESOURCES`].
+pub static NEW_EVENTS: Resource = Resource {
+    group: "events.k8s.io",
+    kind: "Event",
+    plural: "events",
+    singular: "event",
+    short_names: &["ev"],
+    has_status: false,
+    ..BASE
+};
+
 pub static CONTROLLER_REVISIONS: Resource = Resource {
     group: "apps",
     kind: "ControllerRevision",
@@ -585,9 +597,19 @@ impl Resource {
         Self::in_group(group).find(|resource| resource.plural == plural)
     }
 
+    /// The type in which the objects are stored.
+    pub fn stored(&'static self) -> &'static Resource {
+        if self.is_new_event() { &EVENTS } else { self }
+    }
+
+    pub(crate) fn is_new_event(&self) -> bool {
+        self.group == NEW_EVENTS.group
+    }
+
     pub fn in_group(group: &str) -> impl Iterator<Item = &'static Resource> {
         RESOURCES
             .into_iter()
+            .chain([&NEW_EVENTS])
             .filter(move |resource| resource.group == group)
     }
 
@@ -596,6 +618,7 @@ impl Resource {
         let mut groups: Vec<_> = RESOURCES
             .iter()
             .map(|resource| resource.group)
+            .chain([NEW_EVENTS.group])
             .chain(REVIEWS.iter().map(|review| review.group))
             .filter(|group| !group.is_empty())
             .collect();
