@@ -10,7 +10,7 @@ The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [
 
 ## Build and test
 
-Requires Rust stable with edition 2024 support.
+Requires `rustup`, which installs the Rust version pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo build --release

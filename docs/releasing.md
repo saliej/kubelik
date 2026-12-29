@@ -4,8 +4,7 @@ Background: [ADR 0005](decisions/0005-release-artifacts-and-signing.md).
 
 ## Requirements
 
-- Rust with both musl targets:
-  `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`
+- `rustup`, which installs the pinned Rust version and both musl targets
 - `git`, GNU `tar`, `gzip`, `sha256sum`, and `readelf` (binutils)
 - `minisign`, only for signing
 
@@ -22,7 +21,7 @@ timestamps come from the latest commit.
 
 ## Sign
 
-Compare `SHA256SUMS` with the one built by CI for the same commit and Rust version, then:
+Compare `SHA256SUMS` with the one built by CI for the same commit, then:
 
 ```sh
 MINISIGN_SECRET_KEY=/path/to/konex.key scripts/build-release.sh
