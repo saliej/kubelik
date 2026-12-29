@@ -558,8 +558,8 @@ impl Worker {
             .map_or(0, |latest| state::attempt(&latest.status) + 1);
         let config = spec::container(&context, container, attempt, image)
             .map_err(|error| (CONFIGURATION_ERROR, error))?;
-        let message = spec::message_file(&context.directory, container_name);
-        fs::write(message, "").map_err(|error| ("CreateContainerError", error.to_string()))?;
+        spec::create_message_file(&context.directory, container_name)
+            .map_err(|error| ("CreateContainerError", error.to_string()))?;
         let attempt = sandbox
             .metadata
             .as_ref()

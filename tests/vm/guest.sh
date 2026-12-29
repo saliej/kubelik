@@ -206,7 +206,7 @@ spec:
         - |
           {
             [ "$MODE $PASSWORD $(cat /login/password)" = "fast hunter2 hunter2" ] || exit 1
-            ! touch /app/new || exit 1
+            ! touch /app/new 2>/dev/null || exit 1
             until [ "$(cat /app/app.conf)" = new ]; do sleep 0.1; done
             cat /one/app.conf
           } >/dev/termination-log 2>&1

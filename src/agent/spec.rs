@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -702,6 +703,13 @@ pub(super) fn message_file(directory: &Path, container: &str) -> PathBuf {
     directory.join("messages").join(container)
 }
 
+/// Create an empty file for the message, which containers with any user can write.
+pub(super) fn create_message_file(directory: &Path, container: &str) -> io::Result<()> {
+    let path = message_file(directory, container);
+    fs::write(&path, "")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o666))
+}
+
 /// Create the files and directories that the Pod needs on the host.
 pub(super) fn prepare(context: &Context) -> io::Result<()> {
     let pod = context.pod;
@@ -1025,6 +1033,9 @@ mod tests {
         fs::write(data.join("file"), "contents").expect("write");
         prepare(&context).expect("prepare again");
         assert!(data.join("file").exists());
+        create_message_file(directory.path(), "main").expect("create message file");
+        let message = fs::metadata(directory.path().join("messages/main")).expect("metadata");
+        assert_eq!(message.permissions().mode() & 0o777, 0o666);
         let hosts = fs::read_to_string(directory.path().join("hosts")).expect("read hosts");
         assert!(hosts.contains("10.42.0.7\tweb\n"), "{hosts}");
 
