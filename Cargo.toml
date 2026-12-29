@@ -2,7 +2,7 @@
 name = "konex"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.101"
 description = "Konex — a lightweight Kubernetes distribution for your own machine"
 publish = false
 
