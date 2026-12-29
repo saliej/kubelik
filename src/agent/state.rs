@@ -32,7 +32,9 @@ impl Backoff {
     /// Record the end of a container. The first restart is immediate.
     pub(super) fn exit(&mut self, status: &ContainerStatus) {
         let finished = from_nanoseconds(status.finished_at);
-        if finished - from_nanoseconds(status.started_at) >= HEALTHY_AFTER {
+        // The start is zero if the program could not start at all.
+        let has_run = status.started_at > 0;
+        if has_run && finished - from_nanoseconds(status.started_at) >= HEALTHY_AFTER {
             self.failures = 0;
         }
         self.not_before = (self.failures > 0).then(|| finished + self.delay());
@@ -850,6 +852,14 @@ mod tests {
         assert_eq!(delays, [0, 10, 20, 40, 80, 160, 300, 300]);
         assert_eq!(exit(600), 0);
         assert_eq!(exit(1), 10);
+
+        let mut status = container("a", 0, Some(128)).status;
+        status.started_at = 0;
+        let mut backoff = Backoff::default();
+        backoff.exit(&status);
+        assert!(backoff.not_before.is_none());
+        backoff.exit(&status);
+        assert!(backoff.not_before.is_some());
     }
 
     #[test]
