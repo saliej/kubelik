@@ -58,6 +58,10 @@ impl Filter {
         })
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.fields.is_empty()
+    }
+
     /// The name, if only the object with this name can match.
     pub(crate) fn name(&self) -> Option<&str> {
         let mut fields = self.fields.iter();

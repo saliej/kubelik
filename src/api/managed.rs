@@ -148,6 +148,7 @@ fn subresource(part: Part) -> &'static str {
         Part::Status => "status",
         Part::EphemeralContainers => "ephemeralcontainers",
         Part::Scale => "scale",
+        Part::Finalizers => "finalize",
     }
 }
 
@@ -175,7 +176,7 @@ impl Writer<'_> {
                 fields.take("status");
                 fields
             }
-            Part::Main | Part::Scale => fields,
+            Part::Main | Part::Scale | Part::Finalizers => fields,
             Part::Status => {
                 let mut result = Fields::default();
                 result.restore("status", fields.take("status"));

@@ -10,6 +10,8 @@ pub struct ApiError {
     pub reason: &'static str,
     pub message: String,
     pub details: Option<Value>,
+    /// What continues a list whose first part is too old.
+    pub next: Option<String>,
 }
 
 /// One violated rule in an object.
@@ -74,6 +76,7 @@ impl ApiError {
             reason,
             message: message.into(),
             details: None,
+            next: None,
         }
     }
 
@@ -168,6 +171,7 @@ impl ApiError {
                     }))
                     .collect::<Vec<_>>(),
             })),
+            next: None,
         }
     }
 
@@ -181,6 +185,7 @@ impl ApiError {
                 "group": resource.group,
                 "kind": resource.plural,
             })),
+            next: None,
         }
     }
 
@@ -196,6 +201,9 @@ impl ApiError {
         });
         if let Some(details) = &self.details {
             status["details"] = details.clone();
+        }
+        if let Some(next) = &self.next {
+            status["metadata"]["continue"] = next.as_str().into();
         }
         status
     }

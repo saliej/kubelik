@@ -2598,6 +2598,31 @@ fn an_object_stays_as_long_as_one_owner() {
 }
 
 #[test]
+fn objects_that_own_each_other_can_be_deleted() {
+    let cluster = Cluster::new();
+    let names = ["a", "b", "c"];
+    let maps = names.map(|name| {
+        let config = json!({"metadata": {"name": name}});
+        cluster.create(&CONFIG_MAPS, config)
+    });
+    for (index, name) in names.iter().enumerate() {
+        let mut owner = owned_by(&CONFIG_MAPS, &maps[(index + 2) % 3]);
+        owner["blockOwnerDeletion"] = true.into();
+        let patch = json!({"metadata": {"ownerReferences": [owner]}});
+        cluster.patch(&CONFIG_MAPS, name, Part::Main, patch);
+    }
+    cluster.settle();
+    let count = || {
+        let maps = cluster.list(&CONFIG_MAPS);
+        maps.iter().filter(|map| names.contains(&name(map))).count()
+    };
+    assert_eq!(count(), 3);
+    cluster.delete(&CONFIG_MAPS, "a", Propagation::Foreground);
+    cluster.settle();
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn recreate_waits_even_without_a_history() {
     let cluster = Cluster::new();
     let mut document = deployment(2, "nginx:1");

@@ -18,6 +18,7 @@ mod managed;
 mod namespace;
 mod networking;
 mod node;
+mod page;
 mod patch;
 pub(crate) mod pod;
 mod priority;
@@ -45,6 +46,7 @@ use tracing::warn;
 pub(crate) use autoscaling::rules as scaling_rules;
 pub(crate) use disruption::protects;
 pub use error::{ApiError, Cause};
+pub use page::{Listed, Page};
 pub(crate) use pod::totals;
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
@@ -134,6 +136,8 @@ pub enum Part {
     EphemeralContainers,
     /// The number of replicas.
     Scale,
+    /// What keeps a deleted namespace.
+    Finalizers,
 }
 
 /// A stored object and warnings for the client.
@@ -196,6 +200,8 @@ pub struct Registry {
     locks: Arc<Locks>,
     /// Who makes the changes, for `managedFields`.
     manager: Arc<str>,
+    /// Fields that occur more than once in the request.
+    duplicates: Arc<[String]>,
 }
 
 #[derive(Default)]
@@ -216,6 +222,7 @@ impl Registry {
             store,
             locks: Arc::default(),
             manager: "konex".into(),
+            duplicates: Arc::default(),
         };
         let scope = Scope {
             resource: &NAMESPACES,
@@ -267,6 +274,7 @@ impl Registry {
             store: self.store.dry_run(),
             locks: self.locks.clone(),
             manager: self.manager.clone(),
+            duplicates: self.duplicates.clone(),
         }
     }
 
@@ -276,6 +284,17 @@ impl Registry {
             store: self.store.clone(),
             locks: self.locks.clone(),
             manager: manager.into(),
+            duplicates: self.duplicates.clone(),
+        }
+    }
+
+    /// The same registry for one request, in which these fields occur more than once.
+    pub fn with_duplicates(&self, duplicates: Vec<String>) -> Self {
+        Self {
+            store: self.store.clone(),
+            locks: self.locks.clone(),
+            manager: self.manager.clone(),
+            duplicates: duplicates.into(),
         }
     }
 
@@ -349,6 +368,24 @@ impl Registry {
         ))
     }
 
+    /// Get a part of a list, or the list as of an earlier revision.
+    pub fn list_page(
+        &self,
+        scope: &Scope,
+        filter: &Filter,
+        page: &Page,
+    ) -> Result<Listed, ApiError> {
+        let after = page.after.as_ref();
+        let after = after.map_or(("", ""), |(namespace, name)| (namespace, name));
+        let list = self
+            .store
+            .list_part(&scope.selector(), page.revision, after)
+            .map_err(|error| page.explain(error))?;
+        let documents = list.items.into_iter().map(to_document);
+        let documents = documents.filter(|document| filter.matches(document));
+        Ok(page.cut(documents.collect(), list.revision, filter.is_empty()))
+    }
+
     pub fn watch(&self, scope: &Scope, after: Revision) -> Result<Watch, ApiError> {
         Ok(self.store.watch(scope.selector(), after)?)
     }
@@ -390,7 +427,7 @@ impl Registry {
                 "resourceVersion should not be set on objects to be created",
             ));
         }
-        let warnings = check_fields(resource, &document, None, validation)?;
+        let warnings = check_fields(resource, &document, None, validation, &self.duplicates)?;
 
         let prefix = text(&document, &["metadata", "generateName"]).to_owned();
         let generated = name(&document).is_empty() && !prefix.is_empty();
@@ -591,7 +628,7 @@ impl Registry {
         let mut config = config.clone();
         set_identity(scope, &mut config)?;
         // The types have to be right before fields can be merged.
-        check_fields(scope.resource, &config, None, FieldValidation::Ignore)?;
+        check_fields(scope.resource, &config, None, FieldValidation::Ignore, &[])?;
         let writer = self.writer(scope.resource, part);
         loop {
             let written = self.modify(scope, name, part, validation, guard, |old| {
@@ -833,8 +870,16 @@ impl Registry {
             .namespaces
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut is_empty = true;
-        for resource in RESOURCES.into_iter().filter(|resource| resource.namespaced) {
+        let mut remaining = namespace::Remaining::default();
+        // Running programs can need the other objects until the end, such as NetworkPolicies.
+        let others = RESOURCES.into_iter().filter(|resource| {
+            let is_pod = resource.kind == PODS.kind;
+            resource.namespaced && !is_pod
+        });
+        for resource in [&PODS].into_iter().chain(others) {
+            if resource.kind != PODS.kind && remaining.has_pods() {
+                break;
+            }
             let contents = Scope {
                 resource,
                 namespace: Some(name.to_owned()),
@@ -843,18 +888,28 @@ impl Registry {
                 let options = DeleteOptions::default();
                 match self.mark_or_remove(&contents, &object.key.name, &options) {
                     Ok(Deleted::Removed(_)) => {}
-                    Ok(Deleted::Terminating(_)) => is_empty = false,
+                    Ok(Deleted::Terminating(object)) => remaining.add(resource, &object),
                     Err(error) if error.reason == "NotFound" => {}
                     Err(error) => return Err(error),
                 }
             }
         }
-        while is_empty
-            && let Some(object) = self.store.get(&key)?
+        while let Some(object) = self.store.get(&key)?
             && is_deleting(&object.value)
-            && !has_finalizers(&object.value)
         {
-            match self.store.delete(&key, Some(object.revision)) {
+            let mut new = object.value.clone();
+            remaining.describe(&mut new);
+            let is_done = remaining.is_empty()
+                && !has_finalizers(&object.value)
+                && !namespace::has_finalizers(&object.value);
+            let result = if is_done {
+                self.store.delete(&key, Some(object.revision))
+            } else if new != object.value {
+                self.store.update(&key, object.revision, new)
+            } else {
+                break;
+            };
+            match result {
                 Ok(_) | Err(StoreError::NotFound(_)) => break,
                 Err(StoreError::Conflict { .. }) => {}
                 Err(error) => return Err(error.into()),
@@ -898,7 +953,8 @@ impl Registry {
             if !requested_name.is_empty() && requested_name != name {
                 return Err(wrong_name(name, requested_name));
             }
-            let warnings = check_fields(resource, &changed, Some(&old), validation)?;
+            let warnings =
+                check_fields(resource, &changed, Some(&old), validation, &self.duplicates)?;
 
             let requested = at(&changed, &["metadata", "managedFields"]).clone();
             let mut new = combine(resource, part, &old, changed);
@@ -915,13 +971,13 @@ impl Registry {
             }
             let mut causes = match part {
                 Part::Main | Part::Scale => self.allocate(resource, &mut new, Some(&old))?,
-                Part::Status | Part::EphemeralContainers => Vec::new(),
+                Part::Status | Part::EphemeralContainers | Part::Finalizers => Vec::new(),
             };
             validation::metadata(resource, &new, &mut causes);
             (resource.validate)(&new, &mut causes);
             match part {
                 Part::Main | Part::Scale => (resource.validate_update)(&new, &old, &mut causes),
-                Part::Status => {}
+                Part::Status | Part::Finalizers => {}
                 Part::EphemeralContainers => {
                     pod::validate_ephemeral_update(&new, &old, &mut causes);
                 }
@@ -1204,19 +1260,20 @@ fn set_identity(scope: &Scope, document: &mut Value) -> Result<(), ApiError> {
 
 /// The form in which a new object would be stored, apart from the values that the server assigns.
 pub(crate) fn complete(resource: &Resource, document: &Value) -> Result<Value, ApiError> {
-    check_fields(resource, document, None, FieldValidation::Ignore)?;
+    check_fields(resource, document, None, FieldValidation::Ignore, &[])?;
     let mut document = document.clone();
     (resource.set_defaults)(&mut document);
     Ok(document)
 }
 
 /// Check the types of all fields, and handle unknown ones. Unknown fields that the object already
-/// had are accepted.
+/// had are accepted. The request has some fields more than once.
 fn check_fields(
     resource: &Resource,
     document: &Value,
     old: Option<&Value>,
     validation: FieldValidation,
+    duplicates: &[String],
 ) -> Result<Vec<String>, ApiError> {
     let version = Resource::version(resource.group);
     let decode = |document: &Value| {
@@ -1239,6 +1296,11 @@ fn check_fields(
         .into_iter()
         .filter(|field| !existing.contains(field))
         .map(|field| format!("unknown field {field:?}"))
+        .chain(
+            duplicates
+                .iter()
+                .map(|field| format!("duplicate field {field:?}")),
+        )
         .collect();
     if validation == FieldValidation::Strict && !warnings.is_empty() {
         return Err(ApiError::bad_request(format!(
@@ -1263,6 +1325,11 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
                 value => set_metadata(&mut new, key, value.clone()),
             }
         }
+        return new;
+    }
+    if part == Part::Finalizers {
+        let mut new = old.clone();
+        new["spec"]["finalizers"] = changed["spec"]["finalizers"].take();
         return new;
     }
     if part == Part::EphemeralContainers {
@@ -1294,6 +1361,10 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
             Value::Null => remove_metadata(&mut changed, key),
             value => set_metadata(&mut changed, key, value.clone()),
         }
+    }
+    if resource.kind == "Namespace" {
+        // They have their own subresource.
+        changed["spec"] = old["spec"].clone();
     }
     remove_metadata(&mut changed, "selfLink");
     (resource.set_defaults)(&mut changed);

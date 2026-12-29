@@ -359,7 +359,11 @@ fn a_version_1_datastore_is_upgraded() {
     drop(store);
     rusqlite::Connection::open(fixture.database())
         .expect("open")
-        .execute_batch("ALTER TABLE events DROP COLUMN previous; PRAGMA user_version = 1;")
+        .execute_batch(
+            "ALTER TABLE events DROP COLUMN previous;
+             ALTER TABLE events DROP COLUMN previous_revision;
+             PRAGMA user_version = 1;",
+        )
         .expect("downgrade");
 
     let store = fixture.open();
@@ -372,6 +376,48 @@ fn a_version_1_datastore_is_upgraded() {
         .map(|event| event.previous)
         .collect();
     assert_eq!(previous, [None, Some(json!({"v": 1}))]);
+}
+
+#[test]
+fn lists_can_show_an_earlier_revision() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let names = ["a", "b", "c", "d"].map(|name| pod("x", name));
+    for key in &names[..3] {
+        store.create(key, json!({"v": 1})).expect("create");
+    }
+    store.create(&pod("y", "a"), json!({})).expect("create");
+    let selector = pods(Some("x"));
+    let states = |store: &Store| {
+        let list = |at| store.list_part(&selector, Some(at), ("", ""));
+        (3..=9)
+            .map(|at| list(at).expect("list"))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![store.list(&selector).expect("list")];
+    expected[0].revision = 3;
+    let mut remember = || expected.push(store.list(&selector).expect("list"));
+    remember();
+    store.update(&names[1], 2, json!({"v": 2})).expect("update");
+    remember();
+    store.delete(&names[0], None).expect("delete");
+    remember();
+    store.update(&names[1], 5, json!({"v": 3})).expect("update");
+    remember();
+    store.create(&names[3], json!({"v": 1})).expect("create");
+    remember();
+    store.create(&names[0], json!({"v": 9})).expect("create");
+    remember();
+    assert_eq!(states(&store), expected);
+
+    let part = store.list_part(&selector, Some(4), ("x", "b"));
+    assert_eq!(part.expect("list").items, expected[1].items[2..]);
+    let future = store.list_part(&selector, Some(10), ("", ""));
+    assert!(matches!(future, Err(StoreError::FutureRevision { .. })));
+    store.compact(5).expect("compact");
+    let list = |at| store.list_part(&selector, Some(at), ("", ""));
+    assert!(matches!(list(4), Err(StoreError::Compacted { .. })));
+    assert_eq!(list(5).expect("list"), expected[2]);
 }
 
 /// Overwrite everything after the first page, which holds the header.

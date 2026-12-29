@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use rusqlite::params;
 use serde_json::Value;
 
-use super::store::{current_revision, read_object};
+use super::store::{compacted_revision, current_revision, read_object};
 use super::{Object, Revision, Selector, Store, StoreError};
 
 /// Events read from the log at once.
@@ -107,9 +107,7 @@ impl Watch {
     fn fill(&mut self) -> Result<(), StoreError> {
         // The connection stays locked, so all three reads see the same state.
         let connection = self.store.connection();
-        let compacted: Revision = connection
-            .prepare_cached("SELECT compacted FROM state")?
-            .query_row([], |row| row.get(0))?;
+        let compacted = compacted_revision(&connection)?;
         if self.position < compacted {
             return Err(StoreError::Compacted {
                 requested: self.position,

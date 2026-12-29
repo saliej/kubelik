@@ -1,8 +1,10 @@
 //! Deletion of objects whose owners are gone.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Value, json};
 
-use super::{Pass, controller_uid, namespace, scope_of, uid};
+use super::{Pass, namespace, scope_of, uid};
 use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::{
     ApiError, DeleteOptions, EVENTS, FOREGROUND_FINALIZER, ORPHAN_FINALIZER, Part, Propagation,
@@ -26,6 +28,7 @@ pub(super) fn collect(pass: &mut Pass) -> Result<(), ApiError> {
         let result = collect_dependent(pass, resource, object);
         pass.check(object, result);
     }
+    let ancestors = Ancestors::new(&dependents);
     for (resource, object) in &objects {
         let finalizers = items(at(object, &["metadata", "finalizers"]));
         let has = |finalizer: &str| finalizers.iter().any(|entry| entry == finalizer);
@@ -42,11 +45,54 @@ pub(super) fn collect(pass: &mut Pass) -> Result<(), ApiError> {
                 })
                 .copied()
                 .collect();
-            let result = finalize(pass, resource, object, &own, has(ORPHAN_FINALIZER));
+            let result = finalize(
+                pass,
+                resource,
+                object,
+                &own,
+                &ancestors,
+                has(ORPHAN_FINALIZER),
+            );
             pass.check(object, result);
         }
     }
     Ok(())
+}
+
+/// Who owns whom, directly.
+struct Ancestors<'a>(HashMap<&'a str, Vec<&'a str>>);
+
+impl<'a> Ancestors<'a> {
+    fn new(dependents: &[&'a (&'static Resource, Value)]) -> Self {
+        let owners = dependents.iter().map(|(_, object)| {
+            let owners = owners(object).iter().map(|owner| text(owner, &["uid"]));
+            (uid(object), owners.collect())
+        });
+        Self(owners.collect())
+    }
+
+    /// Whether `other` owns an object, or one of its owners, and so on.
+    fn contains(&self, object: &'a Value, other: &Value) -> bool {
+        let mut seen = HashSet::new();
+        let mut open = vec![uid(object)];
+        while let Some(next) = open.pop() {
+            for owner in self.0.get(next).into_iter().flatten() {
+                if *owner == uid(other) {
+                    return true;
+                }
+                if seen.insert(*owner) {
+                    open.push(owner);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Whether an owner has to wait until a dependent is gone.
+fn blocks(dependent: &Value, owner: &Value) -> bool {
+    let mut references = owners(dependent).iter();
+    references.any(|entry| entry["uid"] == uid(owner) && entry["blockOwnerDeletion"] == true)
 }
 
 fn owners(object: &Value) -> &[Value] {
@@ -111,6 +157,7 @@ fn finalize(
     resource: &'static Resource,
     object: &Value,
     dependents: &[&(&'static Resource, Value)],
+    ancestors: &Ancestors,
     orphan: bool,
 ) -> Result<(), ApiError> {
     let mut is_done = true;
@@ -121,7 +168,9 @@ fn finalize(
             let patch = json!({"metadata": {"ownerReferences": others}});
             pass.patch(dependent_resource, dependent, Part::Main, patch)?;
         } else {
-            is_done &= controller_uid(dependent) != Some(uid(object));
+            // Objects that own each other would wait for each other forever.
+            let is_circle = is_deleting(dependent) && ancestors.contains(object, dependent);
+            is_done &= is_circle || !blocks(dependent, object);
             if !is_deleting(dependent) {
                 delete(pass, dependent_resource, dependent, Propagation::Foreground)?;
             }

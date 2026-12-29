@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -17,7 +18,7 @@ const APPLICATION_ID: i64 = 0x4b4e_4558;
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Entry N upgrades schema version N to N + 1. Released entries must never change.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
     CREATE TABLE state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -49,6 +50,8 @@ const MIGRATIONS: [&str; 2] = [
     // The document before the change, so that watches can tell when an object starts or stops
     // matching a selector. It is NULL for new objects and for events of version 1.
     "ALTER TABLE events ADD COLUMN previous TEXT;",
+    // The revision of that document, for lists as of an earlier revision.
+    "ALTER TABLE events ADD COLUMN previous_revision INTEGER;",
 ];
 
 /// Identifies one object. The core API group and the namespace of cluster-scoped objects are
@@ -259,7 +262,7 @@ impl Store {
                     revision,
                     document
                 ])?;
-            let previous = Some(&previous.value);
+            let previous = Some(&previous);
             record(
                 transaction,
                 EventType::Modified,
@@ -298,7 +301,7 @@ impl Store {
                 key,
                 revision,
                 &object.value,
-                Some(&object.value),
+                Some(&object),
             )?;
             if self.dry_run {
                 return Ok(object);
@@ -312,23 +315,51 @@ impl Store {
     }
 
     pub fn list(&self, selector: &Selector) -> Result<ObjectList, StoreError> {
-        // The connection is locked for both reads, so they see the same revision.
+        self.list_part(selector, None, ("", ""))
+    }
+
+    /// List the objects that come after a namespace and a name, optionally as of an earlier
+    /// revision.
+    pub fn list_part(
+        &self,
+        selector: &Selector,
+        at: Option<Revision>,
+        after: (&str, &str),
+    ) -> Result<ObjectList, StoreError> {
+        // The connection is locked for all reads, so they see the same revision.
         let connection = self.connection();
         let items = connection
             .prepare_cached(
                 "SELECT api_group, resource, namespace, name, revision, value FROM objects
                  WHERE api_group = ?1 AND resource = ?2 AND (?3 IS NULL OR namespace = ?3)
+                   AND (namespace, name) > (?4, ?5)
                  ORDER BY namespace, name",
             )?
             .query_and_then(
-                params![selector.group, selector.resource, selector.namespace],
+                params![
+                    selector.group,
+                    selector.resource,
+                    selector.namespace,
+                    after.0,
+                    after.1
+                ],
                 read_object,
             )?
             .collect::<Result<_, _>>()?;
-        Ok(ObjectList {
-            revision: current_revision(&connection)?,
+        let current = current_revision(&connection)?;
+        let list = ObjectList {
+            revision: at.unwrap_or(current),
             items,
-        })
+        };
+        match at {
+            Some(requested) if requested > current => {
+                Err(StoreError::FutureRevision { requested, current })
+            }
+            Some(requested) if requested < current => {
+                undo_changes(&connection, selector, after, list)
+            }
+            _ => Ok(list),
+        }
     }
 
     /// Watch matching changes made after revision `after`.
@@ -470,6 +501,81 @@ fn find_at(
     }
 }
 
+/// Turn the present objects into those that existed at the revision of the list.
+fn undo_changes(
+    connection: &Connection,
+    selector: &Selector,
+    after: (&str, &str),
+    list: ObjectList,
+) -> Result<ObjectList, StoreError> {
+    let requested = list.revision;
+    let compacted = compacted_revision(connection)?;
+    let is_gone = StoreError::Compacted {
+        requested,
+        compacted,
+    };
+    if requested < compacted {
+        return Err(is_gone);
+    }
+    let mut objects: BTreeMap<_, _> = list
+        .items
+        .into_iter()
+        .map(|object| (object.key.clone(), object))
+        .collect();
+    let mut statement = connection.prepare_cached(
+        "SELECT namespace, name, type, previous, previous_revision FROM events
+         WHERE revision > ?1 AND api_group = ?2 AND resource = ?3
+           AND (?4 IS NULL OR namespace = ?4) AND (namespace, name) > (?5, ?6)
+         ORDER BY revision",
+    )?;
+    let mut rows = statement.query(params![
+        requested,
+        selector.group,
+        selector.resource,
+        selector.namespace,
+        after.0,
+        after.1
+    ])?;
+    let mut seen = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let (namespace, name): (String, String) = (row.get(0)?, row.get(1)?);
+        let key = ResourceKey::new(&selector.group, &selector.resource, &namespace, &name);
+        // Only the first change says what was there before.
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let kind = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+        let previous: (Option<String>, Option<Revision>) = (row.get(3)?, row.get(4)?);
+        match previous {
+            _ if kind == EventType::Added.as_str() => {
+                objects.remove(&key);
+            }
+            (Some(text), Some(revision)) => {
+                let value = serde_json::from_str(&text)?;
+                let object = Object {
+                    key: key.clone(),
+                    revision,
+                    value,
+                };
+                objects.insert(key, object);
+            }
+            // Written by an earlier version.
+            _ => return Err(is_gone),
+        }
+    }
+    Ok(ObjectList {
+        revision: requested,
+        items: objects.into_values().collect(),
+    })
+}
+
+/// The history starts after this revision.
+pub(super) fn compacted_revision(connection: &Connection) -> Result<Revision, StoreError> {
+    Ok(connection
+        .prepare_cached("SELECT compacted FROM state")?
+        .query_row([], |row| row.get(0))?)
+}
+
 /// Read the columns `api_group, resource, namespace, name, revision, value`.
 pub(super) fn read_object(row: &Row<'_>) -> Result<Object, StoreError> {
     Ok(Object {
@@ -490,13 +596,14 @@ fn record(
     key: &ResourceKey,
     revision: Revision,
     value: &Value,
-    previous: Option<&Value>,
+    previous: Option<&Object>,
 ) -> Result<(), StoreError> {
     transaction
         .prepare_cached(
             "INSERT INTO events
-                 (revision, type, api_group, resource, namespace, name, value, previous)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (revision, type, api_group, resource, namespace, name, value, previous,
+                  previous_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?
         .execute(params![
             revision,
@@ -506,7 +613,8 @@ fn record(
             key.namespace,
             key.name,
             value.to_string(),
-            previous.map(Value::to_string)
+            previous.map(|object| object.value.to_string()),
+            previous.map(|object| object.revision)
         ])?;
     Ok(())
 }

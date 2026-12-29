@@ -291,11 +291,12 @@ fn access_depends_on_the_client_certificate() {
         (None, "/missing", 401),
         (Some("node"), "/api", 200),
         (Some("node"), "/apis", 200),
+        (Some("node"), "/api/", 200),
+        (Some("node"), "/apis/", 200),
         (Some("node"), "/api/v1/secrets", 403),
         (Some("node"), "/api/v1/pods", 403),
         (None, "/api/v1/pods", 401),
         (Some("admin"), "/api/v1/pods", 200),
-        (Some("node"), "/apis/", 404),
         (Some("node"), "/missing", 403),
         (Some("node"), "/apis/apps/v1", 200),
         (Some("node"), "/apis/apps/v1/deployments", 403),
@@ -779,6 +780,48 @@ fn unknown_fields_cause_a_warning_header() {
     assert_eq!(response.status, 201);
     let warning = r#"warning: 299 - "unknown field \"spec.colour\"""#;
     assert!(response.head.contains(warning), "{}", response.head);
+
+    let twice = document.to_string().replace(
+        r#""colour":"red""#,
+        r#""colour":"red","nodeName":"a","nodeName":"b""#,
+    );
+    let send = |path: &str| server.send(Some("admin"), "POST", path, JSON, &twice);
+    let message = send(&strict).json()["message"].clone();
+    let message = message.as_str().expect("message");
+    let expected =
+        r#"strict decoding error: unknown field "spec.colour", duplicate field "spec.nodeName""#;
+    assert!(message.ends_with(expected), "{message}");
+    let ignore = format!("{PODS}?dryRun=All&fieldValidation=Ignore");
+    assert!(!send(&ignore).head.contains("warning"));
+}
+
+#[test]
+fn lists_have_parts() {
+    let setup = Setup::new();
+    let server = setup.start();
+    for name in ["a", "b", "c"] {
+        server.create(PODS, &pod(name));
+    }
+    let get = |query: &str| server.send(Some("admin"), "GET", &format!("{PODS}?{query}"), "", "");
+    let first = get("limit=2").json();
+    assert_eq!(first["metadata"]["remainingItemCount"], 1);
+    let token = first["metadata"]["continue"].as_str().expect("token");
+    let revision = first["metadata"]["resourceVersion"].as_str().expect("text");
+    server.create(PODS, &pod("d"));
+    let second = get(&format!("limit=2&continue={token}")).json();
+    assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second["metadata"], json!({"resourceVersion": revision}));
+    let exact = format!("resourceVersion={revision}&resourceVersionMatch=Exact");
+    let exact = get(&exact).json();
+    assert_eq!(exact["items"].as_array().map(Vec::len), Some(3));
+    for query in [
+        "limit=x".to_owned(),
+        "resourceVersionMatch=Exact".to_owned(),
+        "resourceVersionMatch=Some".to_owned(),
+        format!("continue={token}&resourceVersion={revision}"),
+    ] {
+        assert_eq!(get(&query).status, 400, "{query}");
+    }
 }
 
 #[test]

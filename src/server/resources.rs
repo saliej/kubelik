@@ -14,10 +14,10 @@ use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{protobuf, proxy, reviews, streams, usage, watch, yaml};
+use super::{json, protobuf, proxy, reviews, streams, usage, watch, yaml};
 use crate::api::{
-    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Propagation,
-    Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, Page, Part, PatchType,
+    Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -182,6 +182,12 @@ async fn handle_objects(
     let part = match subresource.as_deref() {
         None => Part::Main,
         Some("status") if scope.resource.has_status => Part::Status,
+        Some("finalize") if scope.resource.kind == "Namespace" => {
+            if method != Method::PUT {
+                return Err(ApiError::method_not_allowed());
+            }
+            Part::Finalizers
+        }
         Some("ephemeralcontainers") if scope.resource.kind == "Pod" => Part::EphemeralContainers,
         Some("binding") if scope.resource.kind == "Pod" => {
             let name = name.unwrap_or_default();
@@ -245,6 +251,7 @@ async fn handle_objects(
             Method::POST if scope.namespace.is_some() == scope.resource.namespaced => {
                 let mut document = parse_object(&headers, &body)?;
                 let validation = field_validation(&parameters)?;
+                let registry = with_duplicates(registry, &headers, &body, validation);
                 if shown.is_new_event() {
                     event::check_new(&document)?;
                     document = event::from_new(&document)?;
@@ -270,7 +277,13 @@ async fn handle_objects(
                 let filter = filter(shown, &parameters)?;
                 let (items, revision) =
                     blocking(move || registry.delete_all(&scope, &filter, &options)).await?;
-                Ok(list_response(shown, format, items, revision))
+                let list = Listed {
+                    items,
+                    revision,
+                    next: None,
+                    remaining: None,
+                };
+                Ok(list_response(shown, format, list))
             }
             _ => Err(ApiError::method_not_allowed()),
         };
@@ -314,6 +327,7 @@ async fn handle_objects(
                 document = event::from_new(&document)?;
             }
             let validation = field_validation(&parameters)?;
+            let registry = with_duplicates(registry, &headers, &body, validation);
             let written = blocking(move || {
                 registry.update_if(&scope, &name, part, &document, validation, &guard)
             })
@@ -324,6 +338,7 @@ async fn handle_objects(
             let patch_type = patch_type(&headers, &parameters)?;
             let patch = parse_patch(patch_type, &body)?;
             let validation = field_validation(&parameters)?;
+            let registry = with_duplicates(registry, &headers, &body, validation);
             let written = blocking(move || {
                 let patch = (patch_type, &patch);
                 if shown.is_new_event() {
@@ -366,33 +381,54 @@ async fn list(
     format: Format,
     parameters: &Parameters,
 ) -> Result<Response, ApiError> {
-    if parameters
-        .get("resourceVersionMatch")
-        .is_some_and(|value| value == "Exact")
-    {
-        return Err(ApiError::bad_request(
-            "resourceVersionMatch=Exact is not supported",
-        ));
-    }
     let filter = filter(shown, parameters)?;
-    let (items, revision) = blocking(move || state.registry.list(&scope, &filter)).await?;
-    Ok(list_response(shown, format, items, revision))
+    let page = page(parameters)?;
+    let list = blocking(move || state.registry.list_page(&scope, &filter, &page)).await?;
+    Ok(list_response(shown, format, list))
 }
 
-fn list_response(
-    resource: &Resource,
-    format: Format,
-    items: Vec<Value>,
-    revision: Revision,
-) -> Response {
-    let metadata = json!({"resourceVersion": revision.to_string()});
+fn page(parameters: &Parameters) -> Result<Page, ApiError> {
+    let get = |name: &str| parameters.get(name).map_or("", String::as_str);
+    let token = get("continue");
+    let revision = start_revision(parameters)?;
+    if revision.is_some() && !token.is_empty() {
+        return Err(ApiError::bad_request(
+            "specifying resource version is not allowed when using continue",
+        ));
+    }
+    let revision = match (get("resourceVersionMatch"), revision) {
+        // The current state is never older.
+        ("" | "NotOlderThan", _) => None,
+        ("Exact", Some(revision)) => Some(revision),
+        ("Exact", None) => {
+            return Err(ApiError::bad_request(
+                "resourceVersionMatch=Exact needs a resourceVersion other than 0",
+            ));
+        }
+        (other, _) => {
+            return Err(ApiError::bad_request(format!(
+                "resourceVersionMatch {other:?} is not one of Exact, NotOlderThan"
+            )));
+        }
+    };
+    Page::new(get("limit"), token, revision)
+}
+
+fn list_response(resource: &Resource, format: Format, list: Listed) -> Response {
+    let mut metadata = json!({"resourceVersion": list.revision.to_string()});
+    if let Some(next) = list.next {
+        metadata["continue"] = next.into();
+    }
+    if let Some(remaining) = list.remaining {
+        metadata["remainingItemCount"] = remaining.into();
+    }
     Json(match format {
-        Format::Table(..) => to_table(resource, format, &items, metadata),
+        Format::Table(..) => to_table(resource, format, &list.items, metadata),
         Format::Object => json!({
             "kind": resource.list_kind(),
             "apiVersion": resource.api_version(),
             "metadata": metadata,
-            "items": show(resource, items),
+            "items": show(resource, list.items),
         }),
     })
     .into_response()
@@ -626,6 +662,26 @@ fn parse_patch(patch_type: PatchType, body: &[u8]) -> Result<Value, ApiError> {
     let text = std::str::from_utf8(body).map_err(|error| error.to_string());
     text.and_then(yaml::parse)
         .map_err(|error| ApiError::bad_request(format!("the body is not valid YAML: {error}")))
+}
+
+/// Tell the registry which fields the body has more than once, if anybody wants to know.
+fn with_duplicates(
+    registry: Arc<Registry>,
+    headers: &HeaderMap,
+    body: &[u8],
+    validation: FieldValidation,
+) -> Arc<Registry> {
+    let media_type = media_type(headers);
+    // The operations of a JSON patch are not the fields of an object.
+    let is_object = !["application/json-patch+json", protobuf::MEDIA_TYPE].contains(&media_type);
+    if validation == FieldValidation::Ignore || !is_object {
+        return registry;
+    }
+    let duplicates = json::duplicates(body);
+    if duplicates.is_empty() {
+        return registry;
+    }
+    Arc::new(registry.with_duplicates(duplicates))
 }
 
 fn parse_body(body: &[u8]) -> Result<Value, ApiError> {

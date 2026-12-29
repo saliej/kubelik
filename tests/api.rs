@@ -3,8 +3,8 @@
 use std::thread;
 
 use konex::api::{
-    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, PODS, Part, PatchType, RESOURCES,
-    Registry, Resource, RowObject, Scope, table,
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, PODS, Page, Part, PatchType,
+    RESOURCES, Registry, Resource, RowObject, Scope, table,
 };
 use konex::datastore::{ResourceKey, Store};
 use serde_json::{Value, json};
@@ -619,6 +619,126 @@ fn deleting_a_namespace_removes_its_contents_first() {
         .try_create(&scope, pod("late"))
         .expect_err("no namespace");
     assert_eq!(error.code, 404);
+}
+
+#[test]
+fn pods_leave_a_namespace_before_other_objects() {
+    let fixture = Fixture::new();
+    fixture.create(&namespaces(), json!({"metadata": {"name": "demo"}}));
+    let configs = scope("configmaps", Some("demo"));
+    fixture.create(&configs, json!({"metadata": {"name": "config"}}));
+    let mut held = pod("held");
+    held["metadata"]["finalizers"] = json!(["example.com/wait"]);
+    fixture.create(&pods("demo"), held);
+    let options = DeleteOptions::default();
+    let delete = fixture.registry.delete(&namespaces(), "demo", &options);
+    delete.expect("delete");
+    assert!(fixture.exists(&configs, "config"));
+    let conditions = || {
+        let demo = fixture.registry.get(&namespaces(), "demo").expect("get");
+        let conditions = demo["status"]["conditions"].as_array().expect("list");
+        let texts = conditions.iter().map(|entry| {
+            let text = |key: &str| entry[key].as_str().expect("text").to_owned();
+            (text("type"), text("status"), text("message"))
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let shown = conditions();
+    assert_eq!(shown[0].0, "NamespaceDeletionContentFailure");
+    assert_eq!(
+        shown[1].2,
+        "Some resources are remaining: pods has 1 resource instances"
+    );
+    assert_eq!(
+        shown[2].2,
+        "Some content in the namespace has finalizers remaining: \
+         example.com/wait in 1 resource instances"
+    );
+
+    // Somebody else also wants to finish something first.
+    let mut demo = json!({"metadata": {"name": "demo"}});
+    demo["spec"]["finalizers"] = json!(["kubernetes", "example.com/other"]);
+    let changed = fixture.update(&namespaces(), Part::Finalizers, &demo);
+    assert_eq!(changed.expect("update")["spec"], demo["spec"]);
+    let patch = json!({"metadata": {"finalizers": null}});
+    fixture
+        .merge(&pods("demo"), "held", &patch)
+        .expect("remove finalizer");
+    assert!(!fixture.exists(&configs, "config"));
+    let shown = conditions();
+    assert!(shown.iter().all(|(_, status, _)| status == "False"));
+    demo["spec"]["finalizers"] = json!([]);
+    // Usual changes do not affect these finalizers.
+    fixture
+        .update(&namespaces(), Part::Main, &demo)
+        .expect("update");
+    assert!(fixture.exists(&namespaces(), "demo"));
+    fixture
+        .update(&namespaces(), Part::Finalizers, &demo)
+        .expect("update");
+    assert!(!fixture.exists(&namespaces(), "demo"));
+}
+
+#[test]
+fn lists_can_have_several_parts() {
+    let fixture = Fixture::new();
+    let scope = pods("default");
+    for index in 0..7 {
+        fixture.create(&scope, pod(&format!("pod-{index}")));
+    }
+    let list = |labels: &str, token: &str| {
+        let filter = Filter::parse(scope.resource, labels, "").expect("selector");
+        let page = Page::new("3", token, None).expect("page");
+        fixture.registry.list_page(&scope, &filter, &page)
+    };
+    let names = |list: &Listed| {
+        let names = list
+            .items
+            .iter()
+            .map(|item| item["metadata"]["name"].clone());
+        names.collect::<Vec<_>>()
+    };
+    let first = list("", "").expect("list");
+    assert_eq!(names(&first), ["pod-0", "pod-1", "pod-2"]);
+    assert_eq!(first.remaining, Some(4));
+
+    // Later parts show the state of the first one.
+    let options = DeleteOptions::default();
+    for name in ["pod-2", "pod-4"] {
+        fixture
+            .registry
+            .delete(&scope, name, &options)
+            .expect("delete");
+    }
+    fixture.create(&scope, pod("pod-3a"));
+    let token = first.next.expect("token");
+    let second = list("", &token).expect("list");
+    assert_eq!(names(&second), ["pod-3", "pod-4", "pod-5"]);
+    assert_eq!(
+        (second.remaining, second.revision),
+        (Some(1), first.revision)
+    );
+    let third = list("", &second.next.expect("token")).expect("list");
+    assert_eq!(names(&third), ["pod-6"]);
+    assert_eq!((third.remaining, third.next), (None, None));
+    let filtered = list("app!=pod-1", "").expect("list");
+    assert_eq!(names(&filtered), ["pod-0", "pod-3", "pod-3a"]);
+    assert_eq!(filtered.remaining, None);
+    assert!(filtered.next.is_some());
+
+    // Without the history, the client can continue with the present state.
+    let store = fixture.registry.store();
+    store.compact(store.revision()).expect("compact");
+    let error = list("", &token).expect_err("too old");
+    assert_eq!((error.code, error.reason), (410, "Expired"));
+    let status = error.to_status();
+    let token = status["metadata"]["continue"].as_str().expect("token");
+    let rest = list("", token).expect("list");
+    assert_eq!(names(&rest), ["pod-3", "pod-3a", "pod-5"]);
+    assert_eq!(rest.revision, store.revision());
+    for (limit, token) in [("x", ""), ("", "x"), ("", "e30")] {
+        assert_eq!(Page::new(limit, token, None).expect_err("page").code, 400);
+    }
 }
 
 #[test]
