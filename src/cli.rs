@@ -11,9 +11,10 @@ use thiserror::Error;
 
 use crate::VERSION;
 use crate::config::{
-    ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, Source,
+    ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, ResolvedConfig, Source,
     process_environment, resolve_config, unknown_environment_keys,
 };
+use crate::server::{self, ServerError};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,6 +34,8 @@ struct Cli {
 enum Command {
     /// Print the knx version
     Version,
+    /// Run the Konex server
+    Server,
     /// Inspect or validate configuration
     Config {
         #[command(subcommand)]
@@ -115,6 +118,8 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Server(#[from] ServerError),
 }
 
 #[derive(Serialize)]
@@ -154,17 +159,12 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Version => {
             write_stdout(format!("knx {VERSION}\n").as_bytes())?;
         }
+        Command::Server => {
+            let resolved = resolve(cli.overrides)?;
+            server::run(&resolved.effective)?;
+        }
         Command::Config { command } => {
-            for key in unknown_environment_keys() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "warning: ignoring unknown environment variable {key:?}"
-                );
-            }
-            let env = process_environment()?;
-            let overrides = ConfigOverrides::from(cli.overrides);
-            let resolved = resolve_config(&overrides, &env)?;
-
+            let resolved = resolve(cli.overrides)?;
             match command {
                 ConfigCommand::Show { sources } => {
                     if sources {
@@ -185,6 +185,17 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// Resolve the configuration, warning about variables that have no effect.
+fn resolve(overrides: GlobalOverrides) -> Result<ResolvedConfig, ConfigError> {
+    for key in unknown_environment_keys() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: ignoring unknown environment variable {key:?}"
+        );
+    }
+    resolve_config(&ConfigOverrides::from(overrides), &process_environment()?)
 }
 
 fn write_json<T: Serialize>(value: &T) -> Result<(), CliError> {

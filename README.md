@@ -6,7 +6,7 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 
 The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
 
-**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. Libraries for the resource store and for certificates exist, but no command uses them yet. The control plane, agent, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS, client certificates, health checks, and discovery, but it does not manage any resources yet. The scheduler, controllers, agent, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
 
 ## Build and test
 
@@ -28,6 +28,13 @@ knx --help
 knx version
 knx config show
 knx config validate
+```
+
+Start the server and connect with `kubectl`. Stop it with Ctrl+C.
+
+```sh
+knx server
+kubectl --kubeconfig ~/.local/share/konex/admin.kubeconfig version
 ```
 
 Create `~/.config/konex/config.json`, for example:

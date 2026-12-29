@@ -17,6 +17,11 @@ image=debian-13-genericcloud-amd64-$image_build.qcow2
 image_url=https://cloud.debian.org/images/cloud/trixie/$image_build/$image
 image_sha512=95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
 
+# The kubectl release that matches the API baseline (ADR 0004).
+kubectl="kubectl-1.37.4"
+kubectl_url=https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
+kubectl_sha256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
 if [ ! -f "$archive" ]; then
@@ -25,11 +30,17 @@ if [ ! -f "$archive" ]; then
 fi
 
 mkdir -p "$work/images"
-if [ ! -f "$work/images/$image" ]; then
-    echo "Downloading $image"
-    curl --fail --location --silent --show-error --output "$work/images/$image.part" "$image_url"
-    mv "$work/images/$image.part" "$work/images/$image"
-fi
+# download NAME URL: fetch a file into the cache unless it is already there.
+download() {
+    if [ ! -f "$work/images/$1" ]; then
+        echo "Downloading $1"
+        curl --fail --location --silent --show-error --output "$work/images/$1.part" "$2"
+        mv "$work/images/$1.part" "$work/images/$1"
+    fi
+}
+download "$image" "$image_url"
+download "$kubectl" "$kubectl_url"
+echo "$kubectl_sha256  $work/images/$kubectl" | sha256sum --check --quiet
 echo "$image_sha512  $work/images/$image" | sha512sum --check --quiet
 
 run=$(mktemp -d "$work/run.XXXXXX")
@@ -39,11 +50,12 @@ trap 'rm -rf "$run"' EXIT
 seed=$run/seed
 mkdir "$seed"
 cp "$archive" "$seed/knx.tar.gz"
+cp "$work/images/$kubectl" "$seed/kubectl"
 cp tests/vm/guest.sh "$seed/guest.sh"
 cp packaging/systemd/system/konex.service "$seed/system.service"
 cp packaging/systemd/user/konex.service "$seed/user.service"
 echo "$version" >"$seed/version"
-echo "instance-id: konex-test" >"$seed/meta-data"
+printf 'instance-id: konex-test\nlocal-hostname: konex-test\n' >"$seed/meta-data"
 cat >"$seed/user-data" <<'USERDATA'
 #cloud-config
 users:

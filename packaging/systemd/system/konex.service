@@ -1,5 +1,4 @@
 # System service. Install as /etc/systemd/system/konex.service.
-# Skeleton: 'knx server' is not implemented yet, so this unit cannot start successfully.
 [Unit]
 Description=Konex Kubernetes (rootful)
 Wants=network-online.target
@@ -9,8 +8,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-# Change to Type=notify once the server reports readiness.
-Type=exec
+Type=notify
 Environment=KNX_MODE=rootful
 ExecStartPre=/usr/local/bin/knx config validate --config /etc/konex/config.json
 ExecStart=/usr/local/bin/knx server --config /etc/konex/config.json

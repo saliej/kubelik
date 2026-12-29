@@ -1,5 +1,4 @@
 # User service. Install as ~/.config/systemd/user/konex.service.
-# Skeleton: 'knx server' is not implemented yet, so this unit cannot start successfully.
 [Unit]
 Description=Konex Kubernetes (rootless)
 # Stop retrying when the service keeps failing, for example on an invalid configuration.
@@ -7,8 +6,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-# Change to Type=notify once the server reports readiness.
-Type=exec
+Type=notify
 Environment=KNX_MODE=rootless
 ExecStartPre=/usr/local/bin/knx config validate
 ExecStart=/usr/local/bin/knx server

@@ -59,6 +59,7 @@ export ZIG_LOCAL_CACHE_DIR=$stage/zig-cache
 
 # write_cc PATH TARGET: create a C compiler command. The cc crate also passes --target, in a form
 # that Zig does not accept, so that argument is dropped.
+# Zig instruments unoptimized code by default, which needs a runtime that is not linked.
 write_cc() {
     cat >"$1" <<WRAPPER
 #!/usr/bin/env bash
@@ -66,7 +67,7 @@ args=()
 for arg in "\$@"; do
     [[ \$arg == --target=* ]] || args+=("\$arg")
 done
-exec "$stage/$zig_name/zig" cc -target $2 "\${args[@]}"
+exec "$stage/$zig_name/zig" cc -target $2 -fno-sanitize=undefined "\${args[@]}"
 WRAPPER
     chmod +x "$1"
 }

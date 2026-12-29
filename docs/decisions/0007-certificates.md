@@ -29,7 +29,8 @@ calls for a certificate authority, component certificates, and a kubeconfig.
   may already have been copied.
 - The administrator kubeconfig is `$dataDir/admin.kubeconfig`. It embeds its credentials, is
   written as JSON (which is valid YAML), and is managed by Konex: manual edits are overwritten.
-- `rcgen` creates certificates and `x509-parser` reads them, both using `ring`.
+- `rcgen` creates certificates and `x509-parser` reads them, both using `aws-lc-rs`, like the
+  TLS library (ADR 0008).
 
 ## Consequences
 

@@ -2,7 +2,7 @@
 
 Konex configuration is **JSON**. YAML is not supported. The current schema version is **1**.
 
-> **Current status:** `knx config show` and `knx config validate` resolve, validate, and print the configuration. Runtime components that consume these settings (API server, datastore snapshots, agent) land in later phases.
+> **Current status:** `knx server` uses every setting except those for snapshots, which are validated but have no effect yet.
 
 ## Discovery
 

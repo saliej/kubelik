@@ -1,7 +1,6 @@
 # Running Konex with systemd
 
-> **Current status:** these units are skeletons. `knx server` is not implemented yet, so they
-> cannot start successfully. Do not enable them.
+> **Current status:** the units run the API server, which does not manage any resources yet.
 
 | Unit | Mode | Install path | Configuration |
 | --- | --- | --- | --- |
@@ -12,6 +11,7 @@ Both units expect the binary at `/usr/local/bin/knx` and:
 
 - set `KNX_MODE`, which overrides `mode` in the configuration file, so the mode always matches
   the kind of service;
+- count as started once the API is ready (`Type=notify`);
 - run `knx config validate` first, so an invalid configuration stops the start with a clear
   message in the journal;
 - restart on failure, up to five times in five minutes;

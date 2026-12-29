@@ -11,17 +11,18 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 19 configuration resolution, 18 CLI, 18 datastore, and 12 certificate tests; CI workflow (format, clippy, tests).
+- 19 configuration resolution, 18 CLI, 18 datastore, 12 certificate, and 9 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
-- systemd unit skeletons, and VM tests of the release archive on a clean Debian system.
+- systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
 
 - Resource store library on SQLite (ADR 0006): revisions, watches, compaction, snapshots, and
-  restore. No command uses it yet.
-- Certificate authority, certificates, and administrator kubeconfig library (ADR 0007). No command
-  uses it yet.
+  restore.
+- Certificate authority, certificates, and administrator kubeconfig (ADR 0007).
+- `knx server`: TLS, client certificates, health checks, version, discovery, clean shutdown, and
+  systemd readiness (ADR 0008).
 
-**Not yet implemented:** API server, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
+**Not yet implemented:** API resources, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden. The schedule must be re-baselined after Phase 1.
 
@@ -80,13 +81,14 @@ konex/
 │   ├── files.rs                # durable file operations
 │   ├── kubeconfig.rs           # administrator kubeconfig
 │   ├── pki.rs                  # certificate authority and certificates
+│   ├── server/                 # knx server: TLS, HTTP endpoints, lifecycle
 │   └── lib.rs
 ├── tests/
 │   ├── cli_config.rs           # compiled-binary CLI behavior
 │   ├── config_resolution.rs    # resolution contract tests
 │   └── vm/                     # VM harness for release archives
 ├── scripts/build-release.sh    # static release archives and checksums
-├── packaging/systemd/          # system and user unit skeletons
+├── packaging/systemd/          # system and user units
 ├── docs/
 │   ├── implementation-plan.md
 │   ├── configuration.md

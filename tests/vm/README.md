@@ -1,8 +1,9 @@
 # VM tests
 
 These tests boot a clean Debian 13 VM with systemd and check a release archive in it, both as
-root and as a regular user. They take about 30 seconds after the first run, which downloads a
-330 MB image.
+root and as a regular user. They run the server as a systemd service and use it through `kubectl`. They take about 30 seconds after the first run, which downloads a
+330 MB image
+and `kubectl`.
 
 ```sh
 scripts/build-release.sh amd64

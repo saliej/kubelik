@@ -10,6 +10,10 @@ pub mod datastore;
 mod files;
 pub mod kubeconfig;
 pub mod pki;
+pub mod server;
 
 /// The Konex package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The Kubernetes version whose API Konex implements (ADR 0004).
+pub const KUBERNETES_VERSION: &str = "1.37.4";
