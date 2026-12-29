@@ -188,27 +188,37 @@ pub(super) fn address(configured: IpAddr) -> IpAddr {
     if !configured.is_unspecified() && !configured.is_loopback() {
         return configured;
     }
-    // Connecting a UDP socket only selects a route. Nothing is sent.
-    let route = || -> std::io::Result<IpAddr> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
-        Ok(socket.local_addr()?.ip())
-    };
     let interfaces = || {
         let table = fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
         local_address(&table)
     };
     // Without a default route, for example in an isolated network, use any address.
-    let address = route().ok().or_else(|| interfaces().map(IpAddr::V4));
+    let address = routed_address()
+        .ok()
+        .or_else(|| interfaces().map(IpAddr::V4));
     address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// The address of the default route.
+fn routed_address() -> std::io::Result<IpAddr> {
+    // Connecting a UDP socket only selects a route. Nothing is sent.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
+    Ok(socket.local_addr()?.ip())
 }
 
 /// Follow the address of this host, which changes for example when a laptop joins another network.
 pub(super) async fn follow_address(configured: IpAddr, current: Arc<watch::Sender<IpAddr>>) {
+    if !configured.is_unspecified() && !configured.is_loopback() {
+        return;
+    }
     loop {
         sleep(ADDRESS_CHECK).await;
-        let new = address(configured);
-        // Without any network, the previous address is as good as another one.
+        // Without a default route, the previous address is better than the one of any interface,
+        // which can be a bridge for containers.
+        let Ok(new) = routed_address() else {
+            continue;
+        };
         let is_new = !new.is_loopback()
             && current.send_if_modified(|current| std::mem::replace(current, new) != new);
         if is_new {

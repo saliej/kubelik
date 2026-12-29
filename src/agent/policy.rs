@@ -15,6 +15,9 @@ use super::spec::uses_host_network;
 use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::matches_labels;
 
+/// The number of characters that nft accepts in a comment.
+const MAX_COMMENT: usize = 128;
+
 /// The objects that decide which connections are possible.
 #[derive(Default)]
 pub(super) struct Objects {
@@ -38,8 +41,13 @@ impl Member<'_> {
 
     /// The numbers of its ports with this name.
     fn ports(&self, port_name: &str, protocol: &str) -> impl Iterator<Item = u64> {
+        // Other init containers have ended before the Pod is of use to anybody.
+        let sidecars = items(at(self.pod, &["spec", "initContainers"]))
+            .iter()
+            .filter(|container| text(container, &["restartPolicy"]) == "Always");
         items(at(self.pod, &["spec", "containers"]))
             .iter()
+            .chain(sidecars)
             .flat_map(|container| items(&container["ports"]))
             .filter(move |port| {
                 text(port, &["name"]) == port_name && text(port, &["protocol"]) == protocol
@@ -130,12 +138,15 @@ pub(super) fn rules(objects: &Objects) -> String {
             if selected.is_empty() {
                 continue;
             }
+            // A longer comment would make all rules invalid.
+            let comment: String = format!("{namespace}/{}", name(policy))
+                .chars()
+                .take(MAX_COMMENT)
+                .collect();
             let lines = policy_lines(policy, direction, &selected, &members);
             let _ = writeln!(
                 result,
-                "    chain {label}_policy_{index} {{\n        comment \"{namespace}/{}\"\n{lines}    \
-                 }}",
-                name(policy),
+                "    chain {label}_policy_{index} {{\n        comment \"{comment}\"\n{lines}    }}",
             );
             for member in selected {
                 by_address.entry(member.address).or_default().push(index);
@@ -367,6 +378,33 @@ mod tests {
         for part in ["unknown", "2001", "10.42.0.9", "10.42.0.4 : goto"] {
             assert!(!table.contains(part), "{part}\n{table}");
         }
+    }
+
+    #[test]
+    fn long_names_do_not_break_the_rules() {
+        let policy = json!({"podSelector": {}, "policyTypes": ["Ingress"]});
+        let mut objects = objects(&[policy]);
+        objects.policies[0]["metadata"]["name"] = "x".repeat(253).into();
+        let table = rules(&objects);
+        assert!(table.contains("comment \"a/xxx"), "{table}");
+        super::super::proxy::check_table(&table);
+    }
+
+    #[test]
+    fn ports_of_sidecars_have_names() {
+        let mut pod = pod("web", "a", "10.42.0.2");
+        let port =
+            |number: u16| json!([{"name": "proxy", "containerPort": number, "protocol": "TCP"}]);
+        pod["spec"]["initContainers"] = json!([
+            {"ports": port(1)},
+            {"ports": port(9090), "restartPolicy": "Always"},
+        ]);
+        let objects = Objects {
+            pods: vec![pod],
+            ..Objects::default()
+        };
+        let ports: Vec<_> = members(&objects)[0].ports("proxy", "TCP").collect();
+        assert_eq!(ports, [9090]);
     }
 
     #[test]

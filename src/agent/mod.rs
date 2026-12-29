@@ -100,6 +100,8 @@ struct Node {
     capacity: Value,
     systemd: bool,
     namespace: Option<Namespace>,
+    /// Held while a Pod selects ports in the namespace of a regular user.
+    host_ports: tokio::sync::Mutex<()>,
     /// See [`Runtime::protected`].
     protected: watch::Receiver<Revision>,
 }
@@ -122,6 +124,7 @@ impl Node {
             capacity: node::capacity(&settings.data_dir),
             systemd: runtime.uses_systemd(),
             namespace: runtime.namespace.clone(),
+            host_ports: tokio::sync::Mutex::default(),
             protected: runtime.protected.subscribe(),
         }
     }
@@ -343,6 +346,7 @@ async fn manage(
     let mut workers: HashMap<String, Arc<Notify>> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut revisions = node.registry.store().revisions();
+    let mut address = node.address.clone();
     let mut position = 0;
     // The version of each Pod that its worker was told about.
     let mut versions: HashMap<String, String> = HashMap::new();
@@ -423,6 +427,10 @@ async fn manage(
                         workers.values().for_each(|changes| changes.notify_one());
                     }
                 }
+            }
+            // Statuses and variables of containers contain it.
+            Ok(()) = address.changed() => {
+                workers.values().for_each(|changes| changes.notify_one());
             }
             Some(uid) = containers.recv() => {
                 if uid.is_empty() {

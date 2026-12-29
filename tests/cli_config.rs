@@ -218,6 +218,10 @@ fn config_show_honors_flag_env_file_precedence() {
         .env("KNX_LOG_LEVEL", "debug")
         .env("KNX_API_PORT", "7100")
         .env("KNX_SNAPSHOT_RETENTION", "7")
+        .env("KNX_ADDON_DNS", "false")
+        .env("KNX_ADDON_INGRESS", "false")
+        .env("KNX_ADDON_LOAD_BALANCER", "false")
+        .env("KNX_ADDON_STORAGE", "false")
         .args(["config", "show", "--sources"])
         .output()
         .expect("run knx");
@@ -238,7 +242,7 @@ fn config_show_honors_flag_env_file_precedence() {
             "snapshotIntervalMinutes": 15,
             "snapshotRetention": 7
         },
-        "addons": { "dns": true, "ingress": true, "loadBalancer": true, "storage": true }
+        "addons": { "dns": false, "ingress": false, "loadBalancer": false, "storage": false }
     });
     assert_eq!(json["config"], expected_config);
     assert_eq!(
@@ -253,10 +257,10 @@ fn config_show_honors_flag_env_file_precedence() {
             "api.port": "flag",
             "datastore.snapshotIntervalMinutes": "file",
             "datastore.snapshotRetention": "env",
-            "addons.dns": "builtin",
-            "addons.ingress": "builtin",
-            "addons.loadBalancer": "builtin",
-            "addons.storage": "builtin"
+            "addons.dns": "env",
+            "addons.ingress": "env",
+            "addons.loadBalancer": "env",
+            "addons.storage": "env"
         })
     );
 }

@@ -15,6 +15,7 @@ use tracing::{debug, warn};
 
 use super::cri::v1::{self, ContainerState};
 use super::cri::{Container, Observed};
+use super::namespace::Port;
 use super::probes::{self, HealthMap, Monitor, Target};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
@@ -577,7 +578,9 @@ impl Worker {
         fs::create_dir_all(context.directory.join("logs"))?;
         let mut config = spec::sandbox(&context, attempt);
         if let Some(namespace) = &self.node.namespace {
-            let ports = spec::take_host_ports(&mut config);
+            let _guard = self.node.host_ports.lock().await;
+            let used = self.used_ports()?;
+            let ports = spec::take_host_ports(&mut config, used);
             if !ports.is_empty() {
                 fs::write(self.ports_file(), serde_json::to_vec(&ports)?)?;
                 namespace.open_ports(&ports).await?;
@@ -642,6 +645,22 @@ impl Worker {
     /// The ports of the host that were opened for the Pod.
     fn ports_file(&self) -> PathBuf {
         self.directory().join("ports.json")
+    }
+
+    /// The ports in the namespace of a regular user that belong to other Pods.
+    fn used_ports(&self) -> Result<HashSet<i32>, Error> {
+        let own = self.ports_file();
+        let mut used = HashSet::new();
+        for entry in fs::read_dir(&self.node.pods)? {
+            let file = entry?.path().join("ports.json");
+            if file != own
+                && let Ok(contents) = fs::read(file)
+            {
+                let ports: Vec<Port> = serde_json::from_slice(&contents).unwrap_or_default();
+                used.extend(ports.iter().map(|port| port.target.unwrap_or(port.number)));
+            }
+        }
+        Ok(used)
     }
 
     /// Close the ports of the host. This works without the Pod, which can be deleted already.

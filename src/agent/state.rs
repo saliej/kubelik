@@ -358,12 +358,14 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     })
     .collect();
 
+    // Otherwise, a patch keeps the addresses from before.
+    let replace = json!({"$patch": "replace"});
     let mut status = json!({
         "phase": phase,
         "observedGeneration": pod["metadata"]["generation"],
         "conditions": conditions,
         "hostIP": facts.host_address,
-        "hostIPs": [{"ip": facts.host_address}],
+        "hostIPs": [replace, {"ip": facts.host_address}],
         "startTime": match previous["startTime"].as_str() {
             Some(time) => json!(time),
             None => json!(now_timestamp()),
@@ -384,7 +386,7 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     }
     if !facts.pod_address.is_empty() {
         status["podIP"] = facts.pod_address.into();
-        status["podIPs"] = json!([{"ip": facts.pod_address}]);
+        status["podIPs"] = json!([replace, {"ip": facts.pod_address}]);
     }
     status
 }
@@ -806,6 +808,10 @@ mod tests {
             ready.expect("condition")["status"].clone()
         };
         assert_eq!(ready(&status), "True");
+        for field in ["hostIPs", "podIPs"] {
+            assert_eq!(status[field][0], json!({"$patch": "replace"}));
+            assert_eq!(items(&status[field]).len(), 2);
+        }
 
         let crashed = [
             container("a", 0, None),

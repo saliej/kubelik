@@ -300,6 +300,10 @@ pub(super) fn apply_class(ingress: &mut Value, classes: &[Value]) {
 
 pub(super) fn set_policy_defaults(policy: &mut Value) {
     let spec = &mut policy["spec"];
+    if spec.is_null() {
+        // Without any fields, a policy selects all Pods.
+        *spec = json!({"podSelector": {}});
+    }
     if !spec.is_object() {
         return;
     }
@@ -530,6 +534,10 @@ mod tests {
         set_policy_defaults(&mut object);
         assert_eq!(object["spec"]["policyTypes"], json!(["Ingress", "Egress"]));
         assert_eq!(object["spec"]["egress"][0]["ports"][0]["protocol"], "TCP");
+        let mut empty = json!({"metadata": {"name": "all"}});
+        set_policy_defaults(&mut empty);
+        let spec = json!({"podSelector": {}, "policyTypes": ["Ingress"]});
+        assert_eq!(empty["spec"], spec);
 
         let block =
             |range: &str, except: Value| json!({"ipBlock": {"cidr": range, "except": except}});

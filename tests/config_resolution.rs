@@ -661,6 +661,10 @@ fn arrays_and_nulls_are_rejected_in_config_files() {
         ("api-null", r#"{"api":null}"#),
         ("bind-null", r#"{"api":{"bindAddress":null}}"#),
         ("port-null", r#"{"api":{"port":null}}"#),
+        ("dns-null", r#"{"addons":{"dns":null}}"#),
+        ("ingress-null", r#"{"addons":{"ingress":null}}"#),
+        ("balancer-null", r#"{"addons":{"loadBalancer":null}}"#),
+        ("storage-null", r#"{"addons":{"storage":null}}"#),
         ("datastore-null", r#"{"datastore":null}"#),
         (
             "interval-null",

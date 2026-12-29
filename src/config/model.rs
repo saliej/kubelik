@@ -232,7 +232,9 @@ pub(crate) struct AddonsPatch {
     pub(crate) dns: Option<bool>,
     #[serde(deserialize_with = "some")]
     pub(crate) ingress: Option<bool>,
+    #[serde(deserialize_with = "some")]
     pub(crate) load_balancer: Option<bool>,
+    #[serde(deserialize_with = "some")]
     pub(crate) storage: Option<bool>,
 }
 

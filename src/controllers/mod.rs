@@ -42,11 +42,8 @@ pub(crate) use volumes::{
 use crate::addons;
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, CLUSTER_ROLES, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
-    ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PERSISTENT_VOLUME_CLAIMS,
-    PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS, Part, PatchType, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
-    SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
+    ApiError, EVENTS, FieldValidation, Filter, LEASES, Part, PatchType, RESOURCES, Registry,
+    Resource, Scope,
 };
 use crate::auth::Authority;
 use crate::config::AddonsConfig;
@@ -54,31 +51,19 @@ use crate::datastore::{Revision, StoreError, Watch};
 
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
-/// Changes of these types can require action.
-const WATCHED: [&Resource; 22] = [
-    &PODS,
-    &PERSISTENT_VOLUME_CLAIMS,
-    &PERSISTENT_VOLUMES,
-    &STORAGE_CLASSES,
-    &REPLICA_SETS,
-    &REPLICATION_CONTROLLERS,
-    &DEPLOYMENTS,
-    &STATEFUL_SETS,
-    &DAEMON_SETS,
-    &JOBS,
-    &CRON_JOBS,
-    &SERVICES,
-    &ENDPOINTS,
-    &ENDPOINT_SLICES,
-    &POD_DISRUPTION_BUDGETS,
-    &RESOURCE_QUOTAS,
-    &NODES,
-    &NAMESPACES,
-    &SERVICE_ACCOUNTS,
-    &CONFIG_MAPS,
-    &SECRETS,
-    &CLUSTER_ROLES,
-];
+/// Changes of these types never require action, but happen all the time.
+const UNWATCHED: [&Resource; 2] = [&EVENTS, &LEASES];
+
+/// The types whose changes can require action. Garbage collection looks at all of them.
+fn watched() -> Vec<&'static Resource> {
+    let mut resources = RESOURCES.to_vec();
+    resources.retain(|resource| {
+        !UNWATCHED
+            .iter()
+            .any(|other| std::ptr::eq(*other, *resource))
+    });
+    resources
+}
 
 /// What the controllers need to know about the server.
 #[derive(Clone)]
@@ -216,7 +201,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings) {
         loop {
             let registry = registry.clone();
             let after = position;
-            let check = move || changed_since(&registry, &WATCHED, after);
+            let check = move || changed_since(&registry, &watched(), after);
             match tokio::task::spawn_blocking(check).await {
                 Ok(Ok((is_relevant, current))) => {
                     position = current;

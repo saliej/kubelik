@@ -1,6 +1,6 @@
 //! Translates Pods for the container runtime.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -128,8 +128,11 @@ const DNS_SERVICE: &str = "kube-dns";
 
 /// Get the ports of the host that a sandbox uses, which have to lead to the namespace of a regular
 /// user. All requests arrive at the same address there. Several Pods can use one port at different
-/// addresses of the host, so such ports lead to another one of the namespace.
-pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
+/// addresses of the host, so such ports lead to another one of the namespace that is not in `used`.
+pub(super) fn take_host_ports(
+    config: &mut v1::PodSandboxConfig,
+    mut used: HashSet<i32>,
+) -> Vec<Port> {
     let mut ports = Vec::new();
     let mut moved = Vec::new();
     for mapping in &mut config.port_mappings {
@@ -150,7 +153,8 @@ pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
         if !is_everywhere {
             // Pods in the namespace can use the port at its address without the detour.
             mapping.host_ip.clone_from(&port.address);
-            let target = moved_port(&port.address, port.number);
+            let target = moved_port(&port.address, port.number, &used);
+            used.insert(target);
             port.target = Some(target);
             moved.push(v1::PortMapping {
                 host_port: target,
@@ -164,12 +168,14 @@ pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
     ports
 }
 
-/// Select a port that neither Services nor outgoing connections use.
-fn moved_port(address: &str, number: i32) -> i32 {
+/// Select a port that neither Services nor outgoing connections use, and no other Pod.
+fn moved_port(address: &str, number: i32, used: &HashSet<i32>) -> i32 {
     const FIRST: i32 = 61_000;
+    const COUNT: i32 = u16::MAX as i32 - FIRST;
     let hash = short_hash(&format!("{address}:{number}"));
     let hash = i32::from_str_radix(&hash[..6], 16).unwrap_or_default();
-    FIRST + hash % (i32::from(u16::MAX) - FIRST)
+    let mut ports = (0..COUNT).map(|step| FIRST + (hash + step) % COUNT);
+    ports.find(|port| !used.contains(port)).unwrap_or(FIRST)
 }
 
 /// Select the Services that a Pod finds in its environment: those of its namespace, unless it does
@@ -1345,16 +1351,19 @@ mod tests {
         let entry = "\tweb.sub.demo.svc.cluster.local\tweb\n";
         assert!(hosts(&named).contains(entry), "{}", hosts(&named));
         assert_eq!(config.port_mappings.len(), 1);
+        let first = moved_port("127.0.0.1", 8080, &HashSet::new());
+        let second = moved_port("127.0.0.1", 8080, &HashSet::from([first]));
+        assert_ne!(first, second);
         let mut namespaced = config.clone();
         namespaced.port_mappings[0].host_ip = "127.0.0.1".to_owned();
         let port = Port {
             protocol: "tcp".to_owned(),
             address: "127.0.0.1".to_owned(),
             number: 8080,
-            target: Some(moved_port("127.0.0.1", 8080)),
+            target: Some(first),
         };
         assert_eq!(
-            take_host_ports(&mut namespaced),
+            take_host_ports(&mut namespaced, HashSet::new()),
             std::slice::from_ref(&port)
         );
         let [direct, moved] = &namespaced.port_mappings[..] else {
@@ -1370,7 +1379,10 @@ mod tests {
 
         let mut namespaced = config.clone();
         namespaced.port_mappings[0].host_ip = "0.0.0.0".to_owned();
-        assert_eq!(take_host_ports(&mut namespaced)[0].target, None);
+        assert_eq!(
+            take_host_ports(&mut namespaced, HashSet::new())[0].target,
+            None
+        );
         assert_eq!(namespaced.port_mappings, config.port_mappings);
         let dns = config.dns_config.expect("dns");
         assert_eq!(dns.servers, ["1.1.1.1", "9.9.9.9"]);

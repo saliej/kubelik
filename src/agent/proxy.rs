@@ -588,6 +588,8 @@ pub(super) struct Proxy {
     is_reported: bool,
     /// Whether changes of Pods matter.
     has_policies: bool,
+    /// Whether the firewall has the rules for all changes that were looked at.
+    is_applied: bool,
 }
 
 impl Proxy {
@@ -617,6 +619,7 @@ impl Proxy {
             problems: HashMap::new(),
             is_reported: false,
             has_policies: false,
+            is_applied: false,
         }
     }
 
@@ -628,10 +631,7 @@ impl Proxy {
             let mut position = *revisions.borrow_and_update();
             let mut wake = Instant::now() + REFRESH;
             match self.update().await {
-                Ok(()) => {
-                    last_error.clear();
-                    self.runtime.protected.send_replace(position);
-                }
+                Ok(()) => last_error.clear(),
                 Err(error) => {
                     let error = error.to_string();
                     if error != last_error {
@@ -657,7 +657,7 @@ impl Proxy {
                         match tokio::task::spawn_blocking(check).await {
                             Ok(Ok((is_relevant, current))) => {
                                 position = current;
-                                if !is_relevant && last_error.is_empty() {
+                                if !is_relevant && self.is_applied {
                                     self.runtime.protected.send_replace(position);
                                 }
                                 is_relevant
@@ -693,12 +693,18 @@ impl Proxy {
             IpAddr::V4(address) => Some(address),
             IpAddr::V6(_) => None,
         };
+        self.is_applied = false;
+        // The snapshot can be newer, but never older.
+        let revision = self.registry.store().revision();
         let (registry, name) = (self.registry.clone(), self.node_name.clone());
         let snapshot = blocking(move || Snapshot::load(&registry, &name)).await?;
         self.has_policies = !snapshot.connections.policies.is_empty();
         let mut problems = self.find_conflicts(&snapshot);
         // Rules come first, because the port of the API must not depend on ports of the host.
         self.apply(&snapshot, &problems).await?;
+        // Pods do not have to wait for the rest, which can fail for other reasons.
+        self.is_applied = true;
+        self.runtime.protected.send_replace(revision);
         self.listen().await?;
         let failures = self.open_ports(&snapshot, &mut problems).await?;
         if failures {
@@ -725,7 +731,7 @@ impl Proxy {
         // Services that have their ports keep them.
         let (present, new): (Vec<_>, Vec<_>) = services
             .into_iter()
-            .partition(|service| self.is_balancer_of(service));
+            .partition(|service| self.has_status(service));
         for (service, is_new) in present
             .into_iter()
             .map(|service| (service, false))
@@ -759,10 +765,13 @@ impl Proxy {
         self.view.load_balancer && wants_balancer(service)
     }
 
-    /// Whether the status of a Service already has this node as the load balancer.
-    fn is_balancer_of(&self, service: &Value) -> bool {
-        let ingress = items(at(service, &["status", "loadBalancer", "ingress"]));
-        matches!(ingress, [ingress] if ingress["ip"] == self.address.borrow().to_string().as_str())
+    /// Whether the status of a Service has this node as the load balancer, maybe with an earlier
+    /// address.
+    fn has_status(&self, service: &Value) -> bool {
+        let address = self.address.borrow().to_string();
+        is_balanced_by(service, &address)
+            // Nobody else is responsible for these Services.
+            || self.view.load_balancer && !balancer_addresses(service).is_empty()
     }
 
     async fn apply(
@@ -897,12 +906,17 @@ impl Proxy {
         let mut changes = Vec::new();
         for service in snapshot.services {
             let problem = problems.get(uid(&service));
-            let is_balancer = self.is_balancer_of(&service);
+            let address = self.address.borrow().to_string();
             let is_wanted = self.is_wanted(&service) && problem.is_none();
             let is_new_problem = problem.is_some() && self.problems.get(uid(&service)) != problem;
             // A class means that somebody else writes the status.
             let is_foreign = !at(&service, &["spec", "loadBalancerClass"]).is_null();
-            if is_wanted != is_balancer && !is_foreign || is_new_problem {
+            let is_outdated = if is_wanted {
+                !is_balanced_by(&service, &address)
+            } else {
+                self.has_status(&service)
+            };
+            if is_outdated && !is_foreign || is_new_problem {
                 changes.push((service, is_wanted, is_new_problem));
             }
         }
@@ -940,6 +954,14 @@ impl Proxy {
         self.is_reported = true;
         Ok(())
     }
+}
+
+fn balancer_addresses(service: &Value) -> &[Value] {
+    items(at(service, &["status", "loadBalancer", "ingress"]))
+}
+
+fn is_balanced_by(service: &Value, address: &str) -> bool {
+    matches!(balancer_addresses(service), [ingress] if ingress["ip"] == address)
 }
 
 /// The port of the host for a port of a load balancer.
@@ -1223,6 +1245,16 @@ mod tests {
         assert!(is_own(&service) && !wants_balancer(&service));
         service["metadata"]["labels"] = json!({"service.kubernetes.io/headless": ""});
         assert!(!is_own(&service));
+    }
+
+    #[test]
+    fn an_earlier_address_is_outdated() {
+        let mut service = service("web", json!({"type": "LoadBalancer"}));
+        assert!(!is_balanced_by(&service, "192.0.2.1"));
+        service["status"]["loadBalancer"]["ingress"] = json!([{"ip": "192.0.2.1"}]);
+        assert!(is_balanced_by(&service, "192.0.2.1"));
+        assert!(!is_balanced_by(&service, "192.0.2.2"));
+        assert_eq!(balancer_addresses(&service).len(), 1);
     }
 
     #[test]
