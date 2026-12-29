@@ -182,7 +182,7 @@ async fn handle_objects(
             if method != Method::POST {
                 return Err(ApiError::method_not_allowed());
             }
-            let binding = parse_json(&headers, &body)?;
+            let binding = parse_object(&headers, &body)?;
             blocking(move || state.registry.bind(&scope, &name, &binding)).await?;
             return Ok((StatusCode::CREATED, Json(success(None))).into_response());
         }
@@ -228,7 +228,7 @@ async fn handle_objects(
             Method::GET => list(state, scope, shown, format, &parameters).await,
             // Objects are created in a specific namespace.
             Method::POST if scope.namespace.is_some() == scope.resource.namespaced => {
-                let mut document = parse_json(&headers, &body)?;
+                let mut document = parse_object(&headers, &body)?;
                 let validation = field_validation(&parameters)?;
                 if shown.is_new_event() {
                     event::check_new(&document)?;
@@ -270,7 +270,7 @@ async fn handle_objects(
                 let body = if is_patch {
                     parse_body(&body)?
                 } else {
-                    parse_json(&headers, &body)?
+                    parse_object(&headers, &body)?
                 };
                 blocking(move || {
                     let change = match kind {
@@ -293,7 +293,7 @@ async fn handle_objects(
             Ok(Json(represent(resource, format, document)).into_response())
         }
         Method::PUT => {
-            let mut document = parse_json(&headers, &body)?;
+            let mut document = parse_object(&headers, &body)?;
             if shown.is_new_event() {
                 document = event::from_new(&document)?;
             }
@@ -568,19 +568,21 @@ fn unsupported_media_type(media_type: &str, supported: &str) -> ApiError {
     )
 }
 
-fn parse_json(headers: &HeaderMap, body: &[u8]) -> Result<Value, ApiError> {
+/// Parse a body in any of the supported formats.
+fn parse_object(headers: &HeaderMap, body: &[u8]) -> Result<Value, ApiError> {
     match media_type(headers) {
         "" | "application/json" => parse_body(body),
-        other => Err(unsupported_media_type(other, "application/json")),
+        protobuf::MEDIA_TYPE => protobuf::decode(body),
+        other => {
+            let supported = format!("application/json, {}", protobuf::MEDIA_TYPE);
+            Err(unsupported_media_type(other, &supported))
+        }
     }
 }
 
-/// Parse a request for which kubectl uses Protobuf.
+/// Parse an object of a certain type.
 pub(super) fn parse(headers: &HeaderMap, body: &[u8], kind: &str) -> Result<Value, ApiError> {
-    if media_type(headers) == protobuf::MEDIA_TYPE {
-        return protobuf::decode(body, kind);
-    }
-    let document = parse_json(headers, body)?;
+    let document = parse_object(headers, body)?;
     match document["kind"].as_str() {
         None => Ok(document),
         Some(actual) if actual == kind => Ok(document),
@@ -649,7 +651,7 @@ fn delete_options(headers: &HeaderMap, body: &[u8]) -> Result<Value, ApiError> {
     if body.is_empty() {
         Ok(Value::Null)
     } else {
-        parse_json(headers, body)
+        parse_object(headers, body)
     }
 }
 

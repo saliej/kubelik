@@ -1,236 +1,335 @@
-//! Protobuf bodies of the requests for which kubectl always uses this format.
-//!
-//! The messages only contain the fields that the server needs. Unknown ones are skipped.
+//! Converts bodies in Protobuf to JSON. kubectl uses this format for objects that it builds itself,
+//! and many other clients use it for everything.
 
-use prost::Message;
-use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
-use crate::api::ApiError;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::api::document::precise_timestamp;
+use crate::api::{API_VERSION, ApiError};
 
 pub(super) const MEDIA_TYPE: &str = "application/vnd.kubernetes.protobuf";
 /// Every body starts with these bytes.
 const MAGIC: &[u8] = b"k8s\0";
+/// How deep messages can contain each other.
+const MAX_DEPTH: usize = 64;
 
-#[derive(Clone, PartialEq, Message)]
-struct Envelope {
-    #[prost(message, optional, tag = "1")]
-    type_meta: Option<TypeMeta>,
-    #[prost(bytes = "vec", tag = "2")]
-    raw: Vec<u8>,
+/// The fields of all messages by name. `proto/README.md` describes the format of the file.
+static SCHEMA: LazyLock<HashMap<&str, Vec<Field>>> = LazyLock::new(|| {
+    let lines = include_str!("../../proto/kubernetes.txt").lines();
+    lines
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            Some((words.next()?, words.filter_map(Field::parse).collect()))
+        })
+        .collect()
+});
+
+struct Field {
+    number: u64,
+    name: &'static str,
+    presence: Presence,
+    container: Container,
+    kind: &'static str,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct TypeMeta {
-    #[prost(string, tag = "2")]
-    kind: String,
+/// What a zero or an empty text means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Always,
+    /// Clients also send fields that have no value.
+    OmitEmpty,
+    Pointer,
+    /// The fields of the message belong to the message around it.
+    Inline,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct TokenRequest {
-    #[prost(message, optional, tag = "2")]
-    spec: Option<TokenRequestSpec>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    One,
+    List,
+    Map,
+    /// A map whose values are lists.
+    MapOfLists,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct TokenRequestSpec {
-    #[prost(string, repeated, tag = "1")]
-    audiences: Vec<String>,
-    #[prost(message, optional, tag = "3")]
-    bound: Option<BoundObject>,
-    #[prost(int64, optional, tag = "4")]
-    expiration_seconds: Option<i64>,
+impl Field {
+    fn parse(text: &'static str) -> Option<Self> {
+        let mut parts = text.split(':');
+        Some(Self {
+            number: parts.next()?.parse().ok()?,
+            name: parts.next()?,
+            presence: match parts.next()? {
+                "always" => Presence::Always,
+                "omitempty" => Presence::OmitEmpty,
+                "pointer" => Presence::Pointer,
+                "inline" => Presence::Inline,
+                _ => return None,
+            },
+            container: match parts.next()? {
+                "one" => Container::One,
+                "list" => Container::List,
+                "map" => Container::Map,
+                "mapitems" => Container::MapOfLists,
+                _ => return None,
+            },
+            kind: parts.next()?,
+        })
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct BoundObject {
-    #[prost(string, tag = "1")]
-    kind: String,
-    #[prost(string, tag = "2")]
-    api_version: String,
-    #[prost(string, tag = "3")]
-    name: String,
-    #[prost(string, tag = "4")]
-    uid: String,
+/// The value of a field on the wire.
+#[derive(Clone, Copy)]
+enum Wire<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct TokenReview {
-    #[prost(message, optional, tag = "2")]
-    spec: Option<TokenReviewSpec>,
+impl<'a> Wire<'a> {
+    fn number(self) -> Result<i64, String> {
+        match self {
+            Self::Number(number) => Ok(number.cast_signed()),
+            Self::Bytes(_) => Err("a number is missing".to_owned()),
+        }
+    }
+
+    fn bytes(self) -> Result<&'a [u8], String> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Number(_) => Err("a text or message is missing".to_owned()),
+        }
+    }
+
+    fn text(self) -> Result<&'a str, String> {
+        std::str::from_utf8(self.bytes()?).map_err(|error| error.to_string())
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct TokenReviewSpec {
-    #[prost(string, tag = "1")]
-    token: String,
-    #[prost(string, repeated, tag = "2")]
-    audiences: Vec<String>,
+/// Reads the fields of a message.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    /// Get the number and the value of the next field.
+    fn next(&mut self) -> Result<Option<(u64, Wire<'a>)>, String> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let key = self.varint()?;
+        let value = match key & 7 {
+            0 => Wire::Number(self.varint()?),
+            1 => Wire::Bytes(self.take(8)?),
+            2 => {
+                let length = self.varint()?;
+                Wire::Bytes(self.take(usize::try_from(length).unwrap_or(usize::MAX))?)
+            }
+            5 => Wire::Bytes(self.take(4)?),
+            other => return Err(format!("the wire type {other} is unknown")),
+        };
+        Ok(Some((key >> 3, value)))
+    }
+
+    fn varint(&mut self) -> Result<u64, String> {
+        let mut result = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = self.take(1)?[0];
+            result |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result);
+            }
+        }
+        Err("a number is too long".to_owned())
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let (taken, rest) = self.0.split_at_checked(length).ok_or("it ends too early")?;
+        self.0 = rest;
+        Ok(taken)
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct AccessReview {
-    #[prost(message, optional, tag = "2")]
-    spec: Option<AccessReviewSpec>,
+/// Get one field of a small message.
+fn get(message: &[u8], number: u64) -> Result<Option<Wire<'_>>, String> {
+    let mut reader = Reader(message);
+    let mut found = None;
+    while let Some((other, value)) = reader.next()? {
+        if other == number {
+            found = Some(value);
+        }
+    }
+    Ok(found)
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct AccessReviewSpec {
-    #[prost(message, optional, tag = "1")]
-    resource: Option<ResourceAttributes>,
-    #[prost(message, optional, tag = "2")]
-    path: Option<PathAttributes>,
-    /// The other fields do not exist if users ask about themselves.
-    #[prost(string, tag = "3")]
-    user: String,
-    #[prost(string, repeated, tag = "4")]
-    groups: Vec<String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct ResourceAttributes {
-    #[prost(string, tag = "1")]
-    namespace: String,
-    #[prost(string, tag = "2")]
-    verb: String,
-    #[prost(string, tag = "3")]
-    group: String,
-    #[prost(string, tag = "4")]
-    version: String,
-    #[prost(string, tag = "5")]
-    resource: String,
-    #[prost(string, tag = "6")]
-    subresource: String,
-    #[prost(string, tag = "7")]
-    name: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct PathAttributes {
-    #[prost(string, tag = "1")]
-    path: String,
-    #[prost(string, tag = "2")]
-    verb: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct RulesReview {
-    #[prost(message, optional, tag = "2")]
-    spec: Option<RulesReviewSpec>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct RulesReviewSpec {
-    #[prost(string, tag = "1")]
-    namespace: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Eviction {
-    #[prost(message, optional, tag = "2")]
-    options: Option<DeleteOptions>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct DeleteOptions {
-    #[prost(int64, optional, tag = "1")]
-    grace_period_seconds: Option<i64>,
-    #[prost(message, optional, tag = "2")]
-    preconditions: Option<Preconditions>,
-    #[prost(string, optional, tag = "4")]
-    propagation_policy: Option<String>,
-    #[prost(string, repeated, tag = "5")]
-    dry_run: Vec<String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Preconditions {
-    #[prost(string, optional, tag = "1")]
-    uid: Option<String>,
-    #[prost(string, optional, tag = "2")]
-    resource_version: Option<String>,
+fn get_text(message: &[u8], number: u64) -> Result<&str, String> {
+    get(message, number)?.map_or(Ok(""), Wire::text)
 }
 
 /// Convert a body to the JSON form of the object.
-pub(super) fn decode(body: &[u8], kind: &str) -> Result<Value, ApiError> {
-    let invalid = |error: &dyn std::fmt::Display| {
-        ApiError::bad_request(format!("the body is not a valid {kind}: {error}"))
-    };
-    let body = body
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| invalid(&"the prefix is missing"))?;
-    let envelope = Envelope::decode(body).map_err(|error| invalid(&error))?;
-    let actual = envelope.type_meta.unwrap_or_default().kind;
-    if actual != kind {
-        return Err(invalid(&format!("it has the kind {actual:?}")));
+pub(super) fn decode(body: &[u8]) -> Result<Value, ApiError> {
+    convert(body).map_err(|error| {
+        ApiError::bad_request(format!("the body is not a valid Protobuf object: {error}"))
+    })
+}
+
+fn convert(body: &[u8]) -> Result<Value, String> {
+    let envelope = body.strip_prefix(MAGIC).ok_or("the prefix is missing")?;
+    let meta = get(envelope, 1)?.map_or(Ok(&[][..]), Wire::bytes)?;
+    let (api_version, kind) = (get_text(meta, 1)?, get_text(meta, 2)?);
+    let raw = get(envelope, 2)?.map_or(Ok(&[][..]), Wire::bytes)?;
+    let mut fields = Map::new();
+    read(&message_name(api_version, kind)?, raw, &mut fields, 0)?;
+    fields.insert("apiVersion".to_owned(), api_version.into());
+    fields.insert("kind".to_owned(), kind.into());
+    Ok(fields.into())
+}
+
+/// Find the message for a type.
+fn message_name(api_version: &str, kind: &str) -> Result<String, String> {
+    // The options have the version of the objects that they are about.
+    if kind == "DeleteOptions" {
+        return Ok("meta.DeleteOptions".to_owned());
     }
-    let raw = envelope.raw.as_slice();
+    let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+    let package = match group.split('.').next().unwrap_or_default() {
+        "" => "core",
+        package => package,
+    };
+    let name = format!("{package}.{kind}");
+    if version != API_VERSION || !SCHEMA.contains_key(name.as_str()) {
+        return Err(format!("the type {kind:?} in {api_version:?} is unknown"));
+    }
+    Ok(name)
+}
+
+/// Add the fields of a message to an object. Unknown ones are skipped.
+fn read(
+    message: &str,
+    bytes: &[u8],
+    object: &mut Map<String, Value>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err("it is nested too deeply".to_owned());
+    }
+    let fields = SCHEMA
+        .get(message)
+        .ok_or_else(|| format!("the message {message:?} is unknown"))?;
+    let mut reader = Reader(bytes);
+    while let Some((number, wire)) = reader.next()? {
+        let Some(field) = fields.iter().find(|field| field.number == number) else {
+            continue;
+        };
+        if field.presence == Presence::Inline {
+            read(field.kind, wire.bytes()?, object, depth + 1)?;
+            continue;
+        }
+        let at = |error: String| format!("{message}.{}: {error}", field.name);
+        match field.container {
+            Container::One => {
+                let value = value(field.kind, wire, depth).map_err(at)?;
+                let is_empty = value.is_null()
+                    || field.presence == Presence::OmitEmpty
+                        && (value == "" || value == 0 || value == false);
+                if !is_empty {
+                    object.insert(field.name.to_owned(), value);
+                }
+            }
+            Container::List => {
+                let list = object.entry(field.name).or_insert_with(|| json!([]));
+                let list = list.as_array_mut().ok_or("a list is missing")?;
+                match wire {
+                    // Several numbers can be packed together.
+                    Wire::Bytes(bytes) if field.kind == "int" => {
+                        let mut numbers = Reader(bytes);
+                        while !numbers.0.is_empty() {
+                            list.push(numbers.varint().map_err(at)?.cast_signed().into());
+                        }
+                    }
+                    _ => list.push(value(field.kind, wire, depth).map_err(at)?),
+                }
+            }
+            Container::Map | Container::MapOfLists => {
+                let entry = wire.bytes().map_err(at)?;
+                let key = get_text(entry, 1).map_err(at)?.to_owned();
+                let content = get(entry, 2).map_err(at)?.unwrap_or(Wire::Bytes(&[]));
+                let content = if field.container == Container::Map {
+                    value(field.kind, content, depth).map_err(at)?
+                } else {
+                    let mut items = Reader(content.bytes().map_err(at)?);
+                    let mut list = Vec::new();
+                    while let Some((_, item)) = items.next().map_err(at)? {
+                        list.push(value(field.kind, item, depth).map_err(at)?);
+                    }
+                    list.into()
+                };
+                let map = object.entry(field.name).or_insert_with(|| json!({}));
+                let map = map.as_object_mut().ok_or("a map is missing")?;
+                map.insert(key, content);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Convert a single value. Null stands for a time that is not set.
+fn value(kind: &str, wire: Wire, depth: usize) -> Result<Value, String> {
     Ok(match kind {
-        "TokenRequest" => {
-            let request = TokenRequest::decode(raw).map_err(|error| invalid(&error))?;
-            let spec = request.spec.unwrap_or_default();
-            let bound = spec.bound.map(|bound| {
-                json!({
-                    "kind": bound.kind,
-                    "apiVersion": bound.api_version,
-                    "name": bound.name,
-                    "uid": bound.uid,
-                })
-            });
-            json!({"spec": {
-                "audiences": spec.audiences,
-                "expirationSeconds": spec.expiration_seconds,
-                "boundObjectRef": bound,
-            }})
-        }
-        "TokenReview" => {
-            let review = TokenReview::decode(raw).map_err(|error| invalid(&error))?;
-            let spec = review.spec.unwrap_or_default();
-            json!({"spec": {"token": spec.token, "audiences": spec.audiences}})
-        }
-        "SelfSubjectRulesReview" => {
-            let review = RulesReview::decode(raw).map_err(|error| invalid(&error))?;
-            json!({"spec": {"namespace": review.spec.unwrap_or_default().namespace}})
-        }
-        "SelfSubjectAccessReview" | "SubjectAccessReview" | "LocalSubjectAccessReview" => {
-            let review = AccessReview::decode(raw).map_err(|error| invalid(&error))?;
-            let spec = review.spec.unwrap_or_default();
-            let mut json = json!({});
-            if let Some(resource) = spec.resource {
-                json["resourceAttributes"] = json!({
-                    "namespace": resource.namespace,
-                    "verb": resource.verb,
-                    "group": resource.group,
-                    "version": resource.version,
-                    "resource": resource.resource,
-                    "subresource": resource.subresource,
-                    "name": resource.name,
-                });
+        "string" => wire.text()?.into(),
+        "int" => wire.number()?.into(),
+        "bool" => (wire.number()? != 0).into(),
+        "bytes" => BASE64_STANDARD.encode(wire.bytes()?).into(),
+        "quantity" => match get_text(wire.bytes()?, 1)? {
+            "" => "0".into(),
+            quantity => quantity.into(),
+        },
+        "intorstring" => {
+            let message = wire.bytes()?;
+            let number = |field| get(message, field)?.map_or(Ok(0), Wire::number);
+            if number(1)? == 0 {
+                // Only 32 bits are used.
+                number(2)?.into()
+            } else {
+                get_text(message, 3)?.into()
             }
-            if let Some(path) = spec.path {
-                json["nonResourceAttributes"] = json!({"path": path.path, "verb": path.verb});
-            }
-            if kind != "SelfSubjectAccessReview" {
-                json["user"] = spec.user.into();
-                json["groups"] = spec.groups.into();
-            }
-            json!({"spec": json})
         }
-        "Eviction" => {
-            let eviction = Eviction::decode(raw).map_err(|error| invalid(&error))?;
-            let options = eviction.options.unwrap_or_default();
-            let conditions = options.preconditions.unwrap_or_default();
-            json!({"deleteOptions": {
-                "gracePeriodSeconds": options.grace_period_seconds,
-                "preconditions": {
-                    "uid": conditions.uid,
-                    "resourceVersion": conditions.resource_version,
-                },
-                "propagationPolicy": options.propagation_policy,
-                "dryRun": options.dry_run,
-            }})
+        "raw" => {
+            let raw = get(wire.bytes()?, 1)?.map_or(Ok(&[][..]), Wire::bytes)?;
+            if raw.is_empty() {
+                return Ok(Value::Null);
+            }
+            serde_json::from_slice(raw).map_err(|error| error.to_string())?
         }
-        // There is nothing to ask besides the kind.
-        _ => json!({}),
+        "duration" => {
+            let nanoseconds = get(wire.bytes()?, 1)?.map_or(Ok(0), Wire::number)?;
+            format!("{nanoseconds}ns").into()
+        }
+        "time" | "microtime" => {
+            let message = wire.bytes()?;
+            if message.is_empty() {
+                return Ok(Value::Null);
+            }
+            let number = |field| get(message, field)?.map_or(Ok(0), Wire::number);
+            let time = OffsetDateTime::from_unix_timestamp(number(1)?);
+            let time = time.map_err(|error| error.to_string())?;
+            if kind == "time" {
+                time.format(&Rfc3339)
+                    .map_err(|error| error.to_string())?
+                    .into()
+            } else {
+                let nanoseconds = u32::try_from(number(2)?).map_err(|error| error.to_string())?;
+                let time = time.replace_nanosecond(nanoseconds);
+                precise_timestamp(time.map_err(|error| error.to_string())?).into()
+            }
+        }
+        message => {
+            let mut object = Map::new();
+            read(message, wire.bytes()?, &mut object, depth + 1)?;
+            object.into()
+        }
     })
 }
 
@@ -238,28 +337,116 @@ pub(super) fn decode(body: &[u8], kind: &str) -> Result<Value, ApiError> {
 mod tests {
     use super::*;
 
-    fn encode(kind: &str, message: &impl Message) -> Vec<u8> {
-        let kind = kind.to_owned();
-        let envelope = Envelope {
-            type_meta: Some(TypeMeta { kind }),
-            raw: message.encode_to_vec(),
-        };
-        [MAGIC, &envelope.encode_to_vec()].concat()
+    fn number(field: u8, value: u8) -> Vec<u8> {
+        vec![field << 3, value]
+    }
+
+    fn bytes(field: u8, content: impl AsRef<[u8]>) -> Vec<u8> {
+        let content = content.as_ref();
+        let length = u8::try_from(content.len()).expect("short");
+        assert!(length < 128);
+        [&[field << 3 | 2, length], content].concat()
+    }
+
+    fn body(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
+        let meta = [bytes(1, api_version), bytes(2, kind)].concat();
+        [MAGIC, &bytes(1, meta), &bytes(2, raw)].concat()
     }
 
     #[test]
-    fn bodies_become_json() {
-        let spec = TokenRequestSpec {
-            audiences: vec!["vault".to_owned()],
-            bound: None,
-            expiration_seconds: Some(600),
-        };
-        let body = encode("TokenRequest", &TokenRequest { spec: Some(spec) });
-        let request = decode(&body, "TokenRequest").expect("request");
-        assert_eq!(request["spec"]["audiences"], json!(["vault"]));
-        assert_eq!(request["spec"]["expirationSeconds"], 600);
-        assert!(decode(&body, "TokenReview").is_err());
-        assert!(decode(&body[1..], "TokenRequest").is_err());
-        assert!(decode(b"k8s\0\xff", "TokenRequest").is_err());
+    fn all_types_in_the_schema_are_known() {
+        let scalars = [
+            "string",
+            "int",
+            "bool",
+            "bytes",
+            "quantity",
+            "intorstring",
+            "raw",
+            "duration",
+            "time",
+            "microtime",
+        ];
+        for line in include_str!("../../proto/kubernetes.txt").lines() {
+            let (name, fields) = line.split_once(' ').unwrap_or((line, ""));
+            assert_eq!(SCHEMA[name].len(), fields.split_whitespace().count());
+        }
+        for (name, fields) in SCHEMA.iter() {
+            for field in fields {
+                let is_known = scalars.contains(&field.kind) || SCHEMA.contains_key(field.kind);
+                assert!(is_known, "{name}.{}", field.name);
+            }
+        }
+    }
+
+    #[test]
+    fn services_become_json() {
+        let port = [
+            bytes(1, ""),
+            number(3, 80),
+            bytes(4, [number(1, 1), number(2, 0), bytes(3, "http")].concat()),
+            number(5, 0),
+        ];
+        let selector = [bytes(1, "app"), bytes(2, "web")].concat();
+        let spec = [
+            bytes(1, port.concat()),
+            bytes(2, selector),
+            // `false` has a meaning here, but not in `publishNotReadyAddresses`.
+            vec![0xa0, 0x01, 0],
+            number(13, 0),
+            bytes(3, ""),
+        ];
+        let metadata = [bytes(1, "web"), bytes(8, "")].concat();
+        let raw = [bytes(1, metadata), bytes(2, spec.concat()), number(15, 1)];
+        let service = decode(&body("v1", "Service", &raw.concat())).expect("service");
+        assert_eq!(
+            service,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "web"},
+                "spec": {
+                    "ports": [{"port": 80, "targetPort": "http"}],
+                    "selector": {"app": "web"},
+                    "allocateLoadBalancerNodePorts": false,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn special_types_have_their_own_form() {
+        let source = bytes(6, [bytes(1, "settings")].concat());
+        let volume = [bytes(1, "a"), bytes(2, source)].concat();
+        let data = [bytes(1, "key"), bytes(2, [0, 255])].concat();
+        let secret = decode(&body("v1", "Secret", &bytes(2, data))).expect("secret");
+        assert_eq!(secret["data"], json!({"key": "AP8="}));
+        let pod = decode(&body("v1", "Pod", &bytes(2, bytes(1, volume)))).expect("pod");
+        let volume = json!({"name": "a", "secret": {"secretName": "settings"}});
+        assert_eq!(pod["spec"]["volumes"], json!([volume]));
+
+        let time = [number(1, 60), number(2, 5)].concat();
+        let lease = bytes(2, [bytes(3, &time), number(2, 15)].concat());
+        let lease = decode(&body("coordination.k8s.io/v1", "Lease", &lease)).expect("lease");
+        assert_eq!(
+            lease["spec"],
+            json!({
+                "acquireTime": "1970-01-01T00:01:00.000000Z",
+                "leaseDurationSeconds": 15,
+            })
+        );
+    }
+
+    #[test]
+    fn damaged_bodies_are_refused() {
+        let good = body("v1", "Pod", &bytes(1, bytes(1, "web")));
+        assert!(decode(&good).is_ok());
+        assert!(decode(&good[1..]).is_err());
+        assert!(decode(&good[..good.len() - 1]).is_err());
+        assert!(decode(b"k8s\0\xff").is_err());
+        assert!(decode(&body("v1", "Other", &[])).is_err());
+        assert!(decode(&body("apps/v2", "Deployment", &[])).is_err());
+        assert!(decode(&body("v1", "Pod", &number(1, 1))).is_err());
+        assert!(decode(&body("v1", "Pod", &bytes(1, bytes(1, [0xff])))).is_err());
     }
 }

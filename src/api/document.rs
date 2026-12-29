@@ -37,8 +37,10 @@ pub(crate) fn object_mut<'a>(
 
 /// Set a field unless it has a value.
 pub(crate) fn set_default(document: &mut Value, key: &str, value: impl Into<Value>) {
+    // An empty text also means that there is no value, as in upstream.
+    let is_missing = |value: &Value| value.is_null() || value == "";
     if let Some(object) = document.as_object_mut()
-        && object.get(key).is_none_or(Value::is_null)
+        && object.get(key).is_none_or(is_missing)
     {
         object.insert(key.to_owned(), value.into());
     }

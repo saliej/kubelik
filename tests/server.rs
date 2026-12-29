@@ -583,7 +583,7 @@ fn unsupported_requests_are_refused_clearly() {
     let apply = "Content-Type: application/apply-patch+yaml\r\n";
     let protobuf = "Content-Type: application/vnd.kubernetes.protobuf\r\n";
     for (method, path, headers, body, status) in [
-        ("POST", PODS, protobuf, body.as_str(), 415),
+        ("POST", PODS, protobuf, body.as_str(), 400),
         ("PATCH", &path, apply, &body, 415),
         ("POST", PODS, JSON, "{", 400),
         ("POST", PODS, JSON, &large, 413),
