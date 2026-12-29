@@ -977,7 +977,9 @@ systemctl stop konex.service
 
 echo "# uninstall as root"
 echo '{}' >/etc/konex/config.json
-systemctl start konex.service
+# The checks started the unit more often than its limit allows.
+systemctl reset-failed konex.service
+systemctl start konex.service || journalctl -u konex.service -o cat -n 20
 check "pods run again" pods_run
 check "uninstalling needs a confirmation" bash -c '! /tmp/knx/uninstall.sh'
 check "reset refuses while the server runs" bash -c '! knx reset --yes --mode rootful'
