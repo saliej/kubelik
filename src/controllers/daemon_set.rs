@@ -106,10 +106,11 @@ fn reconcile_one(
                     None => delete.push(pod),
                 }
             }
-            // The oldest Pod stays if there are several.
+            // If there are several, one that works stays, and otherwise the oldest.
             list.sort_by_key(|pod| {
                 let created = text(pod, &["metadata", "creationTimestamp"]);
                 (
+                    !is_ready(pod),
                     text(pod, &["spec", "nodeName"]).is_empty(),
                     created,
                     name(pod),
