@@ -384,6 +384,32 @@ fn a_broken_version_does_not_replace_a_working_one() {
 }
 
 #[test]
+fn a_new_size_is_shared_by_the_versions_of_a_rollout() {
+    let cluster = Cluster::new();
+    cluster.add_node("node-2", json!({}));
+    let mut document = deployment(10, "nginx:1");
+    document["spec"]["strategy"] = json!({"rollingUpdate": {"maxSurge": 3, "maxUnavailable": 2}});
+    cluster.create(&DEPLOYMENTS, document);
+    cluster.run(|_| {});
+    cluster.change(image("broken:1"));
+    cluster.run(|_| {});
+    let sizes = || {
+        let sets = cluster.list(&REPLICA_SETS);
+        let size = |image: &str| {
+            let mut sets = sets.iter();
+            let is_wanted =
+                |set: &&Value| set["spec"]["template"]["spec"]["containers"][0]["image"] == image;
+            sets.find(is_wanted).expect("set")["spec"]["replicas"].clone()
+        };
+        (size("nginx:1"), size("broken:1"))
+    };
+    assert_eq!(sizes(), (json!(8), json!(5)));
+    cluster.change(json!({"spec": {"replicas": 30}}));
+    cluster.settle();
+    assert_eq!(sizes(), (json!(20), json!(13)));
+}
+
+#[test]
 fn recreate_never_mixes_versions() {
     let cluster = Cluster::new();
     let mut document = deployment(2, "nginx:1");
@@ -862,6 +888,36 @@ fn indexed_jobs_run_every_index() {
 }
 
 #[test]
+fn orphans_return_to_their_job() {
+    let cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({"completions": 1})));
+    cluster.settle();
+    let pod = cluster.unfinished()[0].clone();
+    let orphan = json!({"metadata": {"ownerReferences": null, "finalizers": null}});
+    cluster.patch(&PODS, &pod, Part::Main, orphan);
+    cluster.settle();
+    assert_eq!(cluster.unfinished(), [pod.as_str()]);
+    cluster.end(&pod, 0);
+    cluster.settle();
+    assert_eq!(cluster.work_status()["succeeded"], 1);
+}
+
+#[test]
+fn pods_with_other_labels_leave_their_job() {
+    let cluster = Cluster::new();
+    cluster.create(&JOBS, job(json!({})));
+    cluster.settle();
+    let pod = cluster.unfinished()[0].clone();
+    let labels = json!({"metadata": {"labels": null}});
+    cluster.patch(&PODS, &pod, Part::Main, labels);
+    cluster.settle();
+    let metadata = cluster.get(&PODS, &pod)["metadata"].clone();
+    assert_eq!(metadata["ownerReferences"], json!([]));
+    assert_eq!(metadata["finalizers"], json!([]));
+    assert_eq!(cluster.unfinished().len(), 2);
+}
+
+#[test]
 fn work_queues_end_after_the_first_success() {
     let cluster = Cluster::new();
     cluster.create(&JOBS, job(json!({"parallelism": 3})));
@@ -1173,6 +1229,34 @@ fn stateful_sets_start_and_stop_in_order() {
     cluster.delete(&STATEFUL_SETS, "db", Propagation::Background);
     cluster.run(|_| {});
     assert!(cluster.names().is_empty() && cluster.list(&CONTROLLER_REVISIONS).is_empty());
+}
+
+#[test]
+fn stateful_sets_do_not_shrink_while_a_pod_is_broken() {
+    let cluster = Cluster::new();
+    cluster.create(&STATEFUL_SETS, numbered("db:1", json!({"replicas": 3})));
+    cluster.run(|_| {});
+    let break_pod = |name: &str| {
+        let ready = json!({"type": "Ready", "status": "False"});
+        let status = json!({"status": {"phase": "Running", "conditions": [ready]}});
+        cluster.patch(&PODS, name, Part::Status, status);
+    };
+    break_pod("db-0");
+    break_pod("db-2");
+    let patch = json!({"spec": {"replicas": 0}});
+    cluster.patch(&STATEFUL_SETS, "db", Part::Main, patch);
+    cluster.settle();
+    let is_complete = || {
+        let pods = cluster.list(&PODS);
+        pods.len() == 3
+            && pods
+                .iter()
+                .all(|pod| pod["metadata"]["deletionTimestamp"].is_null())
+    };
+    assert!(is_complete());
+    cluster.set_ready("db-0");
+    cluster.run(|_| {});
+    assert!(cluster.names().is_empty());
 }
 
 #[test]

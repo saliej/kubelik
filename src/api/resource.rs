@@ -548,6 +548,11 @@ impl Resource {
         self.kind != "Namespace"
     }
 
+    /// Whether the objects have the subresource `scale`.
+    pub fn is_scalable(&self) -> bool {
+        ["Deployment", "ReplicaSet", "StatefulSet"].contains(&self.kind)
+    }
+
     /// Entries for the discovery document of the group.
     pub fn discovery(&self) -> Vec<Value> {
         let mut verbs = vec![
@@ -578,6 +583,17 @@ impl Resource {
                 "singularName": "",
                 "namespaced": self.namespaced,
                 "kind": self.kind,
+                "verbs": ["get", "patch", "update"],
+            }));
+        }
+        if self.is_scalable() {
+            entries.push(json!({
+                "name": format!("{}/scale", self.plural),
+                "singularName": "",
+                "namespaced": true,
+                "group": "autoscaling",
+                "version": "v1",
+                "kind": "Scale",
                 "verbs": ["get", "patch", "update"],
             }));
         }

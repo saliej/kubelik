@@ -22,7 +22,7 @@ use super::volumes::{self, Objects};
 use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Registry, Scope};
-use crate::controllers::{EventKind, record};
+use crate::controllers::{EventKind, host_ports, record};
 use crate::files;
 
 const COMPONENT: &str = "kubelet";
@@ -309,6 +309,9 @@ impl Worker {
                         wake = earliest(wake, Some(time));
                         continue;
                     }
+                    if observed.sandboxes.is_empty() && self.has_port_conflict(&pod).await? {
+                        return self.reject(&pod).await;
+                    }
                     if let Err(error) = self.create_sandbox(&pod, &observed).await {
                         let message = format!("Failed to create pod sandbox: {error}");
                         let kind = EventKind::Warning;
@@ -435,6 +438,43 @@ impl Worker {
             .client
             .stop_container(&status.id, remaining)
             .await?)
+    }
+
+    /// Whether another Pod uses the same port of the host. The scheduler avoids this, but Pods can
+    /// be assigned without it.
+    async fn has_port_conflict(&self, pod: &Value) -> Result<bool, Error> {
+        let ports: HashSet<_> = host_ports(pod).collect();
+        if ports.is_empty() {
+            return Ok(false);
+        }
+        let node_name = text(pod, &["spec", "nodeName"]);
+        // Older Pods win if none of them has started yet.
+        let age = |pod: &Value| {
+            let metadata = &pod["metadata"];
+            let created = text(metadata, &["creationTimestamp"]).to_owned();
+            (created, text(metadata, &["uid"]).to_owned())
+        };
+        let has_priority = |other: &Value| {
+            !text(other, &["status", "startTime"]).is_empty() || age(other) < age(pod)
+        };
+        let others = super::list(&self.node, node_name).await?;
+        Ok(others.iter().any(|other| {
+            spec::uid(other) != self.identity.uid
+                && !["Succeeded", "Failed"].contains(&text(other, &["status", "phase"]))
+                && host_ports(other).any(|port| ports.contains(&port))
+                && has_priority(other)
+        }))
+    }
+
+    /// Refuse to run a Pod. Its controller can create another one.
+    async fn reject(&mut self, pod: &Value) -> Result<Next, Error> {
+        let reason = "NodePorts";
+        let message = "Pod was rejected: a host port of the pod is already in use";
+        self.event(pod, EventKind::Warning, reason, message.to_owned())
+            .await;
+        let end = json!({"phase": "Failed", "reason": reason, "message": message});
+        self.report_with(pod, Some(&end)).await?;
+        Ok(Next::Wait(None))
     }
 
     /// End a Pod that ran longer than allowed.

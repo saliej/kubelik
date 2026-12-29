@@ -29,6 +29,7 @@ use tokio::time::sleep;
 use tracing::{error, warn};
 
 pub(crate) use recorder::{EventKind, record};
+pub(crate) use scheduler::host_ports;
 
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{

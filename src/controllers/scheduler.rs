@@ -446,7 +446,8 @@ fn requests(pod: &Value) -> HashMap<String, f64> {
     total
 }
 
-fn host_ports(pod: &Value) -> impl Iterator<Item = (String, i64)> {
+/// The protocols and numbers of the ports of the host that a Pod uses.
+pub(crate) fn host_ports(pod: &Value) -> impl Iterator<Item = (String, i64)> {
     items(at(pod, &["spec", "containers"]))
         .iter()
         .flat_map(|container| items(&container["ports"]))

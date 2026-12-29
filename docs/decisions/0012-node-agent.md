@@ -31,6 +31,8 @@ large program with many features that a personal machine does not need. Konex su
   `sizeLimit`, or else with the size of the memory of the node. Its contents count towards the memory
   limit of the container that writes them. Pods are only removed after these are unmounted, and never
   while something else is mounted in their directory.
+- **Host ports.** A Pod fails with the reason `NodePorts` if another Pod already uses its port. The
+  scheduler avoids this, but Pods can name their node themselves. Controllers replace failed Pods.
 - **Images.** containerd downloads images, with the credentials in `imagePullSecrets` that match the
   registry. After a failure, changed credentials are tried at once. The agent also imports the archives (`*.tar`) in
   `$dataDir/images/` when it starts, for machines without a network.

@@ -18,6 +18,8 @@
   `SuccessCriteriaMet` or `FailureTarget` announce the result.
 - **Other fields.** `suspend`, `activeDeadlineSeconds`, `ttlSecondsAfterFinished`,
   `podReplacementPolicy`, `managedBy`, and `podFailurePolicy` work.
+- **Orphans.** Jobs take over Pods without an owner that match their selector, and let Pods go whose
+  labels do not match any more.
 - **Deleted Pods.** The agent reports `Failed` or `Succeeded` for a deleted Pod after its containers
   ended, whatever its restart policy is. `podReplacementPolicy: Failed` depends on this.
 - **Schedules.** Konex parses schedules itself and follows the rules of upstream, for example when
@@ -37,7 +39,6 @@
 - Indexed Jobs can have at most 100,000 completions.
 - The Pod template cannot change, not even while a Job is suspended.
 - Pods that the controller stops itself, for example for `suspend`, do not count as failed.
-- Pods without an owner are not adopted.
 - Schedules of the form `@every 1h` are refused.
 - `concurrencyPolicy: Forbid` delays a start without an event.
 - `kubectl create job` and `kubectl create cronjob` do not work, because they send Protobuf (ADR

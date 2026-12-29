@@ -16,6 +16,7 @@ pub(crate) mod pod;
 mod priority;
 pub(crate) mod rbac;
 mod resource;
+mod scale;
 mod selector;
 mod service;
 pub(crate) mod service_account;
@@ -36,6 +37,7 @@ pub use resource::{
     NAMESPACES, NODES, PODS, PRIORITY_CLASSES, REPLICA_SETS, RESOURCES, REVIEWS, ROLE_BINDINGS,
     ROLES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
+pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
 pub use table::{RowObject, table};
@@ -401,16 +403,7 @@ impl Registry {
     ) -> Result<Written, ApiError> {
         self.modify(scope, name, part, validation, guard, |old| {
             let mut new = old.clone();
-            match patch_type {
-                PatchType::Merge if patch.is_object() => patch::merge(&mut new, patch),
-                PatchType::Merge => {
-                    return Err(ApiError::bad_request("the patch must be an object"));
-                }
-                PatchType::Json => patch::json(&mut new, patch)
-                    .map_err(|error| ApiError::new(422, "Invalid", error))?,
-                PatchType::Strategic => patch::strategic(&mut new, patch)
-                    .map_err(|error| ApiError::bad_request(format!("invalid patch: {error}")))?,
-            }
+            patch::apply(&mut new, patch_type, patch)?;
             set_identity(scope, &mut new)?;
             Ok(new)
         })
@@ -916,6 +909,13 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
     if part == Part::Status {
         let mut new = old.clone();
         new["status"] = changed["status"].take();
+        // As in upstream, these can change together with the status.
+        for key in ["labels", "annotations"] {
+            match at(&changed, &["metadata", key]) {
+                Value::Null => remove_metadata(&mut new, key),
+                value => set_metadata(&mut new, key, value.clone()),
+            }
+        }
         return new;
     }
     match old.get("status") {

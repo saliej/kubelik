@@ -1050,3 +1050,41 @@ fn roles_decide_what_users_can_do() {
     assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
     assert_eq!(status("jane", "GET", PODS), 403);
 }
+
+#[test]
+fn workloads_have_a_scale() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let sets = "/apis/apps/v1/namespaces/default/replicasets";
+    let template = json!({
+        "metadata": {"labels": {"app": "web"}},
+        "spec": {"containers": [{"name": "main", "image": "nginx"}]},
+    });
+    let set = json!({
+        "metadata": {"name": "web"},
+        "spec": {"replicas": 0, "selector": {"matchLabels": {"app": "web"}}, "template": template},
+    });
+    assert_eq!(server.create(sets, &set).status, 201);
+    let path = format!("{sets}/web/scale");
+    let send = |method: &str, headers: &str, body: &Value| {
+        server.send(Some("admin"), method, &path, headers, &body.to_string())
+    };
+    let mut scale = server.get(Some("admin"), &path).json();
+    assert_eq!(
+        (&scale["kind"], &scale["spec"]["replicas"]),
+        (&json!("Scale"), &json!(0))
+    );
+    assert_eq!(scale["status"]["selector"], "app=web");
+    let patch = "Content-Type: application/merge-patch+json\r\n";
+    let patched = send("PATCH", patch, &json!({"spec": {"replicas": 1}}));
+    assert_eq!(patched.json()["spec"]["replicas"], 1);
+    // The first answer is too old now.
+    scale["spec"]["replicas"] = 2.into();
+    assert_eq!(send("PUT", JSON, &scale).status, 409);
+    scale["metadata"]["resourceVersion"] = Value::Null;
+    assert_eq!(send("PUT", JSON, &scale).status, 200);
+    scale["spec"]["replicas"] = (-1).into();
+    assert_eq!(send("PUT", JSON, &scale).status, 422);
+    let current = server.get(Some("admin"), &format!("{sets}/web")).json();
+    assert_eq!(current["spec"]["replicas"], 2);
+}

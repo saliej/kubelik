@@ -3,6 +3,25 @@
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::document::items;
+use super::{ApiError, PatchType};
+
+/// Change a document in the way that the type of the patch demands.
+pub(super) fn apply(target: &mut Value, kind: PatchType, patch: &Value) -> Result<(), ApiError> {
+    match kind {
+        PatchType::Merge if patch.is_object() => merge(target, patch),
+        PatchType::Merge => {
+            return Err(ApiError::bad_request("the patch must be an object"));
+        }
+        PatchType::Json => {
+            json(target, patch).map_err(|error| ApiError::new(422, "Invalid", error))?;
+        }
+        PatchType::Strategic => strategic(target, patch)
+            .map_err(|error| ApiError::bad_request(format!("invalid patch: {error}")))?,
+    }
+    Ok(())
+}
+
 /// Apply a JSON merge patch: null removes a field, objects merge, everything else replaces.
 pub(super) fn merge(target: &mut Value, patch: &Value) {
     let Value::Object(patch) = patch else {
@@ -123,6 +142,11 @@ fn strategic_at<'a>(
             }
         }
     }
+    let originals: Vec<_> = patch
+        .keys()
+        .filter_map(|key| key.strip_prefix("$setElementOrder/"))
+        .map(|field| items(target.get(field).unwrap_or(&Value::Null)).to_vec())
+        .collect();
     for (key, value) in patch.iter().filter(|(key, _)| !key.starts_with('$')) {
         if value.is_null() {
             target.remove(key);
@@ -139,13 +163,14 @@ fn strategic_at<'a>(
         }
         path.pop();
     }
-    for (key, order) in patch {
-        if let Some(field) = key.strip_prefix("$setElementOrder/")
-            && let Some(list) = target.get_mut(field).and_then(Value::as_array_mut)
-        {
+    let orders = patch
+        .iter()
+        .filter_map(|(key, order)| Some((key.strip_prefix("$setElementOrder/")?, order)));
+    for ((field, order), original) in orders.zip(&originals) {
+        if let Some(list) = target.get_mut(field).and_then(Value::as_array_mut) {
             path.push(field);
             let order = order.as_array().ok_or("$setElementOrder must be a list")?;
-            sort_list(list, order, &list_strategy(path));
+            sort_list(list, order, original, &list_strategy(path));
             path.pop();
         }
     }
@@ -182,6 +207,7 @@ fn merge_list<'a>(
         Some(Value::Array(list)) => list,
         _ => Vec::new(),
     };
+    let original = list.clone();
     match strategy {
         ListStrategy::Replace => {
             list = patch
@@ -224,28 +250,39 @@ fn merge_list<'a>(
             }
         }
     }
+    if !matches!(strategy, ListStrategy::Replace) {
+        sort_list(&mut list, patch, &original, &strategy);
+    }
     target.insert(key.to_owned(), Value::Array(list));
     Ok(())
 }
 
-/// Put the listed entries into the given order. Other entries keep their positions.
-fn sort_list(list: &mut [Value], order: &[Value], strategy: &ListStrategy) {
-    let rank = |item: &Value| {
-        order.iter().position(|wanted| match strategy {
+/// Put the listed entries into the given order. Like upstream, the other entries only come before
+/// them if they did so in the original list. New entries are therefore as early as possible.
+fn sort_list(list: &mut Vec<Value>, order: &[Value], original: &[Value], strategy: &ListStrategy) {
+    let find = |list: &[Value], item: &Value| {
+        list.iter().position(|other| match strategy {
             ListStrategy::MergeBy(key) => {
-                wanted.get(key).is_some() && wanted.get(key) == item.get(key)
+                other.get(key).is_some() && other.get(key) == item.get(key)
             }
-            _ => wanted == item,
+            _ => other == item,
         })
     };
-    let positions: Vec<_> = (0..list.len())
-        .filter(|index| rank(&list[*index]).is_some())
-        .collect();
-    let mut sorted: Vec<_> = positions.iter().map(|index| list[*index].clone()).collect();
-    sorted.sort_by_key(rank);
-    for (position, item) in positions.into_iter().zip(sorted) {
-        list[position] = item;
+    let (mut listed, others): (Vec<_>, Vec<_>) = std::mem::take(list)
+        .into_iter()
+        .partition(|item| find(order, item).is_some());
+    listed.sort_by_key(|item| find(order, item));
+    let mut others = others.into_iter().peekable();
+    for item in listed {
+        let position = find(original, &item);
+        while let Some(other) =
+            others.next_if(|other| position.is_some() && find(original, other) < position)
+        {
+            list.push(other);
+        }
+        list.push(item);
     }
+    list.extend(others);
 }
 
 fn strip_directives(value: &mut Value) {
@@ -315,7 +352,7 @@ mod tests {
                 {
                     "name": "a",
                     "image": "a:2",
-                    "env": [{"name": "X", "value": "1"}, {"name": "Y", "value": "2"}],
+                    "env": [{"name": "Y", "value": "2"}, {"name": "X", "value": "1"}],
                     "args": ["2"],
                 },
                 {"name": "c", "image": "c:1"},
@@ -373,7 +410,15 @@ mod tests {
                     "$setElementOrder/containers": [{"name": "b"}, {"name": "a"}],
                 }})
             ),
-            json!({"spec": {"containers": [{"name": "b"}, {"name": "x"}, {"name": "a"}]}})
+            json!({"spec": {"containers": [{"name": "x"}, {"name": "b"}, {"name": "a"}]}})
+        );
+        // As in the documentation of `kubectl patch`.
+        assert_eq!(
+            patched(
+                json!({"spec": {"containers": [{"name": "a"}, {"name": "b"}]}}),
+                json!({"spec": {"containers": [{"name": "new"}]}})
+            ),
+            json!({"spec": {"containers": [{"name": "new"}, {"name": "a"}, {"name": "b"}]}})
         );
     }
 

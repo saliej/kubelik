@@ -82,6 +82,7 @@ Precedence is flags > `KNX_*` environment > config file > profile defaults > bui
 - [Installation](docs/installation.md)
 - [Implementation plan](docs/implementation-plan.md)
 - [Configuration reference](docs/configuration.md)
+- [Conformance results](docs/conformance.md)
 - [Running with systemd](docs/systemd.md)
 - [Architecture decision records](docs/decisions/)
 - [Example configuration](config.example.json)

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::pods::{self, BATCH, is_finished};
 use super::revisions::{self, HASH_LABEL, has_version};
-use super::{Pass, is_available, is_ready, number};
+use super::{Pass, is_available, is_ready, number, uid};
 use crate::api::document::{at, is_deleting, name, text};
 use crate::api::{ApiError, CONTROLLER_REVISIONS, PODS, Part, STATEFUL_SETS, share, with_claims};
 
@@ -153,8 +153,12 @@ impl State<'_> {
             }
         }
 
+        // As in upstream, only the first Pod that does not work can go before it works again.
+        let first_broken = self.pods().find(|pod| is_deleting(pod) || !is_ready(pod));
         for pod in self.surplus.values().rev() {
-            if !is_deleting(pod) {
+            let is_blocked =
+                !is_ready(pod) && first_broken.is_some_and(|first| uid(first) != uid(pod));
+            if !is_deleting(pod) && !(is_ordered && is_blocked) {
                 pods::delete(pass, self.set, COMPONENT, pod)?;
             }
             if is_ordered {

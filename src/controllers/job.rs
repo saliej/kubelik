@@ -29,7 +29,20 @@ const MAX_DELAY: i64 = 600;
 pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
     // The Jobs come first. Otherwise the Job of a new Pod could be missing.
     let jobs = pass.list(&JOBS)?;
-    let all = pass.list(&PODS)?;
+    let mut all = pass.list(&PODS)?;
+    let mut has_changes = false;
+    for job in jobs
+        .iter()
+        .filter(|job| is_managed(job) && end(job).is_none())
+    {
+        match claim(pass, job, &all) {
+            Ok(changes) => has_changes |= changes,
+            Err(error) => pass.check(job, Err(error)),
+        }
+    }
+    if has_changes {
+        all = pass.list(&PODS)?;
+    }
     for pod in all.iter().filter(|pod| is_tracked(pod)) {
         let is_owner = |job: &&Value| Some(uid(job)) == controller_uid(pod) && !is_deleting(job);
         if !jobs.iter().any(|job| is_owner(&job)) {
@@ -37,17 +50,34 @@ pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
             pass.check(pod, result);
         }
     }
-    for job in jobs.iter().filter(|job| !is_deleting(job)) {
-        let manager = text(job, &["spec", "managedBy"]);
-        if manager.is_empty() || manager == MANAGER {
-            let own = all
-                .iter()
-                .filter(|pod| controller_uid(pod) == Some(uid(job)));
-            let result = reconcile_one(pass, job, &own.collect::<Vec<_>>());
-            pass.check(job, result);
-        }
+    for job in jobs.iter().filter(|job| is_managed(job)) {
+        let own = all
+            .iter()
+            .filter(|pod| controller_uid(pod) == Some(uid(job)));
+        let result = reconcile_one(pass, job, &own.collect::<Vec<_>>());
+        pass.check(job, result);
     }
     Ok(())
+}
+
+fn is_managed(job: &Value) -> bool {
+    !is_deleting(job) && ["", MANAGER].contains(&text(job, &["spec", "managedBy"]))
+}
+
+/// Take over Pods without an owner, and let Pods go whose labels do not match any more. Returns
+/// whether there were any.
+fn claim(pass: &Pass, job: &Value, all: &[Value]) -> Result<bool, ApiError> {
+    let own = pods::claim(pass, job, all, |_| true)?;
+    let is_owned = |pod: &Value| controller_uid(pod) == Some(uid(job));
+    let adopted: Vec<_> = own.iter().filter(|pod| !is_owned(pod)).collect();
+    for pod in adopted.iter().filter(|pod| !is_tracked(pod)) {
+        let finalizers = items(at(pod, &["metadata", "finalizers"])).iter();
+        let all: Vec<_> = finalizers.chain([&FINALIZER.into()]).cloned().collect();
+        let patch = json!({"metadata": {"finalizers": all}});
+        pass.patch(&PODS, pod, Part::Main, patch)?;
+    }
+    let owned_before = all.iter().filter(|pod| is_owned(pod)).count();
+    Ok(!adopted.is_empty() || own.len() != owned_before)
 }
 
 fn is_tracked(pod: &Value) -> bool {

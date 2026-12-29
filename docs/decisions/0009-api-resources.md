@@ -24,6 +24,10 @@ describes how requests are handled.
 - **Deletion.** Pods with a node are marked and wait for the agent, which confirms with a grace
   period of zero. Finalizers are respected. A namespace is emptied by the server itself, and an
   interrupted deletion continues at the next start. `default` and `kube-system` cannot be deleted.
+- **`scale`.** Deployments, ReplicaSets, and StatefulSets have this subresource.
+- **`status`.** Writes to it can also change labels and annotations, as in upstream.
+- **Order of lists.** Strategic merge patches put new entries as early as possible, as in upstream. A
+  new container without further instructions thus becomes the first one.
 - **Collections.** One request can delete all objects in a namespace that match a selector, but not
   all namespaces, as in upstream.
 - **Watches.** With a selector, an object that starts or stops matching appears as added or deleted.

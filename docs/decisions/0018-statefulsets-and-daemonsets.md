@@ -13,6 +13,8 @@
   rollout returns with the version that it had, unless it is its turn.
 - **DaemonSets** support `RollingUpdate` with `maxUnavailable` or `maxSurge`, and `OnDelete`. As in
   upstream, a node affinity for the name of the node is added, and the scheduler assigns the Pod.
+- **Broken Pods stop the shrinking** of a StatefulSet with the policy `OrderedReady`, as in upstream.
+  Only the first Pod that is not ready can be removed in this state.
 - **Orphans.** After `kubectl delete --cascade=orphan`, a new object with the same selector takes
   over Pods and versions. Pods with the same template keep running.
 - **Failed Pods** of a DaemonSet are replaced when they are at least 10 seconds old, so that a Pod

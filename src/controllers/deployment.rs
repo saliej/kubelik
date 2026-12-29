@@ -20,6 +20,9 @@ use crate::api::{
 const COMPONENT: &str = "deployment-controller";
 const HASH_LABEL: &str = "pod-template-hash";
 const REVISION: &str = "deployment.kubernetes.io/revision";
+/// The size of the Deployment when a ReplicaSet was scaled, without and with additional Pods.
+const DESIRED: &str = "deployment.kubernetes.io/desired-replicas";
+const MAXIMUM: &str = "deployment.kubernetes.io/max-replicas";
 const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
 
 pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
@@ -68,10 +71,20 @@ fn reconcile_one(pass: &mut Pass, deployment: &Value, sets: &[Value]) -> Result<
     let is_recreate = text(deployment, &["spec", "strategy", "type"]) == "Recreate";
     if is_recreate && !is_paused {
         recreate(pass, deployment, new.as_mut(), &mut old)?;
+    } else if was_resized(deployment, new.iter().chain(&old)) {
+        scale_proportionally(pass, deployment, new.as_mut(), &mut old)?;
     } else if is_paused || !is_rolling_out(&old) {
         scale_directly(pass, deployment, new.as_mut(), &mut old)?;
     } else {
         roll(pass, deployment, new.as_mut(), &mut old)?;
+    }
+    for set in new.iter_mut().chain(&mut old) {
+        if replicas(set) > 0 {
+            let (desired, maximum) = (replicas(deployment), maximum(deployment));
+            let sizes = json!({DESIRED: desired.to_string(), MAXIMUM: maximum.to_string()});
+            let patch = json!({"metadata": {"annotations": sizes}});
+            *set = pass.patch(&REPLICA_SETS, set, Part::Main, patch)?;
+        }
     }
     update_status(pass, deployment, new.as_ref(), &old)?;
     if !is_paused {
@@ -188,6 +201,69 @@ fn scale(pass: &Pass, deployment: &Value, set: &mut Value, wanted: i64) -> Resul
         "ScalingReplicaSet",
         &message,
     );
+    Ok(())
+}
+
+/// A number that was stored with a ReplicaSet.
+fn size(set: &Value, key: &str) -> Option<i64> {
+    text(set, &["metadata", "annotations", key]).parse().ok()
+}
+
+/// The largest number of Pods during a rollout.
+fn maximum(deployment: &Value) -> i64 {
+    match replicas(deployment) {
+        0 => 0,
+        wanted => wanted + limits(deployment).0,
+    }
+}
+
+/// Whether the Deployment was scaled in the middle of a rollout.
+fn was_resized<'a>(deployment: &Value, sets: impl Iterator<Item = &'a Value>) -> bool {
+    let active: Vec<_> = sets.filter(|set| replicas(set) > 0).collect();
+    let is_outdated =
+        |set: &&Value| size(set, DESIRED).is_some_and(|desired| desired != replicas(deployment));
+    active.len() > 1 && active.iter().any(is_outdated)
+}
+
+/// Distribute a change of the size, so that a rollout that does not work gets no more than its share.
+fn scale_proportionally(
+    pass: &Pass,
+    deployment: &Value,
+    new: Option<&mut Value>,
+    old: &mut [Value],
+) -> Result<(), ApiError> {
+    let mut sets: Vec<_> = old.iter_mut().chain(new).collect();
+    sets.retain(|set| replicas(set) > 0);
+    let maximum = maximum(deployment);
+    let total: i64 = sets.iter().map(|set| replicas(set)).sum();
+    let change = maximum - total;
+    // The largest one comes first. Between equal ones, growing prefers new ones, and shrinking old
+    // ones. The list starts with the oldest one.
+    if change > 0 {
+        sets.reverse();
+    }
+    sets.sort_by_key(|set| std::cmp::Reverse(replicas(set)));
+    let mut rest = change;
+    let mut wanted = Vec::new();
+    for set in &sets {
+        let current = replicas(set);
+        let before = size(set, MAXIMUM).filter(|size| *size > 0).unwrap_or(total);
+        // Rounded to the nearest number.
+        let share = (2 * current * maximum + before) / (2 * before) - current;
+        let share = if change > 0 {
+            share.clamp(0, rest)
+        } else {
+            share.clamp(rest, 0)
+        };
+        rest -= share;
+        wanted.push(current + share);
+    }
+    if let Some(first) = wanted.first_mut() {
+        *first += rest;
+    }
+    for (set, wanted) in sets.into_iter().zip(wanted) {
+        scale(pass, deployment, set, wanted.max(0))?;
+    }
     Ok(())
 }
 

@@ -17,7 +17,7 @@ use super::http::{AppState, blocking};
 use super::{protobuf, reviews, streams, watch};
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
-    Propagation, Resource, RowObject, Scope, Written, table,
+    Propagation, Resource, RowObject, ScaleChange, Scope, Written, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -183,8 +183,10 @@ async fn handle_objects(
             let answer = blocking(move || reviews::issue(&state, &scope, &name, &request)).await?;
             return Ok((StatusCode::CREATED, Json(answer)).into_response());
         }
+        Some("scale") if scope.resource.is_scalable() => Part::Main,
         Some(_) => return Err(ApiError::unknown_path()),
     };
+    let is_scale = subresource.as_deref() == Some("scale");
 
     let registry = state.registry.clone();
     let authorizer = state.authorizer.clone();
@@ -230,6 +232,31 @@ async fn handle_objects(
             _ => Err(ApiError::method_not_allowed()),
         };
     };
+
+    if is_scale {
+        let answer = match method {
+            Method::GET => blocking(move || registry.scale(&scope, &name)).await?,
+            Method::PUT | Method::PATCH => {
+                let is_patch = method == Method::PATCH;
+                let kind = is_patch.then(|| patch_type(&headers)).transpose()?;
+                let body = if is_patch {
+                    parse_body(&body)?
+                } else {
+                    parse_json(&headers, &body)?
+                };
+                blocking(move || {
+                    let change = match kind {
+                        Some(kind) => ScaleChange::Patch(kind, &body),
+                        None => ScaleChange::Replace(&body),
+                    };
+                    registry.change_scale(&scope, &name, &change, &guard)
+                })
+                .await?
+            }
+            _ => return Err(ApiError::method_not_allowed()),
+        };
+        return Ok(Json(answer).into_response());
+    }
 
     let resource = scope.resource;
     match method {
