@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -367,7 +367,7 @@ fn replace(
             symlink(Path::new(CURRENT).join(name), link)?;
         }
     }
-    // Also remove what an interrupted update left behind.
+    // Also remove what an interrupted update left behind. Other directories are mount points.
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -375,10 +375,56 @@ fn replace(
         if name == CURRENT || name == version || names.contains(name.as_ref()) {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
+        if !entry.file_type()?.is_dir() {
             fs::remove_file(entry.path())?;
+        } else if name.starts_with("..") {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Find the directories inside of volumes where containers mount other volumes. These volumes are
+/// read-only, so that the runtime cannot create the directories itself.
+pub(super) fn mount_points(pod: &Value) -> BTreeSet<(String, PathBuf)> {
+    let mut points = BTreeSet::new();
+    let generated: Vec<_> = generated(pod).map(|volume| &volume["name"]).collect();
+    for container in containers(pod) {
+        let mounts = items(at(container, &["volumeMounts"]));
+        let path = |mount: &Value| PathBuf::from(text(mount, &["mountPath"]));
+        for inner in mounts {
+            let inner = path(inner);
+            let outer = mounts.iter().filter(|outer| {
+                let outer = path(outer);
+                inner != outer && inner.starts_with(outer)
+            });
+            let Some(outer) = outer.max_by_key(|outer| path(outer).components().count()) else {
+                continue;
+            };
+            let has_sub_path = ["subPath", "subPathExpr"]
+                .iter()
+                .any(|key| !text(outer, &[key]).is_empty());
+            let relative = inner.strip_prefix(path(outer)).unwrap_or(&inner);
+            let is_safe = relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)));
+            if generated.contains(&&outer["name"]) && !has_sub_path && is_safe {
+                let name = text(outer, &["name"]).to_owned();
+                points.insert((name, relative.to_owned()));
+            }
+        }
+    }
+    points
+}
+
+/// Create the directories that [`mount_points`] finds.
+pub(super) fn create_mount_point(volume: &Path, point: &Path) -> io::Result<()> {
+    let mut directory = volume.to_owned();
+    for part in point.components() {
+        directory.push(part);
+        if !directory.exists() {
+            fs::create_dir(&directory)?;
+            set_mode(&directory, 0o755)?;
         }
     }
     Ok(())
@@ -434,7 +480,7 @@ mod tests {
             resolver: String::new(),
             namespace: None,
             objects: objects(),
-            services: Vec::new(),
+            network: Default::default(),
             tokens: Arc::new(Issuer::random()),
         }
     }
@@ -523,6 +569,30 @@ mod tests {
             found,
             ["configmap/b", "configmap/d", "secret/a", "secret/c"]
         );
+    }
+
+    #[test]
+    fn volumes_inside_of_others_need_a_directory() {
+        let pod = json!({"spec": {
+            "volumes": [
+                {"name": "config", "configMap": {"name": "a"}},
+                {"name": "data", "emptyDir": {}},
+            ],
+            "containers": [{"volumeMounts": [
+                {"name": "config", "mountPath": "/etc/app"},
+                {"name": "data", "mountPath": "/etc/app/extra/data"},
+                {"name": "config", "mountPath": "/etc/app/extra/data/config"},
+                {"name": "data", "mountPath": "/etc/application"},
+            ]}],
+        }});
+        let expected = ("config".to_owned(), PathBuf::from("extra/data"));
+        assert_eq!(mount_points(&pod), BTreeSet::from([expected]));
+
+        // Updates keep the directory.
+        let directory = tempfile::tempdir().expect("create temp directory");
+        fs::create_dir(directory.path().join("extra")).expect("create");
+        replace(directory.path(), &Files::new(), |_| Ok(())).expect("replace");
+        assert!(directory.path().join("extra").is_dir());
     }
 
     #[test]

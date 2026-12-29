@@ -101,6 +101,14 @@ struct GlobalOverrides {
     /// Number of datastore snapshots to retain
     #[arg(long, global = true, value_name = "COUNT")]
     snapshot_retention: Option<u32>,
+
+    /// Run the DNS server of the cluster: true or false
+    #[arg(long, global = true, value_name = "BOOL")]
+    addon_dns: Option<bool>,
+
+    /// Use this node for Services with the type LoadBalancer: true or false
+    #[arg(long, global = true, value_name = "BOOL")]
+    addon_load_balancer: Option<bool>,
 }
 
 impl From<GlobalOverrides> for ConfigOverrides {
@@ -115,6 +123,8 @@ impl From<GlobalOverrides> for ConfigOverrides {
             api_port: value.api_port,
             snapshot_interval_minutes: value.snapshot_interval,
             snapshot_retention: value.snapshot_retention,
+            addon_dns: value.addon_dns,
+            addon_load_balancer: value.addon_load_balancer,
         }
     }
 }

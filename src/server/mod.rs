@@ -127,7 +127,6 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     let authority = Authority {
         ca_certificate: pki.ca_certificate.as_str().into(),
         tokens: Arc::new(tokens),
-        api_port: config.api.port,
     };
     let registry = Arc::new(Registry::new(store.clone()).map_err(ServerError::Api)?);
     let tls = TlsAcceptor::from(Arc::new(tls::server_config(&pki)?));
@@ -152,9 +151,17 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             notify::send("READY=1");
 
             let cleaning = tokio::spawn(clean_regularly(registry.clone()));
-            let controllers = tokio::spawn(controllers::run(registry.clone(), authority.clone()));
             let stopping = watch_channel::Sender::new(false);
             let settings = agent_settings(config, node_name);
+            let controllers = tokio::spawn(controllers::run(
+                registry.clone(),
+                controllers::Settings {
+                    authority: authority.clone(),
+                    api_port: config.api.port,
+                    // They run in Pods.
+                    addons: settings.is_some().then_some(config.addons),
+                },
+            ));
             let access = settings.as_ref().map(agent::Access::new);
             let (halt, halting) = oneshot::channel();
             let (sockets, incoming) = mpsc::channel(1);
@@ -263,6 +270,7 @@ fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::
         node_name,
         address: config.api.bind_address,
         api_port: config.api.port,
+        load_balancer: config.addons.load_balancer,
         data_dir: config.data_dir.clone(),
         state_dir,
         payload,

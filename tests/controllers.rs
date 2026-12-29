@@ -8,7 +8,8 @@ use konex::api::{
     SERVICES, STATEFUL_SETS, Scope,
 };
 use konex::auth::{Authority, Issuer};
-use konex::controllers::reconcile;
+use konex::config::AddonsConfig;
+use konex::controllers::{Settings, reconcile};
 use konex::datastore::Store;
 use konex::pki;
 use serde_json::{Value, json};
@@ -21,7 +22,7 @@ const MAX_PASSES: usize = 200;
 
 struct Cluster {
     registry: Registry,
-    authority: Authority,
+    settings: Settings,
     now: OffsetDateTime,
     _dir: TempDir,
 }
@@ -70,10 +71,13 @@ impl Cluster {
         let (_, key) = pki::token_key(dir.path()).expect("create key");
         Self {
             registry: Registry::new(store).expect("create registry"),
-            authority: Authority {
-                ca_certificate: "authority".into(),
-                tokens: Issuer::from_pem(&key).expect("create issuer").into(),
+            settings: Settings {
+                authority: Authority {
+                    ca_certificate: "authority".into(),
+                    tokens: Issuer::from_pem(&key).expect("create issuer").into(),
+                },
                 api_port: 6443,
+                addons: None,
             },
             now: OffsetDateTime::now_utc(),
             _dir: dir,
@@ -151,7 +155,7 @@ impl Cluster {
     fn settle(&self) -> Option<OffsetDateTime> {
         for _ in 0..MAX_PASSES {
             let before = self.registry.store().revision();
-            let wake = reconcile(&self.registry, &self.authority, self.now).expect("reconcile");
+            let wake = reconcile(&self.registry, &self.settings, self.now).expect("reconcile");
             if self.registry.store().revision() == before {
                 return wake;
             }
@@ -554,7 +558,7 @@ fn quotas_show_their_use_and_stop_controllers() {
     cluster.create(&DEPLOYMENTS, web);
     // Every pass tries again and reports an event, but nothing else changes.
     let pass = || {
-        reconcile(&cluster.registry, &cluster.authority, cluster.now).expect("reconcile");
+        reconcile(&cluster.registry, &cluster.settings, cluster.now).expect("reconcile");
         let sets = cluster.list(&REPLICA_SETS);
         sets.first()
             .map(|set| set["metadata"]["resourceVersion"].clone())
@@ -1835,6 +1839,60 @@ fn pods_can_find_the_api() {
     cluster.delete(&SERVICES, "kubernetes", Propagation::Background);
     cluster.settle();
     assert_ne!(check()["metadata"]["uid"], service["metadata"]["uid"]);
+}
+
+#[test]
+fn add_ons_follow_the_configuration() {
+    let mut cluster = Cluster::new();
+    let set = |cluster: &mut Cluster, dns| {
+        cluster.settings.addons = Some(AddonsConfig {
+            dns,
+            load_balancer: true,
+        });
+        cluster.settle();
+    };
+    let scope = |resource| Scope {
+        resource,
+        namespace: Some("kube-system".to_owned()),
+    };
+    let find =
+        |cluster: &Cluster, resource, name: &str| cluster.registry.get(&scope(resource), name).ok();
+    set(&mut cluster, true);
+    let service = find(&cluster, &SERVICES, "kube-dns").expect("service");
+    assert_eq!(service["spec"]["clusterIP"], "10.43.0.10");
+
+    // Users can change objects, until Konex has another version of them.
+    let patch = |change: Value| {
+        let merge = PatchType::Merge;
+        let ignore = FieldValidation::Ignore;
+        let scope = scope(&DEPLOYMENTS);
+        cluster
+            .registry
+            .patch(&scope, "coredns", Part::Main, merge, &change, ignore)
+            .expect("patch");
+    };
+    let replicas = |cluster: &Cluster| {
+        let deployment = find(cluster, &DEPLOYMENTS, "coredns").expect("deployment");
+        deployment["spec"]["replicas"].clone()
+    };
+    patch(json!({"spec": {"replicas": 2}}));
+    cluster.settle();
+    assert_eq!(replicas(&cluster), 2);
+    patch(json!({"metadata": {"annotations": {"konex.dev/version": "old"}}}));
+    cluster.settle();
+    assert_eq!(replicas(&cluster), 1);
+
+    set(&mut cluster, false);
+    assert!(find(&cluster, &DEPLOYMENTS, "coredns").is_none());
+    assert!(find(&cluster, &SERVICES, "kube-dns").is_none());
+
+    // The same name does not make an object part of an add-on.
+    let map = json!({"metadata": {"name": "coredns"}, "data": {"a": "b"}});
+    let maps = scope(&CONFIG_MAPS);
+    let ignore = FieldValidation::Ignore;
+    cluster.registry.create(&maps, map, ignore).expect("create");
+    cluster.settle();
+    assert!(find(&cluster, &CONFIG_MAPS, "coredns").is_some());
 }
 
 #[test]

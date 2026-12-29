@@ -66,6 +66,8 @@ pub struct Settings {
     /// The address of the API server.
     pub address: IpAddr,
     pub api_port: u16,
+    /// Use this node for Services with the type `LoadBalancer`.
+    pub load_balancer: bool,
     pub data_dir: PathBuf,
     /// Files that must not survive a reboot.
     pub state_dir: PathBuf,

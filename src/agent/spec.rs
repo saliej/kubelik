@@ -16,6 +16,7 @@ use super::sub_path;
 use super::volumes::{self, Objects};
 use crate::api::configuration::entries;
 use crate::api::document::{at, items, name, text};
+use crate::api::service::API_ADDRESS;
 use crate::api::{CONFIG_MAPS, SECRETS, check_sub_path, quantity};
 use crate::auth::Issuer;
 use crate::files::SUB_PATHS;
@@ -58,9 +59,32 @@ pub(super) struct Context<'a> {
     pub(super) resolver: String,
     pub(super) namespace: Option<&'a Namespace>,
     pub(super) objects: Objects,
-    /// Services that the Pod finds in its environment.
-    pub(super) services: Vec<Value>,
+    pub(super) network: Network,
     pub(super) tokens: Arc<Issuer>,
+}
+
+/// What a Pod has to know about Services.
+#[derive(Default)]
+pub(super) struct Network {
+    /// Those that the Pod finds in its environment.
+    services: Vec<Value>,
+    /// The address of the DNS server of the cluster. `None` if there is none.
+    dns_server: Option<String>,
+}
+
+impl Network {
+    pub(super) fn new(pod: &Value, services: Vec<Value>) -> Self {
+        let is_dns = |service: &&Value| {
+            name(service) == DNS_SERVICE
+                && text(service, &["metadata", "namespace"]) == "kube-system"
+        };
+        let address = |service: &Value| text(service, &["spec", "clusterIP"]).to_owned();
+        let dns_server = services.iter().find(is_dns).map(address);
+        Self {
+            dns_server: dns_server.filter(|address| !["", "None"].contains(&address.as_str())),
+            services: visible_services(pod, services),
+        }
+    }
 }
 
 impl Context<'_> {
@@ -77,9 +101,29 @@ pub(super) fn uid(pod: &Value) -> &str {
     text(pod, &["metadata", "uid"])
 }
 
+fn hostname(pod: &Value) -> &str {
+    match text(pod, &["spec", "hostname"]) {
+        "" => name(pod),
+        hostname => hostname,
+    }
+}
+
+/// The name of a Pod in the DNS of the cluster. `None` if it has none, which is normal.
+fn full_name(pod: &Value) -> Option<String> {
+    let subdomain = text(pod, &["spec", "subdomain"]);
+    let namespace = text(pod, &["metadata", "namespace"]);
+    let hostname = hostname(pod);
+    (!subdomain.is_empty())
+        .then(|| format!("{hostname}.{subdomain}.{namespace}.svc.{CLUSTER_DOMAIN}"))
+}
+
 pub(super) fn uses_host_network(pod: &Value) -> bool {
     at(pod, &["spec", "hostNetwork"]) == true
 }
+
+const CLUSTER_DOMAIN: &str = "cluster.local";
+/// The Service of the DNS server, in the namespace `kube-system`. Programs expect this name.
+const DNS_SERVICE: &str = "kube-dns";
 
 /// Get the ports of the host that a sandbox uses. In the namespace of a regular user, requests
 /// arrive at another address than on the host, so that it must not be a condition there.
@@ -105,7 +149,7 @@ pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
 
 /// Select the Services that a Pod finds in its environment: those of its namespace, unless it does
 /// not want them, and always the one of the API.
-pub(super) fn visible_services(pod: &Value, services: Vec<Value>) -> Vec<Value> {
+fn visible_services(pod: &Value, services: Vec<Value>) -> Vec<Value> {
     let pod_namespace = text(pod, &["metadata", "namespace"]);
     let has_links = at(pod, &["spec", "enableServiceLinks"]) != false;
     let is_own =
@@ -131,10 +175,13 @@ pub(super) fn sandbox(context: &Context, attempt: u32) -> v1::PodSandboxConfig {
     let pod = context.pod;
     let spec = at(pod, &["spec"]);
     let namespace = text(pod, &["metadata", "namespace"]);
-    let hostname = match text(spec, &["hostname"]) {
-        "" => name(pod),
-        hostname => hostname,
-    };
+    let mut hostname = hostname(pod);
+    let full_name = full_name(pod);
+    if let Some(name) = full_name.as_deref()
+        && at(spec, &["setHostnameAsFQDN"]) == true
+    {
+        hostname = name;
+    }
     // Linux allows 64 characters, Kubernetes 63.
     let hostname: String = hostname.chars().take(63).collect();
     let hostname = hostname.trim_end_matches(['-', '.']).to_owned();
@@ -325,8 +372,9 @@ fn cgroup_of(uid: &str, class: &str, systemd: bool) -> String {
 fn dns(context: &Context) -> v1::DnsConfig {
     let spec = at(context.pod, &["spec"]);
     let mut config = v1::DnsConfig::default();
-    // There is no DNS server in the cluster yet, so that all policies use the one of the host.
-    if text(spec, &["dnsPolicy"]) != "None" {
+    let policy = text(spec, &["dnsPolicy"]);
+    let has_host_network = uses_host_network(context.pod);
+    if policy != "None" {
         for line in context.resolver.lines() {
             let mut words = line.split_whitespace().map(str::to_owned);
             match words.next().as_deref() {
@@ -336,6 +384,33 @@ fn dns(context: &Context) -> v1::DnsConfig {
                 _ => {}
             }
         }
+        if !has_host_network {
+            // Programs that only listen at loopback addresses cannot be reached from Pods.
+            config
+                .servers
+                .retain(|server| !server.starts_with("127.") && server != "::1");
+            if config.servers.is_empty() {
+                // Nothing answers there, but at once. Resolvers would otherwise try 127.0.0.1.
+                config.servers.push(API_ADDRESS.to_string());
+            }
+        }
+    }
+    let uses_cluster =
+        policy == "ClusterFirstWithHostNet" || policy == "ClusterFirst" && !has_host_network;
+    if let Some(server) = context.network.dns_server.as_ref().filter(|_| uses_cluster) {
+        let namespace = text(context.pod, &["metadata", "namespace"]);
+        let host_searches = std::mem::take(&mut config.searches);
+        config = v1::DnsConfig {
+            servers: vec![server.clone()],
+            searches: vec![
+                format!("{namespace}.svc.{CLUSTER_DOMAIN}"),
+                format!("svc.{CLUSTER_DOMAIN}"),
+                CLUSTER_DOMAIN.to_owned(),
+            ],
+            // Names with fewer dots are searched in these domains first.
+            options: vec!["ndots:5".to_owned()],
+        };
+        config.searches.extend(host_searches);
     }
     let own = &spec["dnsConfig"];
     let texts = |key: &str| {
@@ -346,6 +421,9 @@ fn dns(context: &Context) -> v1::DnsConfig {
     config.searches.extend(texts("searches"));
     for option in items(&own["options"]) {
         let name = text(option, &["name"]);
+        // Those of the Pod replace others with the same name.
+        let present = |present: &String| present.split(':').next() == Some(name);
+        config.options.retain(|option| !present(option));
         config.options.push(match option["value"].as_str() {
             Some(value) => format!("{name}:{value}"),
             None => name.to_owned(),
@@ -578,7 +656,7 @@ fn service_variables(services: &[Value]) -> Variables {
 
 /// Evaluate the environment variables. Later ones can refer to earlier ones.
 pub(super) fn environment(context: &Context, container: &Value) -> Result<Variables, String> {
-    let mut variables = service_variables(&context.services);
+    let mut variables = service_variables(&context.network.services);
     let set = |variables: &mut Variables, name: String, value: Vec<u8>| {
         variables.retain(|(existing, _)| *existing != name);
         variables.push((name, value));
@@ -846,6 +924,9 @@ pub(super) fn prepare(context: &Context) -> io::Result<()> {
         prepare_volume(context, volume)
             .map_err(|error| io::Error::other(format!("volume {}: {error}", volume["name"])))?;
     }
+    for (volume, path) in volumes::mount_points(pod) {
+        volumes::create_mount_point(&volume_directory(context, &volume), &path)?;
+    }
     fs::write(context.directory.join("hosts"), hosts(context))
 }
 
@@ -935,9 +1016,9 @@ fn hosts(context: &Context) -> String {
         format!(
             "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{}\n",
             context.pod_address,
-            match text(pod, &["spec", "hostname"]) {
-                "" => name(pod),
-                hostname => hostname,
+            match full_name(pod) {
+                Some(full_name) => format!("{full_name}\t{}", hostname(pod)),
+                None => hostname(pod).to_owned(),
             }
         )
     };
@@ -988,7 +1069,7 @@ mod tests {
             resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
             namespace: None,
             objects: Objects::default(),
-            services: Vec::new(),
+            network: Default::default(),
             tokens: Arc::new(Issuer::random()),
         }
     }
@@ -1153,6 +1234,11 @@ mod tests {
         });
         let config = sandbox(&context(&document, Path::new("/pods/1")), 0);
         assert_eq!(config.hostname, "web");
+        document["spec"]["subdomain"] = "sub".into();
+        let named = context(&document, Path::new("/pods/1"));
+        assert_eq!(sandbox(&named, 0).hostname, "web");
+        let entry = "\tweb.sub.demo.svc.cluster.local\tweb\n";
+        assert!(hosts(&named).contains(entry), "{}", hosts(&named));
         assert_eq!(config.port_mappings.len(), 1);
         let mut namespaced = config.clone();
         namespaced.port_mappings[0].host_ip = "127.0.0.1".to_owned();
@@ -1220,6 +1306,42 @@ mod tests {
         assert_eq!(size(Value::Null), 8 << 30);
         assert_eq!(size("1Mi".into()), 1 << 20);
         assert_eq!(size("1Ti".into()), 8 << 30);
+    }
+
+    #[test]
+    fn pods_use_the_dns_server_of_the_cluster() {
+        let resolve = |policy: &str, host_network: bool, resolver: &str, has_server: bool| {
+            let mut document = pod();
+            document["metadata"]["namespace"] = "shop".into();
+            document["spec"]["dnsPolicy"] = policy.into();
+            document["spec"]["hostNetwork"] = host_network.into();
+            let mut context = context(&document, Path::new("/pods/1"));
+            context.resolver = resolver.to_owned();
+            context.network.dns_server = has_server.then(|| "10.43.0.10".to_owned());
+            let config = dns(&context);
+            let lists = [config.servers, config.searches, config.options];
+            lists.map(|list| list.join(" "))
+        };
+        let host = "nameserver 192.0.2.1\nsearch lan\n";
+        let cluster = [
+            "10.43.0.10",
+            "shop.svc.cluster.local svc.cluster.local cluster.local lan",
+            "ndots:5",
+        ];
+        assert_eq!(resolve("ClusterFirst", false, host, true), cluster);
+        assert_eq!(
+            resolve("ClusterFirstWithHostNet", true, host, true),
+            cluster
+        );
+        let outside = ["192.0.2.1", "lan", ""];
+        assert_eq!(resolve("ClusterFirst", true, host, true), outside);
+        assert_eq!(resolve("ClusterFirst", false, host, false), outside);
+        assert_eq!(resolve("Default", false, host, true), outside);
+        assert_eq!(resolve("None", false, host, true), ["", "", ""]);
+        // Only the host itself reaches its loopback addresses.
+        let local = "nameserver 127.0.0.1\n";
+        assert_eq!(resolve("Default", false, local, true)[0], "10.43.0.1");
+        assert_eq!(resolve("Default", true, local, true)[0], "127.0.0.1");
     }
 
     #[test]

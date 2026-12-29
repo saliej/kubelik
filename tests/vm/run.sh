@@ -22,10 +22,14 @@ kubectl="kubectl-1.37.4"
 kubectl_url=https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
 kubectl_sha256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 
-# The image that the test pods run.
-busybox="busybox-1.36.1-1.tar"
-busybox_image=e2e-test-images/busybox:1.36.1-1
-busybox_digest=sha256:caec39cad3b12c26600baf6e67ba811ac15d28a9288d0ccdfffb4b318992c3bb
+# The images that the test pods and the add-ons run: a file name, the image, and its digest. The VM
+# cannot download them.
+images=(
+    "busybox-1.36.1-1.tar e2e-test-images/busybox:1.36.1-1
+        sha256:caec39cad3b12c26600baf6e67ba811ac15d28a9288d0ccdfffb4b318992c3bb"
+    "coredns-1.14.6.tar coredns/coredns:v1.14.6
+        sha256:1ba6f47265602e2e50a9c4669e3a955e4298a0d30dc82f39293d4bf1a851e0ff"
+)
 
 # Rootless pods need these packages, which are not in the image.
 debian_url=https://snapshot.debian.org/archive/debian/20261217T000000Z/pool/main/s/shadow
@@ -54,11 +58,16 @@ download "$image" "$image_url"
 download "$kubectl" "$kubectl_url"
 download "$uidmap" "$debian_url/$uidmap"
 download "$libsubid" "$debian_url/$libsubid"
-if [ ! -f "$work/images/$busybox" ]; then
-    echo "Downloading $busybox"
-    scripts/fetch-image.sh "$busybox_image" "$busybox_digest" "$work/images/$busybox.part"
-    mv "$work/images/$busybox.part" "$work/images/$busybox"
-fi
+archives=()
+for entry in "${images[@]}"; do
+    read -r file image_name digest <<<"${entry//$'\n'/}"
+    if [ ! -f "$work/images/$file" ]; then
+        echo "Downloading $file"
+        scripts/fetch-image.sh "$image_name" "$digest" "$work/images/$file.part"
+        mv "$work/images/$file.part" "$work/images/$file"
+    fi
+    archives+=("$work/images/$file")
+done
 echo "$kubectl_sha256  $work/images/$kubectl" | sha256sum --check --quiet
 echo "$uidmap_sha256  $work/images/$uidmap" | sha256sum --check --quiet
 echo "$libsubid_sha256  $work/images/$libsubid" | sha256sum --check --quiet
@@ -72,7 +81,8 @@ seed=$run/seed
 mkdir "$seed"
 cp "$archive" "$seed/knx.tar.gz"
 cp "$work/images/$kubectl" "$seed/kubectl"
-cp "$work/images/$busybox" "$seed/busybox.tar"
+mkdir "$seed/images"
+cp "${archives[@]}" "$seed/images/"
 cp "$work/images/$uidmap" "$work/images/$libsubid" "$seed/"
 cp tests/vm/guest.sh tests/vm/registry.py "$seed/"
 echo "$version" >"$seed/version"

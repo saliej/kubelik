@@ -32,4 +32,3 @@
 
 - `volumeClaimTemplates` are accepted, and the Pods refer to the claims. They wait with an error
   until Phase 4 adds volume claims, so that nobody mistakes temporary storage for a persistent one.
-- The host names of single Pods need cluster DNS (Phase 3).

@@ -114,6 +114,7 @@ pub struct EffectiveConfig {
     pub log_level: LogLevel,
     pub api: ApiConfig,
     pub datastore: DatastoreConfig,
+    pub addons: AddonsConfig,
 }
 
 /// API server listener settings.
@@ -130,6 +131,16 @@ pub struct ApiConfig {
 pub struct DatastoreConfig {
     pub snapshot_interval_minutes: u32,
     pub snapshot_retention: u32,
+}
+
+/// Parts of the cluster that can be replaced by others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonsConfig {
+    /// DNS for Services and Pods.
+    pub dns: bool,
+    /// Use this node for Services with the type `LoadBalancer`.
+    pub load_balancer: bool,
 }
 
 /// Where a resolved configuration value came from.
@@ -164,6 +175,8 @@ pub struct ConfigOverrides {
     pub api_port: Option<u16>,
     pub snapshot_interval_minutes: Option<u32>,
     pub snapshot_retention: Option<u32>,
+    pub addon_dns: Option<bool>,
+    pub addon_load_balancer: Option<bool>,
 }
 
 /// JSON configuration file contents. Every field is optional, but not nullable.
@@ -184,6 +197,8 @@ pub(crate) struct ConfigFile {
     pub(crate) api: Option<ApiPatch>,
     #[serde(deserialize_with = "some_object")]
     pub(crate) datastore: Option<DatastorePatch>,
+    #[serde(deserialize_with = "some_object")]
+    pub(crate) addons: Option<AddonsPatch>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -202,6 +217,15 @@ pub(crate) struct DatastorePatch {
     pub(crate) snapshot_interval_minutes: Option<u32>,
     #[serde(deserialize_with = "some")]
     pub(crate) snapshot_retention: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(crate) struct AddonsPatch {
+    #[serde(deserialize_with = "some")]
+    pub(crate) dns: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    pub(crate) load_balancer: Option<bool>,
 }
 
 /// Deserialize a field that may be omitted but not set to `null`.

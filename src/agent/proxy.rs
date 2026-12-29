@@ -141,6 +141,8 @@ struct View {
     address: Option<Ipv4Addr>,
     api_port: u16,
     rootless: bool,
+    /// Whether the node can be the load balancer of Services.
+    load_balancer: bool,
 }
 
 /// Whether this proxy is responsible for a Service.
@@ -560,6 +562,8 @@ pub(super) struct Proxy {
     opened: Option<Vec<Port>>,
     /// Why Services have no load balancer, by UID. Avoids repeating the same event.
     problems: HashMap<String, String>,
+    /// Whether the status of all Services was compared with the ports of this node.
+    is_reported: bool,
 }
 
 impl Proxy {
@@ -583,6 +587,7 @@ impl Proxy {
                 },
                 api_port: settings.api_port,
                 rootless,
+                load_balancer: settings.load_balancer,
             },
             address,
             listeners: (!is_everywhere).then_some(listeners),
@@ -590,6 +595,7 @@ impl Proxy {
             applied: None,
             opened: None,
             problems: HashMap::new(),
+            is_reported: false,
         }
     }
 
@@ -667,7 +673,7 @@ impl Proxy {
     fn find_conflicts(&self, snapshot: &Snapshot) -> HashMap<String, String> {
         let mut problems = HashMap::new();
         let services = snapshot.services.iter();
-        let services: Vec<_> = services.filter(|service| wants_balancer(service)).collect();
+        let services: Vec<_> = services.filter(|service| self.is_wanted(service)).collect();
         if services.is_empty() {
             return problems;
         }
@@ -710,6 +716,11 @@ impl Proxy {
         problems
     }
 
+    /// Whether the node should be the load balancer of a Service.
+    fn is_wanted(&self, service: &Value) -> bool {
+        self.view.load_balancer && wants_balancer(service)
+    }
+
     /// Whether the status of a Service already has this node as the load balancer.
     fn is_balancer_of(&self, service: &Value) -> bool {
         let ingress = items(at(service, &["status", "loadBalancer", "ingress"]));
@@ -724,7 +735,7 @@ impl Proxy {
         let balanced = snapshot
             .services
             .iter()
-            .filter(|service| wants_balancer(service) && !problems.contains_key(uid(service)))
+            .filter(|service| self.is_wanted(service) && !problems.contains_key(uid(service)))
             .map(|service| uid(service).to_owned())
             .collect();
         let rules = rules(&snapshot.services, &snapshot.slices, &balanced, &self.view);
@@ -791,7 +802,7 @@ impl Proxy {
         let mut wanted = Vec::new();
         for service in snapshot.services.iter().filter(|service| is_own(service)) {
             wanted.extend(node_ports(service).map(|key| (forward(&key, key.1), None)));
-            if wants_balancer(service) && !problems.contains_key(uid(service)) {
+            if self.is_wanted(service) && !problems.contains_key(uid(service)) {
                 wanted.extend(balancer_ports(service).map(|key| {
                     let number = host_port(key.1, first_port);
                     (forward(&key, number), Some(service))
@@ -835,11 +846,15 @@ impl Proxy {
         snapshot: Snapshot,
         problems: HashMap<String, String>,
     ) -> Result<(), Error> {
+        // Another program is responsible, after the first update removed what is left from before.
+        if !self.view.load_balancer && self.is_reported {
+            return Ok(());
+        }
         let mut changes = Vec::new();
         for service in snapshot.services {
             let problem = problems.get(uid(&service));
             let is_balancer = self.is_balancer_of(&service);
-            let is_wanted = wants_balancer(&service) && problem.is_none();
+            let is_wanted = self.is_wanted(&service) && problem.is_none();
             let is_new_problem = problem.is_some() && self.problems.get(uid(&service)) != problem;
             // A class means that somebody else writes the status.
             let is_foreign = !at(&service, &["spec", "loadBalancerClass"]).is_null();
@@ -878,6 +893,7 @@ impl Proxy {
         })
         .await?;
         self.problems = problems;
+        self.is_reported = true;
         Ok(())
     }
 }
@@ -961,6 +977,7 @@ mod tests {
         address: Some(Ipv4Addr::new(192, 168, 1, 5)),
         api_port: 6443,
         rootless: false,
+        load_balancer: true,
     };
 
     fn service(name: &str, spec: Value) -> Value {

@@ -10,5 +10,9 @@
   "datastore": {
     "snapshotIntervalMinutes": 60,
     "snapshotRetention": 24
+  },
+  "addons": {
+    "dns": true,
+    "loadBalancer": true
   }
 }

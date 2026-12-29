@@ -38,8 +38,9 @@ kubectl get nodes
 If the node is not ready, `kubectl describe node` shows the reason. More details are in the log:
 `journalctl --user -u konex` or `journalctl -u konex`.
 
-Without internet access, put image archives (`*.tar`, for example from `docker save`) into the
-directory `images` in the state directory and restart the service.
+Konex downloads the image `registry.k8s.io/coredns/coredns:v1.14.6` for cluster DNS. Without internet
+access, put image archives (`*.tar`, for example from `docker save`) into the directory `images` in
+the state directory and restart the service.
 
 ## Update
 

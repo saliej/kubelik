@@ -3,6 +3,7 @@
 //! The library contains everything that the `knx` binary does: configuration, CLI, datastore, API
 //! server, controllers, and the node agent.
 
+mod addons;
 pub mod agent;
 pub mod api;
 pub mod auth;

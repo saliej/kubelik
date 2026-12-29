@@ -200,7 +200,7 @@ impl Worker {
         &'a self,
         pod: &'a Value,
         address: &str,
-        (objects, services): (Objects, Vec<Value>),
+        (objects, network): (Objects, spec::Network),
     ) -> Context<'a> {
         Context {
             pod,
@@ -215,13 +215,13 @@ impl Worker {
             },
             namespace: self.node.namespace.as_ref(),
             objects,
-            services,
+            network,
             tokens: self.node.tokens.clone(),
         }
     }
 
-    /// Get the objects that the Pod uses, and the Services that it finds in its environment.
-    async fn objects(&self, pod: &Value) -> Result<(Objects, Vec<Value>), Error> {
+    /// Get the objects that the Pod uses, and what it has to know about Services.
+    async fn objects(&self, pod: &Value) -> Result<(Objects, spec::Network), Error> {
         let (registry, pod) = (self.node.registry.clone(), pod.clone());
         blocking(move || {
             let scope = Scope {
@@ -229,8 +229,8 @@ impl Worker {
                 namespace: None,
             };
             let services = registry.list(&scope, &Filter::default())?.0;
-            let services = spec::visible_services(&pod, services);
-            Ok((Objects::load(&registry, &pod)?, services))
+            let network = spec::Network::new(&pod, services);
+            Ok((Objects::load(&registry, &pod)?, network))
         })
         .await
     }
@@ -563,7 +563,7 @@ impl Worker {
             .max()
             .unwrap_or(0);
         let handler = self.runtime_handler(pod).await?;
-        let context = self.context(pod, "", Default::default());
+        let context = self.context(pod, "", self.objects(pod).await?);
         fs::create_dir_all(context.directory.join("logs"))?;
         let mut config = spec::sandbox(&context, attempt);
         if let Some(namespace) = &self.node.namespace {

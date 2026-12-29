@@ -32,8 +32,10 @@ use tokio::time::sleep;
 use tracing::{error, warn};
 
 pub(crate) use recorder::{EventKind, record};
+pub(crate) use revisions::short_hash;
 pub(crate) use scheduler::host_ports;
 
+use crate::addons;
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
     ApiError, CLUSTER_ROLES, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
@@ -42,6 +44,7 @@ use crate::api::{
     SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
 };
 use crate::auth::Authority;
+use crate::config::AddonsConfig;
 use crate::datastore::{Revision, StoreError, Watch};
 
 /// Time until a failed operation is tried again if nothing else happens.
@@ -68,6 +71,16 @@ const WATCHED: [&Resource; 19] = [
     &SECRETS,
     &CLUSTER_ROLES,
 ];
+
+/// What the controllers need to know about the server.
+#[derive(Clone)]
+pub struct Settings {
+    pub authority: Authority,
+    /// The port of the API server.
+    pub api_port: u16,
+    /// `None` if add-ons cannot run here. They stay as they are.
+    pub addons: Option<AddonsConfig>,
+}
 
 /// Collects when the next pass is necessary even if nothing changes.
 pub struct Pass<'a> {
@@ -130,7 +143,7 @@ impl Pass<'_> {
 /// Run every controller once. Returns when to run them again even if nothing changes.
 pub fn reconcile(
     registry: &Registry,
-    authority: &Authority,
+    settings: &Settings,
     now: OffsetDateTime,
 ) -> Result<Option<OffsetDateTime>, ApiError> {
     let mut pass = Pass {
@@ -140,8 +153,13 @@ pub fn reconcile(
     };
     garbage::collect(&mut pass)?;
     // Before Pods can start, because they need the certificate authority.
-    service_account::reconcile(&mut pass, authority)?;
-    api_service::reconcile(&mut pass, authority.api_port)?;
+    service_account::reconcile(&mut pass, &settings.authority)?;
+    api_service::reconcile(&mut pass, settings.api_port)?;
+    if let Some(config) = &settings.addons {
+        for (object, error) in addons::reconcile(registry, config) {
+            pass.check(&object, Err(error));
+        }
+    }
     cluster_role::reconcile(&mut pass)?;
     cron_job::reconcile(&mut pass)?;
     job::reconcile(&mut pass)?;
@@ -157,12 +175,12 @@ pub fn reconcile(
 }
 
 /// Run the controllers whenever something changes.
-pub async fn run(registry: Arc<Registry>, authority: Authority) {
+pub async fn run(registry: Arc<Registry>, settings: Settings) {
     let mut revisions = registry.store().revisions();
     let mut position = *revisions.borrow_and_update();
     loop {
-        let (worker, authority) = (registry.clone(), authority.clone());
-        let work = move || reconcile(&worker, &authority, OffsetDateTime::now_utc());
+        let (worker, settings) = (registry.clone(), settings.clone());
+        let work = move || reconcile(&worker, &settings, OffsetDateTime::now_utc());
         let result = tokio::task::spawn_blocking(work).await;
         let wake = match result {
             Ok(Ok(wake)) => wake,

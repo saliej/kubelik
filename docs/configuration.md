@@ -51,11 +51,15 @@ Formatting and type errors are always errors. Setting values supplied by the fil
   "datastore": {
     "snapshotIntervalMinutes": 60,
     "snapshotRetention": 24
+  },
+  "addons": {
+    "dns": true,
+    "loadBalancer": true
   }
 }
 ```
 
-Every field is optional. Unknown fields are rejected at the top level and inside `api` and `datastore`. Duplicate keys, `null` values, and arrays in place of objects are rejected. An empty object (`{}`) is valid.
+Every field is optional. Unknown fields are rejected at the top level and inside `api`, `datastore`, and `addons`. Duplicate keys, `null` values, and arrays in place of objects are rejected. An empty object (`{}`) is valid.
 
 ### Profiles
 
@@ -80,6 +84,8 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | `api.port` | integer | `6443` | 1–65535. | `KNX_API_PORT` | `--api-port` |
 | `datastore.snapshotIntervalMinutes` | integer | `60` | At least 1. | `KNX_SNAPSHOT_INTERVAL_MINUTES` | `--snapshot-interval` |
 | `datastore.snapshotRetention` | integer | `24` | At least 1. | `KNX_SNAPSHOT_RETENTION` | `--snapshot-retention` |
+| `addons.dns` | boolean | `true` | Run the DNS server of the cluster. | `KNX_ADDON_DNS` | `--addon-dns` |
+| `addons.loadBalancer` | boolean | `true` | Use this node for Services with the type `LoadBalancer`. | `KNX_ADDON_LOAD_BALANCER` | `--addon-load-balancer` |
 
 ### `dataDir` resolution
 
@@ -131,7 +137,9 @@ Prints a wrapper object:
     "api.bindAddress": "builtin",
     "api.port": "flag",
     "datastore.snapshotIntervalMinutes": "builtin",
-    "datastore.snapshotRetention": "builtin"
+    "datastore.snapshotRetention": "builtin",
+    "addons.dns": "builtin",
+    "addons.loadBalancer": "builtin"
   }
 }
 ```

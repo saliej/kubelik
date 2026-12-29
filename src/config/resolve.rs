@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 
 use super::error::ConfigError;
 use super::model::{
-    ApiConfig, ConfigFile, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogLevel, Mode,
-    Profile, ResolvedConfig, Source, deserialize_object,
+    AddonsConfig, ApiConfig, ConfigFile, ConfigOverrides, DatastoreConfig, EffectiveConfig,
+    LogLevel, Mode, Profile, ResolvedConfig, Source, deserialize_object,
 };
 use super::{
     CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_API_PORT,
@@ -24,6 +24,8 @@ const ENV_KEYS: &[&str] = &[
     "HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+    "KNX_ADDON_DNS",
+    "KNX_ADDON_LOAD_BALANCER",
     "KNX_API_BIND",
     "KNX_API_PORT",
     "KNX_CONFIG",
@@ -83,9 +85,11 @@ pub fn resolve_config(
         log_level: file_log_level,
         api: file_api,
         datastore: file_datastore,
+        addons: file_addons,
     } = file;
     let api = file_api.unwrap_or_default();
     let datastore = file_datastore.unwrap_or_default();
+    let addons = file_addons.unwrap_or_default();
 
     let (schema_version, schema_source) = match file_schema_version {
         Some(version) => (version, Source::File),
@@ -143,6 +147,21 @@ pub fn resolve_config(
         Source::Builtin,
     );
 
+    let (dns, dns_source) = select(
+        overrides.addon_dns,
+        parse_env::<bool>(env, "KNX_ADDON_DNS")?,
+        addons.dns,
+        true,
+        Source::Builtin,
+    );
+    let (load_balancer, load_balancer_source) = select(
+        overrides.addon_load_balancer,
+        parse_env::<bool>(env, "KNX_ADDON_LOAD_BALANCER")?,
+        addons.load_balancer,
+        true,
+        Source::Builtin,
+    );
+
     let (data_dir, data_dir_source) = if let Some(path) = &overrides.data_dir {
         (path.clone(), Source::Flag)
     } else if let Some(path) = env.get("KNX_DATA_DIR") {
@@ -183,6 +202,8 @@ pub fn resolve_config(
         "datastore.snapshotRetention".to_owned(),
         snapshot_retention_source,
     );
+    sources.insert("addons.dns".to_owned(), dns_source);
+    sources.insert("addons.loadBalancer".to_owned(), load_balancer_source);
 
     let effective = EffectiveConfig {
         schema_version,
@@ -195,6 +216,7 @@ pub fn resolve_config(
             snapshot_interval_minutes,
             snapshot_retention,
         },
+        addons: AddonsConfig { dns, load_balancer },
     };
 
     Ok(ResolvedConfig {

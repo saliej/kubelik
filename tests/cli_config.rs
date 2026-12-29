@@ -111,7 +111,8 @@ fn config_show_returns_effective_defaults_as_json() {
         "datastore": {
             "snapshotIntervalMinutes": 60,
             "snapshotRetention": 24
-        }
+        },
+        "addons": { "dns": true, "loadBalancer": true }
     });
     assert_eq!(stdout_json(&output), expected);
     assert!(output.stderr.is_empty());
@@ -158,7 +159,8 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
         "datastore": {
             "snapshotIntervalMinutes": 60,
             "snapshotRetention": 24
-        }
+        },
+        "addons": { "dns": true, "loadBalancer": true }
     });
     assert_eq!(json["config"], expected_config);
     assert_eq!(json["configFile"], json!(config.display().to_string()));
@@ -173,7 +175,9 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
             "api.bindAddress": "builtin",
             "api.port": "file",
             "datastore.snapshotIntervalMinutes": "builtin",
-            "datastore.snapshotRetention": "builtin"
+            "datastore.snapshotRetention": "builtin",
+            "addons.dns": "builtin",
+            "addons.loadBalancer": "builtin"
         })
     );
     assert!(output.stderr.is_empty());
@@ -231,7 +235,8 @@ fn config_show_honors_flag_env_file_precedence() {
         "datastore": {
             "snapshotIntervalMinutes": 15,
             "snapshotRetention": 7
-        }
+        },
+        "addons": { "dns": true, "loadBalancer": true }
     });
     assert_eq!(json["config"], expected_config);
     assert_eq!(
@@ -245,7 +250,9 @@ fn config_show_honors_flag_env_file_precedence() {
             "api.bindAddress": "flag",
             "api.port": "flag",
             "datastore.snapshotIntervalMinutes": "file",
-            "datastore.snapshotRetention": "env"
+            "datastore.snapshotRetention": "env",
+            "addons.dns": "builtin",
+            "addons.loadBalancer": "builtin"
         })
     );
 }
@@ -270,7 +277,9 @@ fn config_show_sources_without_config_reports_derived_and_builtin_origins() {
             "api.bindAddress": "builtin",
             "api.port": "builtin",
             "datastore.snapshotIntervalMinutes": "builtin",
-            "datastore.snapshotRetention": "builtin"
+            "datastore.snapshotRetention": "builtin",
+            "addons.dns": "builtin",
+            "addons.loadBalancer": "builtin"
         })
     );
     assert_eq!(json["config"]["dataDir"], json!(env.data_dir_string()));

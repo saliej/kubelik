@@ -616,6 +616,29 @@ MANIFEST
     return 1
 }
 
+# names_resolve: look up names in a pod. The VM has no other DNS server.
+names_resolve() {
+    admin --namespace kube-system rollout status deployment/coredns --timeout 60s &&
+        pod_succeeds lookup "wget -T 5 -O - http://page:8090 &&
+            wget -T 5 -O - http://page.default.svc.cluster.local:8090 &&
+            nslookup kubernetes.default.svc.cluster.local | grep 10.43.0.1" && return
+    admin --namespace kube-system describe pods
+    admin --namespace kube-system logs deployment/coredns
+    return 1
+}
+
+# dns_can_be_disabled CONFIG COMMAND...: disable the add-on with a new configuration file, and restart
+# the server with the command.
+dns_can_be_disabled() {
+    echo '{"addons": {"dns": false}}' >"$1"
+    shift
+    "$@" && wait_until_ready 0 &&
+        admin --namespace kube-system wait --for=delete deployment/coredns service/kube-dns \
+            --timeout 60s &&
+        admin --namespace kube-system wait --for=delete \
+            pod --selector k8s-app=kube-dns --timeout 60s
+}
+
 # services_continue: check the Service from before a restart, and delete it.
 services_continue() {
     service_answers 127.0.0.1 30090 &&
@@ -892,7 +915,7 @@ check "config commands create no state" \
 # The example configuration sets rootless mode, which the system unit must override.
 install -D -m 0644 /tmp/knx/config.example.json /etc/konex/config.json
 install -d -m 0700 /var/lib/konex /var/lib/konex/images
-cp "$seed/busybox.tar" /var/lib/konex/images/
+cp "$seed"/images/*.tar /var/lib/konex/images/
 interfaces=$(ls /sys/class/net)
 start=$(date +%s.%N)
 check "installation as root" /tmp/knx/install.sh
@@ -925,6 +948,7 @@ check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
 check "Services lead to their Pods" services_lead_to_pods
+check "Pods find Services by name" names_resolve
 check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
 check "containers for debugging work" debugging_works
@@ -937,6 +961,8 @@ check "containers continue after a restart" same_containers "$running"
 check "a pod still answers at its address" pod_answers
 check "Services continue after a restart" services_continue
 check "pods can be deleted" pods_are_deleted
+check "the DNS add-on can be disabled" dns_can_be_disabled /etc/konex/config.json \
+    systemctl restart konex.service
 check "deleted pods leave nothing behind" nothing_remains
 check "a regular user cannot read the rootful state" \
     bash -c '! runuser -u tester -- ls /var/lib/konex'
@@ -992,7 +1018,7 @@ node_explains_problem() {
 check "the node explains why it cannot run pods" node_explains_problem
 check "uidmap can be installed" dpkg --install "$seed"/*.deb
 as_tester mkdir -p "$data_dir/images"
-install -o tester -m 0644 "$seed/busybox.tar" "$data_dir/images/"
+install -o tester -m 0644 "$seed"/images/*.tar "$data_dir/images/"
 check "user unit restarts" as_tester systemctl --user restart konex.service
 wait_until_ready 0 >/dev/null
 sleep 5
@@ -1006,6 +1032,7 @@ check "a rootless pod can connect to the host" \
 check "rootless pods use ConfigMaps and Secrets" configuration_works
 check "probes work in rootless pods" probes_work
 check "Services lead to rootless pods" services_lead_to_pods
+check "rootless Pods find Services by name" names_resolve
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
 check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service
@@ -1014,7 +1041,12 @@ check "a rootless pod still answers at its host port" host_port_answers
 check "Services of rootless pods continue after a restart" services_continue
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
+as_tester mkdir -p /home/tester/.config/konex
+check "the DNS add-on can be disabled in rootless mode" \
+    dns_can_be_disabled /home/tester/.config/konex/config.json \
+    as_tester systemctl --user restart konex.service
 check "deleted rootless pods leave nothing behind" nothing_remains
+rm /home/tester/.config/konex/config.json
 as_tester mkdir /home/tester/out
 check "rootless pods can record their end" recording_pods_run /home/tester/out
 check "the user session ends and starts" systemctl restart "user@$(id -u tester).service"
@@ -1033,7 +1065,7 @@ fi
 echo "# reboot"
 data_dir=/var/lib/konex
 install -d -m 0700 "$data_dir" "$data_dir/images"
-cp "$seed/busybox.tar" "$data_dir/images/"
+cp "$seed"/images/*.tar "$data_dir/images/"
 mkdir /root/out
 check "installation as root again" /tmp/knx/install.sh
 check "pods can record their end" recording_pods_run /root/out

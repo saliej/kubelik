@@ -13,7 +13,7 @@ use crate::api::{
 pub(super) const HASH_LABEL: &str = "controller-revision-hash";
 
 /// Ten hexadecimal digits, to tell versions of an object apart.
-pub(super) fn short_hash(text: &str) -> String {
+pub(crate) fn short_hash(text: &str) -> String {
     format!("{:010x}", hash(text.as_bytes()) >> 24)
 }
 
