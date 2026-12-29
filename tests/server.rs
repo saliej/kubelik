@@ -380,6 +380,9 @@ fn discovery_lists_the_resources() {
     let patch = get(path)["paths"]["/api/v1/namespaces/{namespace}/pods/{name}"]["patch"].clone();
     assert_eq!(patch["x-kubernetes-group-version-kind"]["kind"], "Pod");
     assert_eq!(patch["parameters"][0]["name"], "fieldValidation");
+    // Lists are only accepted if this contains the types of their objects.
+    let pod = &get("/openapi/v2")["definitions"]["io.k8s.core.v1.Pod"];
+    assert_eq!(pod["x-kubernetes-group-version-kind"][0]["kind"], "Pod");
     let groups = get("/apis")["groups"].clone();
     assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
     assert_eq!(groups[1]["name"], "authentication.k8s.io");

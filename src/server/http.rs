@@ -52,6 +52,7 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/apis/{group}", get(one_group))
         .route("/apis/{group}/v1", get(group_resources))
         .route("/apis/{group}/v1/{*path}", any(resources::handle))
+        .route("/openapi/v2", get(openapi::v2))
         .route("/openapi/v3", get(openapi::index))
         .route("/openapi/v3/api/v1", get(openapi::core))
         .route("/openapi/v3/apis/{group}/v1", get(openapi::group))

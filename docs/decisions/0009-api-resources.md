@@ -40,7 +40,8 @@ describes how requests are handled.
   checked every five minutes.
 - **OpenAPI.** kubectl 1.37 creates objects only if the OpenAPI v3 document says that the server
   supports `fieldValidation`. The document contains just that. It has no schemas and no request
-  bodies: with request bodies, kubectl looks for schemas and prints a warning.
+  bodies: with request bodies, kubectl looks for schemas and prints a warning. For objects of the kind
+  `List`, kubectl needs the older version 2, which only contains the names of the types.
 
 ## Consequences
 

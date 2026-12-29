@@ -2,16 +2,144 @@
 //!
 //! kubectl looks up here whether the server validates fields itself, and otherwise refuses to
 //! create objects. There are no schemas, so `kubectl explain` does not work.
+//!
+//! For objects of the kind `List`, kubectl uses the older version 2 instead, and only in Protobuf.
+//! That document says which types exist, but not which fields they have.
 
 use std::iter;
 
 use axum::Json;
 use axum::extract::Path;
+use axum::http::HeaderMap;
+use axum::http::header::{ACCEPT, CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
+use prost::Message;
 use serde_json::{Map, Value, json};
 
 use super::http::check_group;
 use crate::VERSION;
 use crate::api::{API_VERSION, ApiError, Resource, Review};
+
+const V2_PROTOBUF: &str = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
+const TYPE_EXTENSION: &str = "x-kubernetes-group-version-kind";
+
+/// The parts of version 2 that are used. The messages are those of the project gnostic.
+#[derive(Clone, PartialEq, Message)]
+struct Document {
+    #[prost(string, tag = "1")]
+    swagger: String,
+    #[prost(message, optional, tag = "2")]
+    info: Option<Info>,
+    #[prost(message, optional, tag = "9")]
+    definitions: Option<Definitions>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Info {
+    #[prost(string, tag = "1")]
+    title: String,
+    #[prost(string, tag = "2")]
+    version: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Definitions {
+    #[prost(message, repeated, tag = "1")]
+    schemas: Vec<NamedSchema>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct NamedSchema {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(message, optional, tag = "2")]
+    value: Option<Schema>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Schema {
+    #[prost(message, optional, tag = "22")]
+    kind: Option<Types>,
+    #[prost(message, repeated, tag = "31")]
+    extensions: Vec<Extension>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Types {
+    #[prost(string, repeated, tag = "1")]
+    values: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Extension {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(message, optional, tag = "2")]
+    value: Option<Text>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Text {
+    #[prost(string, tag = "2")]
+    yaml: String,
+}
+
+/// The document in version 2.
+pub(super) async fn v2(headers: HeaderMap) -> Response {
+    let groups = Resource::groups();
+    let types = iter::once("").chain(groups).flat_map(|group| {
+        Resource::in_group(group).map(move |resource| {
+            let package = if group.is_empty() { "core" } else { group };
+            let name = format!("io.k8s.{package}.{API_VERSION}.{}", resource.kind);
+            let identity = json!([{"group": group, "version": API_VERSION, "kind": resource.kind}]);
+            (name, identity)
+        })
+    });
+    let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok());
+    // kubectl still asks for the older name, `spec.v2@v1.0+protobuf`.
+    if !accept.is_some_and(|accept| accept.contains("proto-openapi.spec.v2")) {
+        let definitions: Map<_, _> = types
+            .map(|(name, identity)| (name, json!({"type": "object", TYPE_EXTENSION: identity})))
+            .collect();
+        return Json(json!({
+            "swagger": "2.0",
+            "info": {"title": "Konex", "version": VERSION},
+            "paths": {},
+            "definitions": definitions,
+        }))
+        .into_response();
+    }
+    let schemas = types.map(|(name, identity)| {
+        let extension = Extension {
+            name: TYPE_EXTENSION.to_owned(),
+            // JSON is also YAML.
+            value: Some(Text {
+                yaml: identity.to_string(),
+            }),
+        };
+        let value = Schema {
+            kind: Some(Types {
+                values: vec!["object".to_owned()],
+            }),
+            extensions: vec![extension],
+        };
+        NamedSchema {
+            name,
+            value: Some(value),
+        }
+    });
+    let document = Document {
+        swagger: "2.0".to_owned(),
+        info: Some(Info {
+            title: "Konex".to_owned(),
+            version: VERSION.to_owned(),
+        }),
+        definitions: Some(Definitions {
+            schemas: schemas.collect(),
+        }),
+    };
+    ([(CONTENT_TYPE, V2_PROTOBUF)], document.encode_to_vec()).into_response()
+}
 
 pub(super) async fn index() -> Json<Value> {
     let mut paths = Map::new();
@@ -103,7 +231,7 @@ fn path_parameters(resource: &Resource, has_name: bool) -> Vec<Value> {
 fn operation(group: &str, kind: &str, action: &str) -> Value {
     json!({
         "x-kubernetes-action": action,
-        "x-kubernetes-group-version-kind": {
+        TYPE_EXTENSION: {
             "group": group,
             "version": API_VERSION,
             "kind": kind,
