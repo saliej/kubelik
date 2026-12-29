@@ -209,6 +209,15 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             ])]),
         ),
         role(
+            "system:service-account-issuer-discovery",
+            json!([paths(&[
+                "/.well-known/openid-configuration",
+                "/.well-known/openid-configuration/",
+                "/openid/v1/jwks",
+                "/openid/v1/jwks/",
+            ])]),
+        ),
+        role(
             "system:auth-delegator",
             json!([
                 rule(identity, &["tokenreviews"], &["create"]),
@@ -376,6 +385,10 @@ pub(super) fn cluster_role_bindings() -> Vec<Value> {
         (
             "system:public-info-viewer",
             &[authenticated, "system:unauthenticated"],
+        ),
+        (
+            "system:service-account-issuer-discovery",
+            &["system:serviceaccounts"],
         ),
     ]
     .into_iter()

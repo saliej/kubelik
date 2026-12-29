@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use ::aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use konex::pki;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -977,6 +980,34 @@ fn tokens_identify_service_accounts() {
     let info = response.json()["status"]["userInfo"].clone();
     assert_eq!(info["username"], user);
     assert_eq!(info["groups"][1], "system:serviceaccounts:default");
+
+    // Other programs can check the token with the published key.
+    let configuration = server.send(
+        None,
+        "GET",
+        "/.well-known/openid-configuration",
+        &bearer(&token),
+        "",
+    );
+    let issuer = "https://kubernetes.default.svc.cluster.local";
+    assert_eq!(configuration.json()["issuer"], issuer);
+    let path = configuration.json()["jwks_uri"]
+        .as_str()
+        .and_then(|address| address.strip_prefix(issuer))
+        .expect("address")
+        .to_owned();
+    let keys = server.send(None, "GET", &path, &bearer(&token), "").json();
+    let decode = |text: &str| URL_SAFE_NO_PAD.decode(text).expect("Base64");
+    let coordinate = |name: &str| decode(keys["keys"][0][name].as_str().expect("coordinate"));
+    let point = [vec![4], coordinate("x"), coordinate("y")].concat();
+    let (message, signature) = token.rsplit_once('.').expect("signature");
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+        .verify(message.as_bytes(), &decode(signature))
+        .expect("the key fits");
+    let header: Value =
+        serde_json::from_slice(&decode(message.split_once('.').expect("header").0)).expect("JSON");
+    assert_eq!(header["kid"], keys["keys"][0]["kid"]);
+    assert_eq!(server.get(None, &path).status, 401);
 
     // A token gives access to discovery, and a broken one not even to public paths.
     for (token, path, status) in [

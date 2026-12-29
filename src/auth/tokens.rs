@@ -23,6 +23,8 @@ use crate::api::{ApiError, NODES, PODS, Registry, Resource, SECRETS, SERVICE_ACC
 
 /// Identifies this cluster, and is the audience of tokens for its API server.
 pub(crate) const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+/// Where the server has the keys that tokens can be checked with.
+pub(crate) const KEYS_PATH: &str = "/openid/v1/jwks";
 const ALGORITHM: &str = "ES256";
 const MAX_LENGTH: usize = 16 * 1024;
 /// Tokens of a Pod stay valid for a moment after its end, so that it can clean up.
@@ -84,6 +86,33 @@ impl Issuer {
     #[cfg(test)]
     pub(crate) fn random() -> Self {
         Self::from_pem(&new_key().expect("key")).expect("issuer")
+    }
+
+    /// Describe the issuer for programs that check tokens themselves (OpenID Connect Discovery).
+    pub(crate) fn configuration() -> Value {
+        json!({
+            "issuer": ISSUER,
+            "jwks_uri": format!("{ISSUER}{KEYS_PATH}"),
+            "response_types_supported": ["id_token"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": [ALGORITHM],
+        })
+    }
+
+    /// The public key, as a JSON Web Key Set (RFC 7517).
+    pub(crate) fn keys(&self) -> Value {
+        // One byte for the format, and then both coordinates.
+        let point = self.key.public_key().as_ref();
+        let (x, y) = point[1..].split_at((point.len() - 1) / 2);
+        json!({"keys": [{
+            "use": "sig",
+            "kty": "EC",
+            "kid": self.key_id,
+            "crv": "P-256",
+            "alg": ALGORITHM,
+            "x": URL_SAFE_NO_PAD.encode(x),
+            "y": URL_SAFE_NO_PAD.encode(y),
+        }]})
     }
 
     pub(crate) fn issue(&self, grant: &Grant, now: OffsetDateTime) -> Result<String, ApiError> {

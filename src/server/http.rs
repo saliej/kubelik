@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::header::{AUTHORIZATION, HeaderName, RETRY_AFTER};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +18,7 @@ use super::{openapi, resources};
 use crate::agent::Access;
 use crate::api::{API_VERSION, ApiError, Registry, Resource, Review};
 use crate::auth::access::{Action, Authorizer, impersonate};
-use crate::auth::tokens::ISSUER;
+use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
 use crate::datastore::ResourceKey;
 use crate::{KUBERNETES_VERSION, VERSION, architecture};
@@ -45,6 +45,8 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/healthz", get(ready))
         .route("/readyz", get(ready))
         .route("/version", get(version))
+        .route("/.well-known/openid-configuration", get(issuer))
+        .route(KEYS_PATH, get(keys))
         .route("/api", get(core_versions))
         .route("/api/v1", get(core_resources))
         .route("/api/v1/{*path}", any(resources::handle))
@@ -222,6 +224,18 @@ async fn version() -> Json<Value> {
         "compiler": "rustc",
         "platform": format!("linux/{}", architecture()),
     }))
+}
+
+/// The key only changes together with the state of the server.
+const ISSUER_CACHE: (HeaderName, &str) = (CACHE_CONTROL, "public, max-age=3600");
+
+async fn issuer() -> Response {
+    ([ISSUER_CACHE], Json(Issuer::configuration())).into_response()
+}
+
+async fn keys(State(state): State<AppState>) -> Response {
+    let headers = [ISSUER_CACHE, (CONTENT_TYPE, "application/jwk-set+json")];
+    (headers, state.authority.tokens.keys().to_string()).into_response()
 }
 
 async fn core_versions() -> Json<Value> {

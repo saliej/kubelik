@@ -235,7 +235,7 @@ Units, in this order:
 2. Done: CoreDNS as a managed add-on (ADR 0028).
 3. Done: Ingress as API objects, and Traefik as a managed add-on (ADR 0029).
 4. Done: NetworkPolicy, which is part of v1 (ADR 0030).
-5. Discovery of the token issuer for other programs (OIDC).
+5. Done: discovery of the token issuer for other programs (OIDC).
 6. Network resilience tests (pod restarts, DNS restarts, routing changes) and network conformance.
 
 **Exit criteria:** A workload is reachable from the host and LAN via NodePort, LoadBalancer, and
