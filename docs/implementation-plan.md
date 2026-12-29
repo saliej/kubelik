@@ -45,7 +45,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Server-side apply with the owners of fields (ADR 0035), and [Helm charts](helm.md) (ADR 0036).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
-**Not yet implemented:** the other API resources and controllers, Helm, metrics, security, and lifecycle commands.
+**Not yet implemented:** custom resources, webhooks, backups, encryption of secrets, Pod Security, and most lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden.
 
@@ -258,7 +258,7 @@ remote repository, and network conformance ran by hand.
 **Exit criteria:** Postgres data survives pod deletion and recreation; volume lifecycle tests pass;
 disk-usage accounting is visible in status. All of this is met.
 
-### Phase 5 — Add-ons, Helm, metrics
+### Phase 5 — Add-ons, Helm, metrics (done)
 
 - Done: managed labels and drift reporting. Add-ons are lists of objects and not charts (ADR 0028).
 - Done: [HelmCharts](helm.md), which Konex installs with the included Helm (ADR 0036).
@@ -267,6 +267,8 @@ disk-usage accounting is visible in status. All of this is met.
 - Done: [`knx status`](monitoring.md) with the state of components and add-ons, and changes of their
   objects; `/metrics`, combined events, and structured logs (ADR 0034).
 - Done: server-side apply, which Helm 4 needs (ADR 0035).
+- Done: lists in several parts, ordered deletion of namespaces, and other gaps that the upstream
+  tests of the API found (ADR 0009, [conformance results](conformance.md)).
 - Decided: Helm stays a bundled program, because no Rust implementation covers its templates (ADR 0036).
 
 **Exit criteria:** A fresh install provides DNS, ingress, metrics, and storage with no manual steps;
@@ -326,16 +328,18 @@ install/upgrade/rollback/e2e/chaos suites are green; security and correctness re
 
 Provisional targets; baseline in Phase 1 and ratchet each phase.
 
-Phase 1 baselines, measured on 2026-12-29 in the test VM (`tests/vm`, 2 CPUs, 2 GB memory) without
-Pods. They will grow with DNS, ingress, and other components.
+Baselines, measured in the test VM (`tests/vm`, 2 CPUs, 2 GB memory) without further Pods. Since
+Phase 5, the node also runs the DNS server and the Ingress controller, whose images the installation loads, and
+the runtime contains Helm.
 
-| | Rootful | Rootless |
+| | Phase 1 (2026-12-29) | Phase 5 (2026-12-30) |
 | --- | --- | --- |
-| Installation until the node is ready | 1.6 s | not measured |
-| Start until the node is ready | 0.3 s | not measured |
-| Memory of `knx`, containerd, and slirp4netns | 66 MB | 70 MB |
-| Release archive | 53 MB | |
-| Unpacked runtime | 113 MB | |
+| Installation until the node is ready | 1.6 s | 6.0 s |
+| Start until the node is ready | 0.3 s | 1.6 s |
+| Memory of `knx` and containerd, rootful | 66 MB | 81 MB |
+| Memory of `knx`, containerd, and slirp4netns, rootless | 70 MB | 76 MB |
+| Release archive | 53 MB | 76 MB |
+| Unpacked runtime | 113 MB | 178 MB |
 
 - **Footprint:** distribution archive under ~150 MB; installed disk under ~300 MB excluding container
   images and volumes.

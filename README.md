@@ -6,7 +6,7 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 
 The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
 
-**Status:** Phase 4 is complete. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, ConfigMaps, Secrets, and other objects. Release builds also run Pods with the bundled containerd, as root or as a regular user. Services, cluster DNS, Ingresses, NetworkPolicies, and [persistent volumes](docs/storage.md) work. Helm, metrics, and lifecycle commands are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+**Status:** Phase 5 is complete. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, ConfigMaps, Secrets, and other objects. Release builds also run Pods with the bundled containerd, as root or as a regular user. Services, cluster DNS, Ingresses, NetworkPolicies, and [persistent volumes](docs/storage.md) work, and so do `kubectl top`, autoscaling, server-side apply, and [Helm charts](docs/helm.md). Backups, custom resources, and most lifecycle commands are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
 
 ## Build and test
 
