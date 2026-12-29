@@ -1,32 +1,50 @@
 //! Assigns Pods to nodes.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
 use super::pods::is_active;
-use super::{EventKind, Pass, condition, name, namespace, record, scope_of};
+use super::{EventKind, Pass, condition, name, namespace, number, record, scope_of, uid};
 use crate::api::document::{at, is_deleting, items, now_timestamp, text};
-use crate::api::{ApiError, FieldValidation, NODES, PODS, Part, PatchType, quantity};
+use crate::api::{
+    ApiError, DeleteOptions, FieldValidation, NODES, PODS, Part, PatchType, quantity,
+};
 
 const COMPONENT: &str = "default-scheduler";
 
-/// What the Pods on a node already use.
-struct Node {
-    document: Value,
+/// A node and what its Pods use.
+struct Node<'a> {
+    document: &'a Value,
+    pods: Vec<&'a Value>,
     requested: HashMap<String, f64>,
-    pods: usize,
     host_ports: HashSet<(String, i64)>,
 }
 
-impl Node {
-    fn add(&mut self, pod: &Value) {
+impl<'a> Node<'a> {
+    fn new(document: &'a Value, pods: impl IntoIterator<Item = &'a Value>) -> Self {
+        let mut node = Self {
+            document,
+            pods: Vec::new(),
+            requested: HashMap::new(),
+            host_ports: HashSet::new(),
+        };
+        pods.into_iter().for_each(|pod| node.add(pod));
+        node
+    }
+
+    fn add(&mut self, pod: &'a Value) {
         for (resource, amount) in requests(pod) {
             *self.requested.entry(resource).or_default() += amount;
         }
-        self.pods += 1;
         self.host_ports.extend(host_ports(pod));
+        self.pods.push(pod);
     }
+}
+
+fn priority(pod: &Value) -> i64 {
+    number(pod, &["spec", "priority"])
 }
 
 pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
@@ -43,53 +61,164 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
     if waiting.is_empty() {
         return Ok(());
     }
-    waiting.sort_by_key(|pod| text(pod, &["metadata", "creationTimestamp"]));
+    waiting.sort_by_key(|pod| {
+        let created = text(pod, &["metadata", "creationTimestamp"]);
+        (Reverse(priority(pod)), created)
+    });
 
-    let mut nodes: BTreeMap<String, Node> = pass
-        .list(&NODES)?
-        .into_iter()
-        .filter(|node| !is_deleting(node))
-        .map(|document| {
-            let node = Node {
-                requested: HashMap::new(),
-                pods: 0,
-                host_ports: HashSet::new(),
-                document,
-            };
-            (name(&node.document).to_owned(), node)
-        })
-        .collect();
-    for pod in &pods {
-        // Pods that are shutting down still use their resources.
-        let is_finished = ["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"]));
-        if let Some(node) = nodes.get_mut(text(pod, &["spec", "nodeName"]))
-            && !is_finished
-        {
-            node.add(pod);
-        }
+    // Pods that are shutting down still use their resources.
+    let is_finished =
+        |pod: &Value| ["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"]));
+    let mut places: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for pod in pods.iter().filter(|pod| !is_finished(pod)) {
+        let place = places.entry(text(pod, &["spec", "nodeName"]));
+        place.or_default().push(pod);
     }
+    let mut documents = pass.list(&NODES)?;
+    documents.retain(|node| !is_deleting(node));
+    documents.sort_by(|a, b| name(a).cmp(name(b)));
+    let mut nodes: Vec<_> = documents
+        .iter()
+        .map(|node| Node::new(node, places.remove(name(node)).unwrap_or_default()))
+        .collect();
 
     for pod in waiting {
         let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-        let mut best: Option<&mut Node> = None;
-        for node in nodes.values_mut() {
+        let mut suitable = Vec::new();
+        for (index, node) in nodes.iter().enumerate() {
             match obstacle(pod, node) {
                 Some(reason) => *reasons.entry(reason).or_default() += 1,
-                None if best.as_ref().is_none_or(|best| node.pods < best.pods) => best = Some(node),
-                None => {}
+                None => suitable.push(index),
             }
         }
-        let result = match best {
-            Some(node) => assign(pass, pod, node),
-            None => explain(pass, pod, nodes.len(), &reasons),
+        let best = suitable
+            .into_iter()
+            .min_by_key(|index| rank(pod, &nodes[*index]));
+        let result = if let Some(index) = best {
+            let result = assign(pass, pod, nodes[index].document);
+            if result.is_ok() {
+                nodes[index].add(pod);
+            }
+            result
+        } else {
+            let result = explain(pass, pod, nodes.len(), &reasons);
+            let place = make_place(pod, &nodes);
+            let evictions = place.map(|(index, victims)| {
+                let result = preempt(pass, pod, nodes[index].document, &victims);
+                // Pods with a lower priority must not take what becomes free.
+                nodes[index].add(pod);
+                result
+            });
+            result.and(evictions.unwrap_or(Ok(())))
         };
         pass.check(pod, result);
     }
     Ok(())
 }
 
-fn assign(pass: &Pass, pod: &Value, node: &mut Node) -> Result<(), ApiError> {
-    let node_name = name(&node.document);
+/// Lower is better: respect taints that are only a wish, then the wishes of the Pod, and then
+/// spread Pods evenly.
+fn rank(pod: &Value, node: &Node) -> (usize, Reverse<i64>, usize) {
+    let taints = items(at(node.document, &["spec", "taints"])).iter();
+    let unwanted = taints
+        .filter(|taint| taint["effect"] == "PreferNoSchedule" && !is_tolerated(pod, taint))
+        .count();
+    let path = [
+        "spec",
+        "affinity",
+        "nodeAffinity",
+        "preferredDuringSchedulingIgnoredDuringExecution",
+    ];
+    let wishes = items(at(pod, &path)).iter();
+    let weight = wishes
+        .filter(|wish| matches_term(&wish["preference"], node.document))
+        .filter_map(|wish| wish["weight"].as_i64())
+        .sum();
+    (unwanted, Reverse(weight), node.pods.len())
+}
+
+/// Find a node where a Pod fits after others with a lower priority are gone, and those that have to
+/// go. There are none if it is enough to wait for Pods that already shut down.
+fn make_place<'a>(pod: &Value, nodes: &[Node<'a>]) -> Option<(usize, Vec<&'a Value>)> {
+    let limit = priority(pod);
+    let may_preempt = at(pod, &["spec", "preemptionPolicy"]) != "Never";
+    let options = nodes.iter().enumerate().filter_map(|(index, node)| {
+        let pods = node.pods.iter().copied().filter(|pod| !is_deleting(pod));
+        // Pods that wait for a place on this node in the same pass have at least this priority.
+        let (mut lower, keep): (Vec<_>, Vec<_>) =
+            pods.partition(|other| may_preempt && priority(other) < limit);
+        let mut trial = Node::new(node.document, keep.iter().copied());
+        if obstacle(pod, &trial).is_some() {
+            return None;
+        }
+        // Keep as many as possible, the most important ones first.
+        lower.sort_by_key(|pod| {
+            let created = text(pod, &["metadata", "creationTimestamp"]);
+            (Reverse(priority(pod)), created)
+        });
+        let mut kept = keep;
+        let mut victims = Vec::new();
+        for other in lower {
+            kept.push(other);
+            trial = Node::new(node.document, kept.iter().copied());
+            if obstacle(pod, &trial).is_some() {
+                kept.pop();
+                victims.push(other);
+            }
+        }
+        Some((index, victims))
+    });
+    options.min_by_key(|(_, victims)| {
+        let highest = victims.iter().map(|pod| priority(pod)).max();
+        (highest, victims.len())
+    })
+}
+
+/// Delete Pods so that a more important one can run on their node.
+fn preempt(pass: &Pass, pod: &Value, node: &Value, victims: &[&Value]) -> Result<(), ApiError> {
+    let node_name = name(node);
+    if text(pod, &["status", "nominatedNodeName"]) != node_name {
+        let status = json!({"status": {"nominatedNodeName": node_name}});
+        pass.patch(&PODS, pod, Part::Status, status)?;
+    }
+    for victim in victims {
+        let message = format!("Preempted by pod {} on node {node_name}", uid(pod));
+        let condition = json!({"status": {"conditions": [{
+            "type": "DisruptionTarget",
+            "status": "True",
+            "reason": "PreemptionByScheduler",
+            "message": format!("{COMPONENT}: preempting to accommodate a higher priority pod"),
+            "lastTransitionTime": now_timestamp(),
+        }]}});
+        let scope = scope_of(&PODS, victim);
+        pass.registry.patch(
+            &scope,
+            name(victim),
+            Part::Status,
+            PatchType::Strategic,
+            &condition,
+            FieldValidation::Ignore,
+        )?;
+        let kind = EventKind::Normal;
+        record(
+            pass.registry,
+            victim,
+            COMPONENT,
+            kind,
+            "Preempted",
+            &message,
+        );
+        let options = DeleteOptions {
+            uid: Some(uid(victim).to_owned()),
+            ..DeleteOptions::default()
+        };
+        pass.registry.delete(&scope, name(victim), &options)?;
+    }
+    Ok(())
+}
+
+fn assign(pass: &Pass, pod: &Value, node: &Value) -> Result<(), ApiError> {
+    let node_name = name(node);
     let binding = json!({
         "metadata": {"uid": pod["metadata"]["uid"]},
         "target": {"kind": "Node", "name": node_name},
@@ -103,7 +232,6 @@ fn assign(pass: &Pass, pod: &Value, node: &mut Node) -> Result<(), ApiError> {
     );
     let kind = EventKind::Normal;
     record(pass.registry, pod, COMPONENT, kind, "Scheduled", &message);
-    node.add(pod);
     Ok(())
 }
 
@@ -157,7 +285,7 @@ fn explain(
 
 /// The first reason why a Pod cannot run on a node.
 fn obstacle(pod: &Value, node: &Node) -> Option<String> {
-    let document = &node.document;
+    let document = node.document;
     let is_ready = condition(document, "Ready").is_some_and(|ready| ready["status"] == "True");
     if !is_ready {
         return Some("node(s) were not ready".to_owned());
@@ -184,7 +312,7 @@ fn obstacle(pod: &Value, node: &Node) -> Option<String> {
     let allocatable = at(document, &["status", "allocatable"]);
     let capacity = |resource: &str| allocatable.get(resource).and_then(quantity);
     #[expect(clippy::cast_precision_loss, reason = "there are not that many pods")]
-    if capacity("pods").is_some_and(|limit| (node.pods + 1) as f64 > limit) {
+    if capacity("pods").is_some_and(|limit| (node.pods.len() + 1) as f64 > limit) {
         return Some("Too many pods".to_owned());
     }
     let mut requests: Vec<_> = requests(pod).into_iter().collect();
@@ -230,20 +358,25 @@ pub(super) fn is_selected(pod: &Value, node: &Value) -> bool {
     let required = at(pod, &path);
     has_labels
         && (required.is_null()
-            || items(&required["nodeSelectorTerms"]).iter().any(|term| {
-                let expressions = items(&term["matchExpressions"]);
-                let fields = items(&term["matchFields"]);
-                // A term without conditions selects nothing.
-                (!expressions.is_empty() || !fields.is_empty())
-                    && expressions.iter().all(|expression| {
-                        let value = labels.get(text(expression, &["key"]));
-                        is_fulfilled(expression, value.and_then(Value::as_str))
-                    })
-                    && fields.iter().all(|field| {
-                        text(field, &["key"]) == "metadata.name"
-                            && is_fulfilled(field, Some(name(node)))
-                    })
-            }))
+            || items(&required["nodeSelectorTerms"])
+                .iter()
+                .any(|term| matches_term(term, node)))
+}
+
+/// Whether a node fulfils all conditions of a term.
+fn matches_term(term: &Value, node: &Value) -> bool {
+    let labels = at(node, &["metadata", "labels"]);
+    let expressions = items(&term["matchExpressions"]);
+    let fields = items(&term["matchFields"]);
+    // A term without conditions selects nothing.
+    (!expressions.is_empty() || !fields.is_empty())
+        && expressions.iter().all(|expression| {
+            let value = labels.get(text(expression, &["key"]));
+            is_fulfilled(expression, value.and_then(Value::as_str))
+        })
+        && fields.iter().all(|field| {
+            text(field, &["key"]) == "metadata.name" && is_fulfilled(field, Some(name(node)))
+        })
 }
 
 fn is_fulfilled(expression: &Value, value: Option<&str>) -> bool {

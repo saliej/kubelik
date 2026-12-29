@@ -157,6 +157,13 @@ pub fn table(
             ("Data", "integer", 0),
             ("Age", "string", 0),
         ],
+        "PriorityClass" => &[
+            ("Name", "string", 0),
+            ("Value", "integer", 0),
+            ("Global-Default", "boolean", 0),
+            ("Age", "string", 0),
+            ("PreemptionPolicy", "string", 0),
+        ],
         "ClusterRole" | "Role" => &[("Name", "string", 0), ("Created At", "string", 0)],
         "ClusterRoleBinding" | "RoleBinding" => &[
             ("Name", "string", 0),
@@ -210,6 +217,11 @@ pub fn table(
                     json!([name(object), text(object, &["status", "phase"]), age])
                 }
                 "ConfigMap" => json!([name(object), count(object), age]),
+                "PriorityClass" => {
+                    let is_default = object["globalDefault"] == true;
+                    let policy = &object["preemptionPolicy"];
+                    json!([name(object), object["value"], is_default, age, policy])
+                }
                 "ClusterRole" | "Role" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
                 }

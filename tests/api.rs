@@ -1621,3 +1621,62 @@ fn roles_and_bindings_are_checked() {
         .expect_err("immutable");
     assert_eq!(fields(&error), ["roleRef"]);
 }
+
+#[test]
+fn priority_classes_are_checked_and_applied() {
+    let fixture = Fixture::new();
+    let classes = Scope {
+        resource: Resource::find("scheduling.k8s.io", "priorityclasses").expect("resource"),
+        namespace: None,
+    };
+    assert!(fixture.exists(&classes, "system-node-critical"));
+    let class = |name: &str, value: i64| json!({"metadata": {"name": name}, "value": value});
+    for (name, value, field) in [
+        ("system-mine", 5, "metadata.name"),
+        ("large", 1_000_000_001, "value"),
+    ] {
+        let error = fixture
+            .try_create(&classes, class(name, value))
+            .expect_err("invalid");
+        assert_eq!(fields(&error), [field]);
+    }
+    fixture.create(&classes, class("high", 1000));
+    let error = fixture
+        .merge(&classes, "high", &json!({"value": 5}))
+        .expect_err("immutable");
+    assert_eq!(fields(&error), ["value"]);
+
+    let create = |name: &str, spec: Value| {
+        let mut pod = pod(name);
+        for (key, value) in spec.as_object().expect("object") {
+            pod["spec"][key] = value.clone();
+        }
+        fixture.try_create(&pods("default"), pod)
+    };
+    let pod = create("a", json!({})).expect("pod");
+    assert_eq!(pod["spec"]["priority"], 0);
+    assert_eq!(pod["spec"]["preemptionPolicy"], "PreemptLowerPriority");
+    let pod = create("b", json!({"priorityClassName": "high"})).expect("pod");
+    assert_eq!(pod["spec"]["priority"], 1000);
+    for spec in [
+        json!({"priorityClassName": "missing"}),
+        json!({"priority": 7}),
+        json!({"priorityClassName": "high", "priority": 7}),
+    ] {
+        assert_eq!(create("c", spec).expect_err("refused").code, 403);
+    }
+    let mut default = class("normal", 100);
+    default["globalDefault"] = true.into();
+    fixture.create(&classes, default);
+    let pod = create("d", json!({})).expect("pod");
+    assert_eq!(pod["spec"]["priority"], 100);
+    assert_eq!(pod["spec"]["priorityClassName"], "normal");
+
+    // The class of a Pod in a template only counts when the Pod is created.
+    let deployments = Scope {
+        resource: Resource::find("apps", "deployments").expect("resource"),
+        namespace: Some("default".to_owned()),
+    };
+    let created = fixture.create(&deployments, deployment("web"));
+    assert!(created["spec"]["template"]["spec"]["priority"].is_null());
+}

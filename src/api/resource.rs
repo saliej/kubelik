@@ -10,12 +10,15 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+use k8s_openapi::api::scheduling::v1::PriorityClass;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::error::Cause;
-use super::{batch, configuration, event, lease, namespace, node, pod, rbac, service, workload};
+use super::{
+    batch, configuration, event, lease, namespace, node, pod, priority, rbac, service, workload,
+};
 
 /// The only version of all groups so far.
 pub const API_VERSION: &str = "v1";
@@ -384,8 +387,23 @@ pub static ROLES: Resource = Resource {
     ..BASE
 };
 
+pub static PRIORITY_CLASSES: Resource = Resource {
+    group: "scheduling.k8s.io",
+    kind: "PriorityClass",
+    plural: "priorityclasses",
+    singular: "priorityclass",
+    short_names: &["pc"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<PriorityClass>,
+    set_defaults: priority::set_defaults,
+    validate: priority::validate,
+    validate_update: priority::validate_update,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 22] = [
+pub static RESOURCES: [&Resource; 23] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -408,6 +426,7 @@ pub static RESOURCES: [&Resource; 22] = [
     &CLUSTER_ROLES,
     &ROLE_BINDINGS,
     &ROLES,
+    &PRIORITY_CLASSES,
 ];
 
 /// A question to the server. It is answered immediately and not stored.

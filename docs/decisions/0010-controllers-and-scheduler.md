@@ -32,6 +32,6 @@ control plane nodes. Konex has one server and at most a few hundred objects.
 - The cost of a pass grows with the number of objects. A release build created and scheduled 500
   Pods in 1.8 seconds, used 28 MB, and needed no measurable CPU time afterwards. Clusters with
   thousands of Pods need another measurement.
-- Pod affinity, topology spread constraints, preferred affinity, priorities, and preemption are
-  ignored. A Pod that relies on them is scheduled anyway.
+- Pod affinity and topology spread constraints are ignored. A Pod that relies on them is scheduled
+  anyway. Priorities and preferred node affinity followed later (ADR 0022).
 - A paused rollout gives new replicas to the latest version in use, not to all in proportion.

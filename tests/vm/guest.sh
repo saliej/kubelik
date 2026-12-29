@@ -567,6 +567,40 @@ MANIFEST
         ! admin get pods "$bot"
 }
 
+# priorities_work: check that an important Pod replaces another one if the node is full.
+priorities_work() {
+    local class pod
+    for class in low:1 high:1000; do
+        pod=${class%:*}
+        admin apply -f - <<MANIFEST || return 1
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: $pod
+value: ${class#*:}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $pod
+spec:
+  priorityClassName: $pod
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sleep, "1000"]
+      resources:
+        requests:
+          cpu: 1500m
+MANIFEST
+        admin wait --for=condition=Ready "pod/$pod" --timeout 30s || return 1
+    done
+    ! admin get pod low &&
+        admin get events | grep Preempted &&
+        admin delete pod/high priorityclass/low priorityclass/high --timeout 30s
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -698,6 +732,7 @@ check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
 check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
+check "important Pods replace others" priorities_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

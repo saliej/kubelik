@@ -25,8 +25,6 @@ pub(super) fn set_defaults(pod: &mut Value) {
     set_default(spec, "terminationGracePeriodSeconds", 30);
     set_default(spec, "securityContext", json!({}));
     set_default(spec, "enableServiceLinks", true);
-    set_default(spec, "priority", 0);
-    set_default(spec, "preemptionPolicy", "PreemptLowerPriority");
 
     let host_network = at(spec, &["hostNetwork"]) == &Value::Bool(true);
     for list in CONTAINER_LISTS {

@@ -13,6 +13,7 @@ mod namespace;
 mod node;
 mod patch;
 pub(crate) mod pod;
+mod priority;
 pub(crate) mod rbac;
 mod resource;
 mod selector;
@@ -32,8 +33,8 @@ pub use error::{ApiError, Cause};
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
     CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
-    NAMESPACES, NODES, PODS, REPLICA_SETS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES, Resource,
-    Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
+    NAMESPACES, NODES, PODS, PRIORITY_CLASSES, REPLICA_SETS, RESOURCES, REVIEWS, ROLE_BINDINGS,
+    ROLES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
@@ -170,6 +171,16 @@ impl Registry {
                 _ => {}
             }
         }
+        let classes = Scope {
+            resource: &PRIORITY_CLASSES,
+            namespace: None,
+        };
+        for class in priority::system_classes() {
+            match registry.create(&classes, class, FieldValidation::Strict) {
+                Err(error) if error.reason != "AlreadyExists" => return Err(error),
+                _ => {}
+            }
+        }
         registry.ensure_policy()?;
         for namespace in registry.list(&scope, &Filter::default())?.0 {
             registry.finish_namespace(name(&namespace))?;
@@ -288,6 +299,13 @@ impl Registry {
 
         if resource.kind == PODS.kind {
             self.apply_service_account(scope, &mut document)?;
+            let classes = Scope {
+                resource: &PRIORITY_CLASSES,
+                namespace: None,
+            };
+            let (classes, _) = self.list(&classes, &Filter::default())?;
+            priority::apply(&mut document, &classes)
+                .map_err(|error| ApiError::forbidden(&PODS, name(&document), &error))?;
         }
 
         // Held until the object is stored, so that the namespace cannot disappear in between.
@@ -418,6 +436,9 @@ impl Registry {
                 return Err(ApiError::conflict(&PODS, name, &detail));
             }
             pod["spec"]["nodeName"] = node.into();
+            if let Some(status) = object_mut(&mut pod, "status") {
+                status.remove("nominatedNodeName");
+            }
             let conditions = json!({"status": {"conditions": [{
                 "type": "PodScheduled",
                 "status": "True",

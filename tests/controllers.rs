@@ -3,8 +3,8 @@
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
     DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS,
-    Part, PatchType, Propagation, REPLICA_SETS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
-    SERVICES, STATEFUL_SETS, Scope,
+    PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, Registry, Resource, SECRETS,
+    SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::controllers::reconcile;
@@ -1632,4 +1632,127 @@ fn combined_roles_follow_their_parts() {
             .iter()
             .any(|role| has(role, "widgets"))
     );
+}
+
+#[test]
+fn important_pods_replace_others() {
+    let cluster = Cluster::new();
+    for (name, value) in [("high", 1000), ("low", 10)] {
+        cluster.create(
+            &PRIORITY_CLASSES,
+            json!({"metadata": {"name": name}, "value": value}),
+        );
+    }
+    let create = |name: &str, class: &str, cpu: &str| {
+        let mut spec = container(&json!({"cpu": cpu}));
+        if !class.is_empty() {
+            spec["priorityClassName"] = class.into();
+        }
+        cluster.create(&PODS, pod(name, &spec))
+    };
+    let node = |name: &str| cluster.get(&PODS, name)["spec"]["nodeName"].clone();
+    let is_deleting =
+        |name: &str| cluster.get(&PODS, name)["metadata"]["deletionTimestamp"].is_string();
+    assert_eq!(create("small", "", "500m")["spec"]["priority"], 0);
+    assert_eq!(create("medium", "low", "1")["spec"]["priority"], 10);
+    cluster.settle();
+
+    // The least important Pod that makes enough room has to go.
+    create("first", "high", "1");
+    cluster.settle();
+    assert!(is_deleting("small") && !is_deleting("medium"));
+    let first = cluster.get(&PODS, "first");
+    assert_eq!(first["status"]["nominatedNodeName"], "node-1");
+    let victim = cluster.get(&PODS, "small");
+    let conditions = victim["status"]["conditions"]
+        .as_array()
+        .expect("conditions");
+    assert!(
+        conditions
+            .iter()
+            .any(|entry| entry["type"] == "DisruptionTarget")
+    );
+    assert!(cluster.reasons().iter().any(|reason| reason == "Preempted"));
+
+    // Nobody else takes the room in the meantime.
+    create("late", "", "500m");
+    cluster.settle();
+    assert!(node("late").is_null());
+    cluster.run(|_| {});
+    assert_eq!(node("first"), "node-1");
+    assert!(cluster.get(&PODS, "first")["status"]["nominatedNodeName"].is_null());
+    assert!(!is_deleting("medium") && node("late").is_null());
+
+    // Pods with the same priority stay, and also if it would not help.
+    create("second", "high", "1500m");
+    cluster.run(|_| {});
+    assert!(node("second").is_null());
+    assert!(!is_deleting("medium") && !is_deleting("first"));
+}
+
+#[test]
+fn some_pods_never_replace_others() {
+    let cluster = Cluster::new();
+    let class = json!({
+        "metadata": {"name": "patient"}, "value": 1000, "preemptionPolicy": "Never",
+    });
+    cluster.create(&PRIORITY_CLASSES, class);
+    cluster.create(&PODS, pod("running", &container(&json!({"cpu": "2"}))));
+    cluster.settle();
+    cluster.create(&PODS, pod("early", &container(&json!({"cpu": "1"}))));
+    let mut spec = container(&json!({"cpu": "2"}));
+    spec["priorityClassName"] = "patient".into();
+    cluster.create(&PODS, pod("patient", &spec));
+    cluster.run(|_| {});
+    assert_eq!(cluster.get(&PODS, "running")["spec"]["nodeName"], "node-1");
+    // It is still the first in the queue.
+    cluster.delete(&PODS, "running", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.get(&PODS, "patient")["spec"]["nodeName"], "node-1");
+    assert!(cluster.get(&PODS, "early")["spec"]["nodeName"].is_null());
+}
+
+#[test]
+fn wishes_decide_between_suitable_nodes() {
+    let prefer = |weight: i64, key: &str| {
+        let term = json!({"matchExpressions": [{"key": key, "operator": "Exists"}]});
+        json!({"weight": weight, "preference": term})
+    };
+    let affinity = |wishes: Value| {
+        let node = json!({"preferredDuringSchedulingIgnoredDuringExecution": wishes});
+        json!({"affinity": {"nodeAffinity": node}})
+    };
+    let labels = |key: &str| json!({"metadata": {"labels": {key: "yes"}}});
+    let avoid = json!({"spec": {"taints": [{"key": "old", "effect": "PreferNoSchedule"}]}});
+    for (changes, spec, expected) in [
+        (
+            [json!({}), labels("fast")],
+            affinity(json!([prefer(1, "fast")])),
+            "node-2",
+        ),
+        (
+            [labels("near"), labels("fast")],
+            affinity(json!([prefer(10, "near"), prefer(20, "fast")])),
+            "node-2",
+        ),
+        (
+            [json!({}), json!({})],
+            affinity(json!([prefer(1, "fast")])),
+            "node-1",
+        ),
+        ([avoid.clone(), json!({})], json!({}), "node-2"),
+        ([avoid.clone(), avoid], json!({}), "node-1"),
+    ] {
+        let cluster = Cluster::empty();
+        for (name, change) in ["node-1", "node-2"].iter().zip(changes) {
+            cluster.add_node(name, change);
+        }
+        cluster.create(&PODS, pod("web", &spec));
+        cluster.settle();
+        assert_eq!(
+            cluster.get(&PODS, "web")["spec"]["nodeName"],
+            expected,
+            "{spec}"
+        );
+    }
 }
