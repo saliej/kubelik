@@ -7,12 +7,15 @@
 //! All calls block. Async code must run them on a blocking thread.
 
 mod error;
+mod rolling;
 mod snapshot;
 mod store;
 mod watch;
 
 pub use error::StoreError;
+pub(crate) use rolling::{Recovery, Snapshots, file_time, open};
 pub use snapshot::{RESTORE_REVISION_GAP, restore};
+pub(crate) use snapshot::{copy, remove_if_exists, replace, set_aside, verify_file};
 pub(crate) use store::{MAX_DEPTH, MAX_SIZE, depth, lock};
 pub use store::{Object, ObjectList, ResourceKey, Selector, Store};
 pub use watch::{Event, EventType, Watch};

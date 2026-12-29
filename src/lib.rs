@@ -7,6 +7,7 @@ mod addons;
 pub mod agent;
 pub mod api;
 pub mod auth;
+mod backup;
 pub mod cli;
 mod client;
 pub mod config;

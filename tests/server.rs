@@ -114,6 +114,25 @@ impl Setup {
     }
 }
 
+/// Run another command for the data directory. Returns the exit code, the output, and the errors.
+fn knx(setup: &Setup, arguments: &[&str]) -> (Option<i32>, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = Command::new(env!("CARGO_BIN_EXE_knx"))
+        .env_clear()
+        .env("HOME", setup.dir.path())
+        .current_dir(setup.dir.path())
+        .args(arguments)
+        .arg("--data-dir")
+        .arg(setup.data_dir())
+        .output()
+        .expect("run knx");
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    (status.code(), text(stdout), text(stderr))
+}
+
 struct Server {
     process: Child,
     socket: UnixDatagram,
@@ -1419,9 +1438,10 @@ fn the_server_describes_its_state() {
     }
     let status: Value = serde_json::from_slice(&output.stdout).expect("JSON");
     assert_eq!(status["state"], "ok", "{status}");
-    assert_eq!(status["components"][1]["name"], "controllers");
+    assert_eq!(status["components"][1]["name"], "snapshots");
+    assert_eq!(status["components"][2]["name"], "controllers");
     // This build has no container runtime.
-    assert_eq!(status["components"][2]["state"], "disabled");
+    assert_eq!(status["components"][3]["state"], "disabled");
     assert_eq!(status["addons"][0]["state"], "disabled");
     let text = String::from_utf8(ask(&[]).stdout).expect("text");
     assert!(text.contains("\ndatastore     ok "), "{text}");
@@ -1535,5 +1555,129 @@ fn objects_can_be_applied() {
             .as_str()
             .expect("message")
             .contains("cannot create")
+    );
+}
+
+#[test]
+fn a_backup_restores_the_whole_cluster() {
+    let setup = Setup::new();
+    let (code, _, error) = knx(&setup, &["backup"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        error.contains("does not contain the state of Konex"),
+        "{error}"
+    );
+
+    let server = setup.start();
+    assert_eq!(server.create(PODS, &pod("before")).status, 201);
+    let (code, output, error) = knx(&setup, &["backup", "saved.tar"]);
+    assert_eq!(code, Some(0), "{error}");
+    assert!(output.contains("saved.tar"), "{output}");
+    let file = setup.dir.path().join("saved.tar");
+    let mode = fs::metadata(&file).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "it contains private keys");
+    let (code, _, error) = knx(&setup, &["backup", "saved.tar"]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(server.create(PODS, &pod("after")).status, 201);
+    let (code, _, error) = knx(&setup, &["restore", "saved.tar"]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("stop it first"), "{error}");
+    server.signal("TERM");
+    assert_eq!(server.wait().0, Some(0));
+    let authority = fs::read(setup.data_dir().join("pki/ca.crt")).expect("read");
+
+    // Another machine has another authority at first.
+    fs::remove_dir_all(setup.data_dir()).expect("remove");
+    drop(setup.start());
+    let (code, output, error) = knx(&setup, &["restore", "saved.tar"]);
+    assert_eq!(code, Some(0), "{error}");
+    for name in ["pki.replaced-1", "konex.db.replaced-1"] {
+        assert!(output.contains(name), "{output}");
+        assert!(setup.data_dir().join(name).exists());
+    }
+    assert!(!setup.data_dir().join("restore.partial").exists());
+    let restored = fs::read(setup.data_dir().join("pki/ca.crt")).expect("read");
+    assert_eq!(restored, authority);
+    let server = setup.start();
+    let names = |name: &str| server.get(Some("admin"), &format!("{PODS}/{name}")).status;
+    assert_eq!((names("before"), names("after")), (200, 404));
+    drop(server);
+    assert_eq!(knx(&setup, &["reset", "--yes"]).0, Some(0));
+    assert!(!setup.data_dir().exists());
+}
+
+#[test]
+fn only_complete_backups_are_restored() {
+    let setup = Setup::new();
+    let server = setup.start();
+    assert_eq!(server.create(PODS, &pod("web")).status, 201);
+    let mut output = knx(&setup, &["backup", "good.tar"]);
+    assert_eq!(output.0, Some(0));
+    drop(server);
+    let good = fs::read(setup.dir.path().join("good.tar")).expect("read");
+    let mut damaged = good.clone();
+    // The datastore is the last part.
+    let middle = good.len() - 8 * 4096;
+    damaged[middle..middle + 4096].fill(0xa5);
+    for (name, contents) in [
+        ("short.tar", &good[..good.len() / 2]),
+        ("damaged.tar", &damaged),
+        ("text.tar", b"something else"),
+        ("empty.tar", b""),
+    ] {
+        fs::write(setup.dir.path().join(name), contents).expect("write");
+        output = knx(&setup, &["restore", name]);
+        assert_eq!(output.0, Some(1), "{name}: {}", output.1);
+    }
+    assert!(!setup.data_dir().join("pki.replaced-1").exists());
+    let server = setup.start();
+    assert_eq!(
+        server.get(Some("admin"), &format!("{PODS}/web")).status,
+        200
+    );
+}
+
+#[test]
+fn a_damaged_datastore_is_replaced_at_the_next_start() {
+    let setup = Setup::new();
+    let server = setup.start();
+    // More than SQLite keeps in memory.
+    for number in 0..50 {
+        let mut pod = pod(&format!("web-{number}"));
+        pod["metadata"]["annotations"] = json!({"note": "a".repeat(100_000)});
+        assert_eq!(server.create(PODS, &pod).status, 201);
+    }
+    let database = setup.data_dir().join("konex.db");
+    server.signal("TERM");
+    assert_eq!(server.wait().0, Some(0));
+    let store = konex::datastore::Store::open(&database).expect("open");
+    let directory = setup.data_dir().join("snapshots");
+    fs::create_dir_all(&directory).expect("create directory");
+    let revision = store.revision();
+    store
+        .snapshot(&directory.join(format!("20260101T000000Z-{revision}.db")))
+        .expect("snapshot");
+    drop(store);
+
+    let server = setup.start();
+    // Something else writes to the file.
+    let file = fs::OpenOptions::new().write(true).open(&database);
+    let mut file = file.expect("open");
+    let length = file.metadata().expect("metadata").len();
+    file.write_all(&vec![0xa5; length as usize])
+        .expect("damage");
+    // The controllers read regularly.
+    let (code, log) = server.wait();
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("the datastore is damaged"), "{log}");
+
+    let server = setup.start();
+    let path = format!("{PODS}/web-49");
+    assert_eq!(server.get(Some("admin"), &path).status, 200);
+    let (_, status, _) = knx(&setup, &["status"]);
+    assert!(
+        status.contains("continued with the snapshot of 2026-01-01T00:00:00Z"),
+        "{status}"
     );
 }

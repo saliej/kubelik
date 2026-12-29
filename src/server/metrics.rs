@@ -118,6 +118,16 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     let help = "The number of changes since the cluster was created.";
     let revision = store.revision() as f64;
     output.single("konex_datastore_revision", "counter", help, revision);
+    if let Some(last) = state.snapshots.list()?.first() {
+        let help = "When the latest snapshot of the database was made.";
+        let time = last.time.unix_timestamp() as f64;
+        output.single(
+            "konex_datastore_snapshot_timestamp_seconds",
+            "gauge",
+            help,
+            time,
+        );
+    }
 
     let telemetry = &state.telemetry;
     let name = "konex_controller_pass_duration_seconds";

@@ -9,10 +9,12 @@ use super::http::{AppState, blocking};
 use crate::addons::{self, State};
 use crate::agent::STARTING;
 use crate::api::document::{at, format_time, items, text};
-use crate::api::{ApiError, Filter, NODES, Scope};
+use crate::api::{ApiError, Filter, NODES, Scope, short_duration};
 use crate::{KUBERNETES_VERSION, VERSION};
 
 pub(crate) const PATH: &str = "/konex/v1/status";
+/// The name of the component that makes snapshots.
+pub(super) const SNAPSHOTS: &str = "snapshots";
 
 /// A part of the server.
 pub(super) struct Component {
@@ -93,10 +95,21 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
         None => Component {
             name: "datastore",
             state: State::Ok,
-            message: format!("{} KiB", size / 1024),
+            message: match state.recovered {
+                Some(time) => format!(
+                    "{} KiB, was damaged and continued with the snapshot of {}",
+                    size / 1024,
+                    format_time(time)
+                ),
+                None => format!("{} KiB", size / 1024),
+            },
         },
     };
-    let mut components = vec![datastore, reported("controllers")];
+    let mut components = vec![
+        datastore,
+        describe_snapshots(state)?,
+        reported("controllers"),
+    ];
     if state.access.is_none() {
         components.extend(["node", "network", "metrics"].map(|name| Component {
             name,
@@ -120,6 +133,31 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
     }
     components.push(metrics);
     Ok(components)
+}
+
+/// There are none in the first minutes, which is fine.
+fn describe_snapshots(state: &AppState) -> Result<Component, ApiError> {
+    let list = state.snapshots.list()?;
+    let mut message = match list.first() {
+        Some(last) => {
+            let age = OffsetDateTime::now_utc() - last.time;
+            let age = short_duration(age.whole_seconds().max(0));
+            format!("{}, the latest is {age} old", list.len())
+        }
+        None => "none yet".to_owned(),
+    };
+    let failure = state.telemetry.state(SNAPSHOTS).and_then(Result::err);
+    let state = if let Some(failure) = failure {
+        message = format!("{message}; {failure}");
+        State::Failed
+    } else {
+        State::Ok
+    };
+    Ok(Component {
+        name: SNAPSHOTS,
+        state,
+        message,
+    })
 }
 
 fn describe_node(node: Option<&Value>) -> Component {

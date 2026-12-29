@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,6 +14,7 @@ use time::OffsetDateTime;
 use crate::VERSION;
 use crate::agent::VOLUMES;
 use crate::agent::namespace::{self, Internal};
+use crate::backup::{self, BackupError};
 use crate::client::{self, ClientError};
 use crate::config::{
     ConfigError, ConfigOverrides, EffectiveConfig, LogFormat, LogLevel, Mode, Profile,
@@ -48,6 +50,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Save the state of the cluster in a file
+    ///
+    /// The file contains all API objects, including Secrets, and the keys of the cluster. Keep it
+    /// private. The files of persistent volumes are not part of it. The server can run meanwhile.
+    Backup {
+        /// The new file or an existing directory, or - for the standard output
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Return to the state in a backup, or in a snapshot of the data directory
+    ///
+    /// The server must not run. The present state stays in the data directory with another name.
+    Restore { path: PathBuf },
     /// Delete all containers, images, and data of Konex on this machine
     Reset {
         /// Confirm the deletion, which cannot be undone
@@ -175,6 +190,8 @@ enum CliError {
     Server(#[from] ServerError),
     #[error(transparent)]
     Client(#[from] ClientError),
+    #[error(transparent)]
+    Backup(#[from] BackupError),
 }
 
 #[derive(Serialize)]
@@ -229,6 +246,29 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             if !client::is_ok(&status) {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        Command::Backup { path } => {
+            let config = resolve(cli.overrides)?.effective;
+            let now = OffsetDateTime::now_utc();
+            if let Some(path) = backup::create(&config.data_dir, &path, now)? {
+                let text = format!("saved the state of the cluster in {}\n", path.display());
+                write_stdout(text.as_bytes())?;
+            }
+        }
+        Command::Restore { path } => {
+            let config = resolve(cli.overrides)?.effective;
+            let restored = backup::restore(&config.data_dir, &path, OffsetDateTime::now_utc())?;
+            let mut text = match restored.description {
+                Some(backup) => format!(
+                    "restored the state of {} from Konex {}\n",
+                    backup.created_at, backup.konex_version
+                ),
+                None => "restored the datastore; certificates and keys are unchanged\n".to_owned(),
+            };
+            for path in restored.previous {
+                let _ = writeln!(text, "the previous state is in {}", path.display());
+            }
+            write_stdout(text.as_bytes())?;
         }
         Command::Reset {
             yes,

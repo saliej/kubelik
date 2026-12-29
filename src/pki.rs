@@ -178,6 +178,35 @@ pub fn token_key(directory: &Path) -> Result<(PathBuf, String), PkiError> {
     Ok((path, key))
 }
 
+/// The certificates and keys in a directory.
+pub(crate) fn files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        // Others are leftovers of an interrupted change.
+        let is_own = path
+            .extension()
+            .is_some_and(|extension| extension == "crt" || extension == "key");
+        if is_own {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Check that a directory has a usable certificate authority. Everything else can be replaced.
+pub(crate) fn check(directory: &Path, now: OffsetDateTime) -> Result<(), PkiError> {
+    let (certificate_path, _) = paths(directory, "ca");
+    if !certificate_path.exists() {
+        return Err(invalid_ca(
+            &certificate_path,
+            "it does not exist".to_owned(),
+        ));
+    }
+    Ca::ensure(directory, now, &mut Vec::new()).map(drop)
+}
+
 struct Ca {
     certificate: String,
     not_after: OffsetDateTime,

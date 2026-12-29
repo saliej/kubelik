@@ -141,6 +141,8 @@ pub(super) struct Inner {
     revisions: watch::Sender<Revision>,
     /// Why the last change was not possible, unless it was the fault of the caller.
     write_error: Mutex<Option<String>>,
+    /// Whether SQLite found damage in the file.
+    damage: watch::Sender<bool>,
     /// Held for the lifetime of the store so that no other process opens it.
     _lock: File,
 }
@@ -177,6 +179,7 @@ impl Store {
                 changed: Condvar::new(),
                 revisions: watch::Sender::new(head),
                 write_error: Mutex::default(),
+                damage: watch::Sender::new(false),
                 _lock: lock,
             }),
             dry_run: false,
@@ -204,6 +207,21 @@ impl Store {
     /// Why the last change failed, for example because the disk is full.
     pub(crate) fn write_error(&self) -> Option<String> {
         guard(&self.inner.write_error).clone()
+    }
+
+    /// Becomes true when SQLite finds damage in the file. Only opening the datastore again can
+    /// help then.
+    pub(crate) fn damage(&self) -> watch::Receiver<bool> {
+        self.inner.damage.subscribe()
+    }
+
+    fn observe<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if let Err(StoreError::Sqlite(error)) = &result
+            && is_damage(error)
+        {
+            self.inner.damage.send_replace(true);
+        }
+        result
     }
 
     /// Latest committed revision. Zero means that nothing was ever written.
@@ -319,7 +337,7 @@ impl Store {
     }
 
     pub fn get(&self, key: &ResourceKey) -> Result<Option<Object>, StoreError> {
-        find(&self.connection(), key)
+        self.observe(find(&self.connection(), key))
     }
 
     pub fn list(&self, selector: &Selector) -> Result<ObjectList, StoreError> {
@@ -329,6 +347,15 @@ impl Store {
     /// List the objects that come after a namespace and a name, optionally as of an earlier
     /// revision.
     pub fn list_part(
+        &self,
+        selector: &Selector,
+        at: Option<Revision>,
+        after: (&str, &str),
+    ) -> Result<ObjectList, StoreError> {
+        self.observe(self.read_part(selector, at, after))
+    }
+
+    fn read_part(
         &self,
         selector: &Selector,
         at: Option<Revision>,
@@ -426,7 +453,7 @@ impl Store {
     ///
     /// Other callers can keep reading and writing meanwhile.
     pub fn snapshot(&self, destination: &Path) -> Result<Revision, StoreError> {
-        snapshot::create(&self.inner.path, destination)
+        self.observe(snapshot::create(&self.inner.path, destination))
     }
 
     pub(super) fn connection(&self) -> MutexGuard<'_, Connection> {
@@ -448,7 +475,7 @@ impl Store {
         &self,
         change: impl FnOnce(&Transaction<'_>, Revision) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let result = self.try_write(change);
+        let result = self.observe(self.try_write(change));
         let failure = match &result {
             Err(error @ (StoreError::Sqlite(_) | StoreError::Io { .. })) => Some(error.to_string()),
             _ => None,
@@ -775,14 +802,18 @@ fn check(connection: &Connection, path: &Path) -> Result<(), StoreError> {
     }
 }
 
+fn is_damage(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
 /// Report SQLite's corruption errors as [`StoreError::Corrupt`].
-fn corruption(error: StoreError, path: &Path) -> StoreError {
+pub(super) fn corruption(error: StoreError, path: &Path) -> StoreError {
     match &error {
         StoreError::Sqlite(source)
-            if matches!(
-                source.sqlite_error_code(),
-                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-            ) || matches!(source, rusqlite::Error::QueryReturnedNoRows) =>
+            if is_damage(source) || matches!(source, rusqlite::Error::QueryReturnedNoRows) =>
         {
             StoreError::Corrupt {
                 path: path.to_path_buf(),

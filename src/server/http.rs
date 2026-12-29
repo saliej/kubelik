@@ -22,7 +22,7 @@ use crate::auth::access::{Action, Authorizer, Target, impersonate};
 use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
 use crate::config::AddonsConfig;
-use crate::datastore::ResourceKey;
+use crate::datastore::{ResourceKey, Snapshots};
 use crate::telemetry::{RequestKind, Telemetry};
 use crate::usage::Meter;
 use crate::{KUBERNETES_VERSION, VERSION, architecture};
@@ -45,6 +45,9 @@ pub(super) struct AppState {
     pub(super) telemetry: Arc<Telemetry>,
     /// `None` if add-ons cannot run here.
     pub(super) addons: Option<AddonsConfig>,
+    pub(super) snapshots: Snapshots,
+    /// The time of the snapshot that replaced a damaged datastore at the start.
+    pub(super) recovered: Option<OffsetDateTime>,
 }
 
 pub(super) fn router(state: AppState) -> Router {

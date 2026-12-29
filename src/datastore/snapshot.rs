@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::store::{lock, verify, with_suffix};
+use super::store::{corruption, lock, verify, with_suffix};
 use super::{Revision, StoreError};
 use crate::files;
 
@@ -14,6 +14,21 @@ use crate::files;
 /// Clients may have seen revisions newer than the snapshot. Skipping far ahead prevents those
 /// revisions from being used again for different content.
 pub const RESTORE_REVISION_GAP: Revision = 1_000_000_000;
+/// How many replaced files stay. Without a limit, repeated damage would fill the disk.
+const KEEP_REPLACED: u32 = 3;
+
+/// Like [`super::Store::snapshot`], for a datastore that another process may have open.
+pub(crate) fn copy(source: &Path, destination: &Path) -> Result<Revision, StoreError> {
+    match lock(source) {
+        // Nobody else completes an interrupted restore now.
+        Ok(_lock) => {
+            finish_restore(source)?;
+            create(source, destination)
+        }
+        Err(StoreError::InUse(_)) => create(source, destination),
+        Err(error) => Err(error),
+    }
+}
 
 /// Write a verified copy of the datastore at `source` to `destination`.
 pub(super) fn create(source: &Path, destination: &Path) -> Result<Revision, StoreError> {
@@ -47,6 +62,11 @@ pub(super) fn create(source: &Path, destination: &Path) -> Result<Revision, Stor
 /// the restore, the datastore is either unchanged or the next open completes the restore.
 pub fn restore(snapshot: &Path, path: &Path) -> Result<Option<PathBuf>, StoreError> {
     let _lock = lock(path)?;
+    replace(snapshot, path)
+}
+
+/// Like [`restore`]. The caller must hold the lock.
+pub(crate) fn replace(snapshot: &Path, path: &Path) -> Result<Option<PathBuf>, StoreError> {
     finish_restore(path)?;
     verify_file(snapshot)?;
 
@@ -86,29 +106,81 @@ pub(super) fn finish_restore(path: &Path) -> Result<Option<PathBuf>, StoreError>
     remove_if_exists(&with_suffix(path, "-shm"))?;
     let moved = move_if_exists(path, &previous)?;
     rename(&pending, path)?;
+    remove_replaced(path)?;
     Ok(moved.then_some(previous))
+}
+
+/// Whether the datastore does not exist or has no content, and no restore is about to change that.
+pub(super) fn is_lost(path: &Path) -> Result<bool, StoreError> {
+    let pending = pending(path);
+    if pending.try_exists().map_err(StoreError::io(&pending))? {
+        return Ok(false);
+    }
+    match fs::metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        result => Ok(result.map_err(StoreError::io(path))?.len() == 0),
+    }
 }
 
 fn pending(path: &Path) -> PathBuf {
     with_suffix(path, ".restore")
 }
 
+/// Move a file or directory away from `path`. Returns its new location.
+pub(crate) fn set_aside(from: &Path, path: &Path) -> Result<PathBuf, StoreError> {
+    let name = unused_name(path)?;
+    rename(from, &name)?;
+    remove_replaced(path)?;
+    Ok(name)
+}
+
+/// The numbers of the replaced files that exist.
+fn replaced(path: &Path) -> Result<Vec<u32>, StoreError> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{}.replaced-", name.to_string_lossy());
+    let entries = fs::read_dir(parent).map_err(StoreError::io(parent))?;
+    let numbers = entries.filter_map(|entry| {
+        let entry = entry.ok()?.file_name();
+        entry.to_str()?.strip_prefix(&prefix)?.parse().ok()
+    });
+    Ok(numbers.collect())
+}
+
+fn numbered(path: &Path, number: u32) -> PathBuf {
+    with_suffix(path, &format!(".replaced-{number}"))
+}
+
+/// Higher numbers are always newer.
 fn unused_name(path: &Path) -> Result<PathBuf, StoreError> {
-    let mut number = 1;
-    loop {
-        let candidate = with_suffix(path, &format!(".replaced-{number}"));
-        if !candidate.try_exists().map_err(StoreError::io(&candidate))? {
-            return Ok(candidate);
+    let last = replaced(path)?.into_iter().max().unwrap_or(0);
+    Ok(numbered(path, last + 1))
+}
+
+/// Delete all but the newest replaced files.
+fn remove_replaced(path: &Path) -> Result<(), StoreError> {
+    let mut numbers = replaced(path)?;
+    numbers.sort_unstable();
+    let old = numbers.len().saturating_sub(KEEP_REPLACED as usize);
+    for number in &numbers[..old] {
+        let path = numbered(path, *number);
+        if path.is_dir() {
+            files::remove_tree(&path).map_err(StoreError::io(&path))?;
+        } else {
+            remove_if_exists(&with_suffix(&path, "-wal"))?;
+            remove_if_exists(&path)?;
         }
-        number += 1;
     }
+    Ok(())
 }
 
 /// Check a datastore file that no process is writing to.
-fn verify_file(path: &Path) -> Result<Revision, StoreError> {
+pub(crate) fn verify_file(path: &Path) -> Result<Revision, StoreError> {
     // Gives a clearer error than SQLite if the file is missing or unreadable.
     File::open(path).map_err(StoreError::io(path))?;
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| corruption(error.into(), path))?;
     verify(&connection, path)
 }
 
@@ -149,7 +221,7 @@ fn move_if_exists(from: &Path, to: &Path) -> Result<bool, StoreError> {
     Ok(true)
 }
 
-fn remove_if_exists(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_if_exists(path: &Path) -> Result<(), StoreError> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(StoreError::io(path)(error)),
         _ => Ok(()),

@@ -44,11 +44,12 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::api::{ApiError, Registry, is_dns_subdomain};
+use crate::api::document::{format_time, name as name_of, text};
+use crate::api::{ApiError, NODES, Registry, is_dns_subdomain};
 use crate::auth::tokens::KeyError;
 use crate::auth::{Authority, Issuer};
 use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode};
-use crate::datastore::{self, Store, StoreError};
+use crate::datastore::{self, Recovery, Selector, Snapshots, Store, StoreError};
 use crate::pki::{self, PkiError};
 use crate::telemetry::Telemetry;
 use crate::usage::Meter;
@@ -67,6 +68,8 @@ const BLOCKING_TIMEOUT: Duration = Duration::from_secs(5);
 const HALT_TIMEOUT: Duration = Duration::from_secs(75);
 /// Watch history is kept for one to two of these intervals.
 const COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
+/// How often the server checks whether it is time for a snapshot.
+const SNAPSHOT_CHECK: Duration = Duration::from_secs(60);
 
 /// Errors that prevent the server from starting.
 #[derive(Debug, Error)]
@@ -107,6 +110,8 @@ pub enum ServerError {
     Reset(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot set up TLS: {0}")]
     Tls(#[from] rustls::Error),
+    #[error("the datastore is damaged; the next start returns to the latest snapshot")]
+    Damaged,
 }
 
 /// Run the server until it receives SIGTERM or SIGINT.
@@ -114,7 +119,6 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     let telemetry = Arc::new(Telemetry::default());
     init_logging(config.log_level, config.log_format);
     check_user(config.mode)?;
-    let node_name = node_name()?;
 
     let data_dir = &config.data_dir;
     DirBuilder::new()
@@ -123,7 +127,12 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         .create(data_dir)
         .map_err(io_error(data_dir))?;
     // Opening the store takes a lock, so nothing below runs twice for the same directory.
-    let store = Store::open(&data_dir.join("konex.db"))?;
+    let snapshots = Snapshots::new(data_dir.join("snapshots"));
+    let (store, recovery) = datastore::open(&data_dir.join("konex.db"), &snapshots)?;
+    if let Some(recovery) = &recovery {
+        report_recovery(recovery);
+    }
+    let node_name = node_name(&store)?;
     let pki = pki::ensure(
         &data_dir.join("pki"),
         &node_name,
@@ -146,6 +155,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     let runtime = tokio::runtime::Runtime::new().map_err(ServerError::Runtime)?;
     let result = runtime.block_on(async {
         let mut signals = Signals::new().map_err(ServerError::Runtime)?;
+        let damage = store.damage();
         let listener = TcpListener::bind(address)
             .await
             .map_err(|source| ServerError::Listen { address, source })?;
@@ -161,6 +171,13 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         notify::send("READY=1");
 
         let cleaning = tokio::spawn(clean_regularly(registry.clone()));
+        let saving = tokio::spawn(save_regularly(
+            store,
+            snapshots.clone(),
+            Duration::from_mins(config.datastore.snapshot_interval_minutes.into()),
+            config.datastore.snapshot_retention as usize,
+            telemetry.clone(),
+        ));
         let stopping = watch_channel::Sender::new(false);
         let meter = Arc::new(Meter::default());
         let settings = agent_settings(config, node_name, meter.clone(), telemetry.clone());
@@ -207,9 +224,21 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             meter,
             telemetry,
             addons,
+            snapshots,
+            recovered: recovery.map(|recovery| recovery.snapshot.time),
         });
-        serve(listeners, tls, router, &mut signals, &stopping, halt).await;
+        let is_damaged = serve(
+            listeners,
+            tls,
+            router,
+            &mut signals,
+            damage,
+            &stopping,
+            halt,
+        )
+        .await;
         cleaning.abort();
+        saving.abort();
         controllers.abort();
         if let Some(agent) = agent
             && timeout(AGENT_TIMEOUT, agent).await.is_err()
@@ -217,6 +246,9 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             warn!("the agent does not stop");
         }
         info!("stopped");
+        if is_damaged {
+            return Err(ServerError::Damaged);
+        }
         Ok(())
     });
     // Work on the files of a volume can take much longer. The next start repeats it.
@@ -249,8 +281,19 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
     } else if data_dir.join("agent").exists() {
         return Err(ServerError::Reset("containers cannot be removed".into()));
     }
-    let pki = data_dir.join("pki");
-    files::remove_tree(&pki).map_err(io_error(&pki))?;
+    let entries = fs::read_dir(data_dir).map_err(io_error(data_dir))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        if ["pki", "restore.partial", "snapshots"].contains(&&*name)
+            || name.starts_with("pki.replaced-")
+        {
+            files::remove_tree(&path).map_err(io_error(&path))?;
+        } else if name.starts_with("konex.db.") && name != "konex.db.lock" {
+            fs::remove_file(&path).map_err(io_error(&path))?;
+        }
+    }
     // The lock comes last, so that an interrupted reset can be repeated.
     for name in [
         "admin.kubeconfig",
@@ -334,18 +377,30 @@ impl Listeners {
     }
 }
 
-/// Accept connections until a signal arrives, then let open requests finish.
+/// Accept connections until a signal arrives, then let open requests finish. Returns whether
+/// damage in the datastore was the reason to stop.
 async fn serve(
     mut listeners: Listeners,
     tls: TlsAcceptor,
     router: Router,
     signals: &mut Signals,
+    mut damage: watch_channel::Receiver<bool>,
     stopping: &watch_channel::Sender<bool>,
     halt: oneshot::Sender<agent::HaltRequest>,
-) {
+) -> bool {
     let connections = GracefulShutdown::new();
-    accept(&mut listeners, &tls, &router, &connections, signals.next()).await;
-    if is_system_stopping().await {
+    let mut is_damaged = false;
+    let end = async {
+        tokio::select! {
+            () = signals.next() => {}
+            Ok(_) = damage.wait_for(|damage| *damage) => {
+                error!("the datastore is damaged; stopping");
+                is_damaged = true;
+            }
+        }
+    };
+    accept(&mut listeners, &tls, &router, &connections, end).await;
+    if !is_damaged && is_system_stopping().await {
         info!("the system shuts down; stopping all pods");
         let (done, answer) = oneshot::channel();
         // Fails if there is no agent. Then nobody answers either.
@@ -371,6 +426,7 @@ async fn serve(
         () = sleep(SHUTDOWN_TIMEOUT) => warn!("closing connections with unfinished requests"),
         () = signals.next() => warn!("stopping immediately"),
     }
+    is_damaged
 }
 
 /// Whether systemd stops this service because the machine shuts down or the user session ends. In
@@ -479,6 +535,57 @@ async fn clean_regularly(registry: Arc<Registry>) {
     }
 }
 
+/// Make snapshots, and report whether that works.
+async fn save_regularly(
+    store: Store,
+    snapshots: Snapshots,
+    pause: Duration,
+    keep: usize,
+    telemetry: Arc<Telemetry>,
+) {
+    loop {
+        sleep(SNAPSHOT_CHECK).await;
+        let (store, snapshots) = (store.clone(), snapshots.clone());
+        let work = move || {
+            let now = OffsetDateTime::now_utc();
+            let last = snapshots.list()?.into_iter().next();
+            // The clock could have been wrong when the last one was made.
+            let is_recent = last.is_some_and(|last| (last.time..last.time + pause).contains(&now));
+            if !is_recent {
+                snapshots.create(&store, now, keep)?;
+                debug!("made a snapshot of the datastore");
+            }
+            Ok::<_, StoreError>(())
+        };
+        let result = match tokio::task::spawn_blocking(work).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(message) = &result {
+            let message = format!("cannot make a snapshot of the datastore: {message}");
+            // The same problem every minute says nothing new.
+            if telemetry.state(status::SNAPSHOTS) != Some(result.clone()) {
+                error!("{message}");
+            }
+        }
+        telemetry.report(status::SNAPSHOTS, result);
+    }
+}
+
+fn report_recovery(recovery: &Recovery) {
+    for (path, reason) in &recovery.unusable {
+        warn!("cannot use the snapshot {}: {reason}", path.display());
+    }
+    warn!(
+        "{}; the server continues with the snapshot of {}, and later changes are lost",
+        recovery.damage,
+        format_time(recovery.snapshot.time)
+    );
+    if let Some(previous) = &recovery.previous {
+        warn!("the damaged files are now {}", previous.display());
+    }
+}
+
 struct Signals {
     terminate: Signal,
     interrupt: Signal,
@@ -537,13 +644,27 @@ fn check_user(mode: Mode) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// The host name in lower case, which must be a valid Kubernetes object name.
-fn node_name() -> Result<String, ServerError> {
+/// The name of the node in the datastore. A new node gets the host name in lower case, which must be
+/// a valid Kubernetes object name.
+///
+/// Pods and volumes belong to the name. It therefore stays when the host gets another name, or when
+/// a backup continues on another machine.
+fn node_name(store: &Store) -> Result<String, ServerError> {
     let path = Path::new("/proc/sys/kernel/hostname");
     let name = fs::read_to_string(path)
         .map_err(io_error(path))?
         .trim()
         .to_ascii_lowercase();
+    let nodes = store.list(&Selector::new("", NODES.plural, None))?.items;
+    let mut own = nodes.iter().map(|node| &node.value).filter(|node| {
+        // Tests can create other nodes.
+        text(node, &["status", "nodeInfo", "kubeletVersion"]).contains("+konex-")
+    });
+    if !own.clone().any(|node| name_of(node) == name)
+        && let Some(node) = own.next()
+    {
+        return Ok(name_of(node).to_owned());
+    }
     if is_dns_subdomain(&name) {
         Ok(name)
     } else {
