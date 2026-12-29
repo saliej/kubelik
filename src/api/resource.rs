@@ -31,8 +31,8 @@ use super::{
     priority, quota, rbac, runtime_class, service, storage, workload,
 };
 
-/// The only version of all groups so far.
-pub const API_VERSION: &str = "v1";
+/// The group with the usage of nodes and Pods, which are measured and not stored.
+pub const USAGE_GROUP: &str = "metrics.k8s.io";
 
 /// How one resource type behaves. Everything else is the same for all types.
 pub struct Resource {
@@ -812,7 +812,7 @@ impl Resource {
         let mut groups: Vec<_> = RESOURCES
             .iter()
             .map(|resource| resource.group)
-            .chain([NEW_EVENTS.group])
+            .chain([NEW_EVENTS.group, USAGE_GROUP])
             .chain(REVIEWS.iter().map(|review| review.group))
             .filter(|group| !group.is_empty())
             .collect();
@@ -821,12 +821,21 @@ impl Resource {
         groups
     }
 
+    /// The version of a group. All groups have exactly one.
+    pub fn version(group: &str) -> &'static str {
+        match group {
+            USAGE_GROUP => "v1beta1",
+            _ => "v1",
+        }
+    }
+
     /// The value of `apiVersion` for objects in a group.
     pub fn group_version(group: &str) -> String {
+        let version = Self::version(group);
         if group.is_empty() {
-            API_VERSION.to_owned()
+            version.to_owned()
         } else {
-            format!("{group}/{API_VERSION}")
+            format!("{group}/{version}")
         }
     }
 

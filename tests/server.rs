@@ -390,17 +390,37 @@ fn discovery_lists_the_resources() {
     assert_eq!(pod["x-kubernetes-group-version-kind"][0]["kind"], "Pod");
     let groups = get("/apis")["groups"].clone();
     assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
-    assert_eq!(groups[1]["name"], "authentication.k8s.io");
-    assert_eq!(groups[2]["name"], "authorization.k8s.io");
-    assert_eq!(groups[3]["name"], "batch");
-    assert_eq!(groups[4]["name"], "coordination.k8s.io");
-    assert_eq!(groups[5]["name"], "discovery.k8s.io");
-    assert_eq!(groups[6]["name"], "events.k8s.io");
-    assert_eq!(groups[7]["name"], "networking.k8s.io");
-    assert_eq!(groups[8]["name"], "node.k8s.io");
-    assert_eq!(groups[9]["name"], "policy");
-    assert_eq!(groups[10]["name"], "rbac.authorization.k8s.io");
-    assert_eq!(groups[11]["name"], "scheduling.k8s.io");
+    let names = groups.as_array().expect("groups").iter();
+    let names: Vec<_> = names.map(|group| group["name"].as_str()).collect();
+    let names: Vec<_> = names.into_iter().flatten().collect();
+    assert_eq!(
+        names,
+        [
+            "apps",
+            "authentication.k8s.io",
+            "authorization.k8s.io",
+            "batch",
+            "coordination.k8s.io",
+            "discovery.k8s.io",
+            "events.k8s.io",
+            "metrics.k8s.io",
+            "networking.k8s.io",
+            "node.k8s.io",
+            "policy",
+            "rbac.authorization.k8s.io",
+            "scheduling.k8s.io",
+            "storage.k8s.io",
+        ]
+    );
+    let usage = "/apis/metrics.k8s.io/v1beta1";
+    assert_eq!(get(usage)["resources"][1]["kind"], "PodMetrics");
+    // This server runs no Pods, so that there is nothing to measure.
+    let path = format!("{usage}/namespaces/default/pods");
+    let pods = get(&path);
+    assert_eq!(pods["kind"], "PodMetricsList");
+    assert_eq!(pods["items"], json!([]));
+    let unknown = format!("{usage}/nodes/other");
+    assert_eq!(server.get(Some("admin"), &unknown).status, 404);
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],
@@ -411,6 +431,8 @@ fn discovery_lists_the_resources() {
         "/apis/other",
         "/apis/other/v1",
         "/apis/apps/v2",
+        "/apis/apps/v2/namespaces/default/deployments",
+        "/apis/metrics.k8s.io/v1",
         "/openapi/v3/apis/other/v1",
     ] {
         assert_eq!(server.get(Some("admin"), path).status, 404, "{path}");

@@ -17,6 +17,7 @@ mod spec;
 mod state;
 mod storage;
 mod sub_path;
+mod usage;
 mod volumes;
 mod worker;
 
@@ -42,6 +43,7 @@ use crate::api::{
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
 use crate::datastore::{Revision, StoreError};
+use crate::usage::Meter;
 pub use access::{Access, Session, Streams};
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
@@ -80,6 +82,8 @@ pub struct Settings {
     pub payload: Payload<'static>,
     /// Run containers in namespaces of a regular user.
     pub rootless: bool,
+    /// Receives how much the containers use.
+    pub meter: Arc<Meter>,
 }
 
 /// What all workers share.
@@ -281,7 +285,11 @@ async fn work(
     // Dropping the set ends the tasks.
     let mut tasks = JoinSet::new();
     tasks.spawn(node::keep_alive(registry, client.clone(), name.clone()));
-    tasks.spawn(forward_events(client, events));
+    tasks.spawn(forward_events(client.clone(), events));
+    {
+        let meter = settings.meter.clone();
+        tasks.spawn(async move { match usage::measure(client, meter).await {} });
+    }
     {
         let (node, name) = (node.clone(), name.clone());
         tasks.spawn(async move {

@@ -16,9 +16,9 @@ use axum::response::{IntoResponse, Response};
 use prost::Message;
 use serde_json::{Map, Value, json};
 
-use super::http::check_group;
+use super::http::check_version;
 use crate::VERSION;
-use crate::api::{API_VERSION, ApiError, Resource, Review};
+use crate::api::{ApiError, Resource, Review};
 
 const V2_PROTOBUF: &str = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
 const TYPE_EXTENSION: &str = "x-kubernetes-group-version-kind";
@@ -90,8 +90,9 @@ pub(super) async fn v2(headers: HeaderMap) -> Response {
     let types = iter::once("").chain(groups).flat_map(|group| {
         Resource::in_group(group).map(move |resource| {
             let package = if group.is_empty() { "core" } else { group };
-            let name = format!("io.k8s.{package}.{API_VERSION}.{}", resource.kind);
-            let identity = json!([{"group": group, "version": API_VERSION, "kind": resource.kind}]);
+            let version = Resource::version(group);
+            let name = format!("io.k8s.{package}.{version}.{}", resource.kind);
+            let identity = json!([{"group": group, "version": version, "kind": resource.kind}]);
             (name, identity)
         })
     });
@@ -146,8 +147,8 @@ pub(super) async fn index() -> Json<Value> {
     let groups = Resource::groups();
     let groups = groups
         .iter()
-        .map(|group| format!("apis/{group}/{API_VERSION}"));
-    for path in iter::once(format!("api/{API_VERSION}")).chain(groups) {
+        .map(|group| format!("apis/{}", Resource::group_version(group)));
+    for path in iter::once("api/v1".to_owned()).chain(groups) {
         let url = json!({"serverRelativeURL": format!("/openapi/v3/{path}")});
         paths.insert(path, url);
     }
@@ -158,17 +159,18 @@ pub(super) async fn core() -> Json<Value> {
     Json(document(""))
 }
 
-pub(super) async fn group(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
-    check_group(&group)?;
+pub(super) async fn group(Path(path): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
+    let (group, version) = path;
+    check_version(&group, &version)?;
     Ok(Json(document(&group)))
 }
 
 fn document(group: &str) -> Value {
     let mut paths = Map::new();
     let root = if group.is_empty() {
-        format!("/api/{API_VERSION}")
+        "/api/v1".to_owned()
     } else {
-        format!("/apis/{group}/{API_VERSION}")
+        format!("/apis/{}", Resource::group_version(group))
     };
     for resource in Resource::in_group(group) {
         let prefix = if resource.namespaced {
@@ -233,7 +235,7 @@ fn operation(group: &str, kind: &str, action: &str) -> Value {
         "x-kubernetes-action": action,
         TYPE_EXTENSION: {
             "group": group,
-            "version": API_VERSION,
+            "version": Resource::version(group),
             "kind": kind,
         },
         "parameters": [{

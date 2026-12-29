@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
+use super::resource::USAGE_GROUP;
 
 pub(crate) const GROUP: &str = "rbac.authorization.k8s.io";
 /// Marks objects that get missing entries back when the server starts.
@@ -300,6 +301,7 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             &["poddisruptionbudgets", "poddisruptionbudgets/status"],
             &READ
         ),
+        rule(USAGE_GROUP, &["nodes", "pods"], &READ),
     ]);
     let edit = json!([
         rule("", &secrets, &READ),

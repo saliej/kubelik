@@ -15,6 +15,7 @@ pub(super) mod v1 {
 }
 
 use super::access::Streams;
+use crate::usage::{ContainerCounter, Counter};
 use v1::image_service_client::ImageServiceClient;
 use v1::runtime_service_client::RuntimeServiceClient;
 
@@ -149,6 +150,28 @@ impl Client {
             sandboxes,
             containers,
         })
+    }
+
+    /// What all running containers have used so far.
+    pub(super) async fn container_usage(&self) -> Result<Vec<ContainerCounter>, Status> {
+        let request = with_timeout(v1::ListContainerStatsRequest::default());
+        let response = self.runtime.clone().list_container_stats(request).await?;
+        let counters = response.into_inner().stats.into_iter().filter_map(|stats| {
+            let mut attributes = stats.attributes?;
+            // The runtime also lists containers that do not run, without numbers.
+            let (cpu, memory) = (stats.cpu?, stats.memory?);
+            Some(ContainerCounter {
+                id: attributes.id,
+                pod: attributes.labels.remove(POD_UID)?,
+                name: attributes.labels.remove(CONTAINER_NAME)?,
+                counter: Counter {
+                    time: cpu.timestamp,
+                    cpu: cpu.usage_core_nano_seconds?.value,
+                    memory: memory.working_set_bytes?.value,
+                },
+            })
+        });
+        Ok(counters.collect())
     }
 
     /// The status of a container. `None` if it does not exist anymore.

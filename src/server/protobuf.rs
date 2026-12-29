@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::api::document::precise_timestamp;
-use crate::api::{API_VERSION, ApiError};
+use crate::api::{ApiError, Resource};
 
 pub(super) const MEDIA_TYPE: &str = "application/vnd.kubernetes.protobuf";
 /// Every body starts with these bytes.
@@ -199,7 +199,7 @@ fn message_name(api_version: &str, kind: &str) -> Result<String, String> {
         package => package,
     };
     let name = format!("{package}.{kind}");
-    if version != API_VERSION || !SCHEMA.contains_key(name.as_str()) {
+    if version != Resource::version(group) || !SCHEMA.contains_key(name.as_str()) {
         return Err(format!("the type {kind:?} in {api_version:?} is unknown"));
     }
     Ok(name)

@@ -10,6 +10,7 @@ mod resources;
 mod reviews;
 mod streams;
 mod tls;
+mod usage;
 mod watch;
 mod websocket;
 
@@ -45,6 +46,7 @@ use crate::auth::{Authority, Issuer};
 use crate::config::{EffectiveConfig, LogLevel, Mode};
 use crate::datastore::{self, Store, StoreError};
 use crate::pki::{self, PkiError};
+use crate::usage::Meter;
 use crate::{agent, controllers, files, kubeconfig};
 
 /// How long a client may take for the TLS handshake or to send request headers.
@@ -153,7 +155,8 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
 
         let cleaning = tokio::spawn(clean_regularly(registry.clone()));
         let stopping = watch_channel::Sender::new(false);
-        let settings = agent_settings(config, node_name);
+        let meter = Arc::new(Meter::default());
+        let settings = agent_settings(config, node_name, meter.clone());
         let controllers = tokio::spawn(controllers::run(
             registry.clone(),
             controllers::Settings {
@@ -190,6 +193,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             authorizer: Arc::default(),
             stopping: stopping.subscribe(),
             access,
+            meter,
         });
         serve(listeners, tls, router, &mut signals, &stopping, halt).await;
         cleaning.abort();
@@ -224,7 +228,7 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
     }
     // The server must not run in the meantime.
     let lock = datastore::lock(&database)?;
-    if let Some(settings) = agent_settings(config, String::new()) {
+    if let Some(settings) = agent_settings(config, String::new(), Arc::default()) {
         tokio::runtime::Runtime::new()
             .map_err(ServerError::Runtime)?
             .block_on(agent::reset(&settings, delete_volumes))
@@ -261,7 +265,11 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
 }
 
 /// Decide whether this server can run Pods.
-fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::Settings> {
+fn agent_settings(
+    config: &EffectiveConfig,
+    node_name: String,
+    meter: Arc<Meter>,
+) -> Option<agent::Settings> {
     let Some(payload) = agent::payload::embedded() else {
         warn!("pods do not run: this build does not contain a container runtime");
         return None;
@@ -280,6 +288,7 @@ fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::
         state_dir,
         payload,
         rootless,
+        meter,
     })
 }
 

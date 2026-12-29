@@ -40,6 +40,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - ResourceQuotas and LimitRanges (ADR 0025).
 - Networking (ADR 0027), cluster DNS (ADR 0028), Ingresses (ADR 0029), and NetworkPolicies (ADR 0030).
 - PersistentVolumes, and a provisioner for local directories (ADR 0031, [storage](storage.md)).
+- Usage of nodes and Pods for `kubectl top` (ADR 0032).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, Helm, metrics, security, and lifecycle commands.
@@ -150,7 +151,7 @@ justify it.
 | ServiceLB | Build | Bind LoadBalancer IPs on the host (LAN/loopback). |
 | Storage | Local-path provisioner | Default StorageClass, PV/PVC lifecycle, reclaim policies; document node-local backup limits. |
 | Helm/add-ons | Build controller + embedded charts | Helm rendering via bundled Helm CLI if a native renderer is not viable (ADR in Phase 5); managed labels, ownership visibility, drift reporting. |
-| Metrics | metrics-server managed add-on | `kubectl top` and basic HPA. |
+| Metrics | Build (ADR 0032), instead of the metrics-server | `kubectl top` and basic HPA. |
 | Observability surface | Build | `/healthz`, `/readyz`, `/metrics`, structured logs, event aggregation, debug bundle. |
 | Security | Build/integrate | Bootstrap CA, certificate auto-renewal, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
 | CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `reset`. Planned: `status`, `doctor`, `backup`, `restore`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
@@ -258,7 +259,8 @@ disk-usage accounting is visible in status. All of this is met.
 ### Phase 5 — Add-ons, Helm, metrics
 
 - Embedded add-on charts; Helm controller; managed labels, ownership visibility, drift reporting.
-- metrics-server and `kubectl top`; basic HPA.
+- Done: `kubectl top`, without the metrics-server (ADR 0032).
+- Basic HPA.
 - `knx status` with component and add-on health; `/metrics`, event aggregation, structured logs.
 - Report on whether Helm rendering stays a bundled CLI or moves to a Rust implementation.
 

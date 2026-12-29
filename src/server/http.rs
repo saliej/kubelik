@@ -16,11 +16,12 @@ use tracing::debug;
 
 use super::{openapi, resources};
 use crate::agent::Access;
-use crate::api::{API_VERSION, ApiError, Registry, Resource, Review};
+use crate::api::{ApiError, Registry, Resource, Review, USAGE_GROUP};
 use crate::auth::access::{Action, Authorizer, impersonate};
 use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
 use crate::datastore::ResourceKey;
+use crate::usage::Meter;
 use crate::{KUBERNETES_VERSION, VERSION, architecture};
 
 /// Paths that clients can use without credentials.
@@ -37,6 +38,7 @@ pub(super) struct AppState {
     pub(super) stopping: watch::Receiver<bool>,
     /// Missing if this server does not run Pods.
     pub(super) access: Option<Access>,
+    pub(super) meter: Arc<Meter>,
 }
 
 pub(super) fn router(state: AppState) -> Router {
@@ -52,12 +54,12 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/api/v1/{*path}", any(resources::handle))
         .route("/apis", get(groups))
         .route("/apis/{group}", get(one_group))
-        .route("/apis/{group}/v1", get(group_resources))
-        .route("/apis/{group}/v1/{*path}", any(resources::handle))
+        .route("/apis/{group}/{version}", get(group_resources))
+        .route("/apis/{group}/{version}/{*path}", any(resources::handle))
         .route("/openapi/v2", get(openapi::v2))
         .route("/openapi/v3", get(openapi::index))
         .route("/openapi/v3/api/v1", get(openapi::core))
-        .route("/openapi/v3/apis/{group}/v1", get(openapi::group))
+        .route("/openapi/v3/apis/{group}/{version}", get(openapi::group))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -250,8 +252,9 @@ async fn core_resources() -> Json<Value> {
     Json(resource_list(""))
 }
 
-async fn group_resources(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
-    check_group(&group)?;
+async fn group_resources(Path(path): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
+    let (group, version) = path;
+    check_version(&group, &version)?;
     Ok(Json(resource_list(&group)))
 }
 
@@ -259,6 +262,7 @@ fn resource_list(group: &str) -> Value {
     let resources: Vec<_> = Resource::in_group(group)
         .flat_map(Resource::discovery)
         .chain(Review::in_group(group).map(Review::discovery))
+        .chain(measured(group))
         .collect();
     json!({
         "kind": "APIResourceList",
@@ -267,8 +271,37 @@ fn resource_list(group: &str) -> Value {
     })
 }
 
+/// Entries for what is measured instead of stored.
+fn measured(group: &str) -> impl Iterator<Item = Value> {
+    let is_measured = group == USAGE_GROUP;
+    let types = [
+        ("nodes", "NodeMetrics", false),
+        ("pods", "PodMetrics", true),
+    ];
+    let types = types.into_iter().filter(move |_| is_measured);
+    types.map(|(name, kind, namespaced)| {
+        json!({
+            "name": name,
+            "singularName": "",
+            "namespaced": namespaced,
+            "kind": kind,
+            "verbs": ["get", "list"],
+        })
+    })
+}
+
+/// Fail if the group does not exist in this version.
+pub(super) fn check_version(group: &str, version: &str) -> Result<(), ApiError> {
+    check_group(group)?;
+    if version == Resource::version(group) {
+        Ok(())
+    } else {
+        Err(ApiError::unknown_path())
+    }
+}
+
 /// Fail if the group does not exist. The core group is not found by its empty name.
-pub(super) fn check_group(group: &str) -> Result<(), ApiError> {
+fn check_group(group: &str) -> Result<(), ApiError> {
     if Resource::groups().contains(&group) {
         Ok(())
     } else {
@@ -296,7 +329,7 @@ async fn one_group(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
 fn describe_group(group: &str) -> Value {
     let version = json!({
         "groupVersion": Resource::group_version(group),
-        "version": API_VERSION,
+        "version": Resource::version(group),
     });
     json!({
         "name": group,

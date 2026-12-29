@@ -14,10 +14,10 @@ use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{protobuf, proxy, reviews, streams, watch};
+use super::{protobuf, proxy, reviews, streams, usage, watch};
 use crate::api::{
-    API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
-    Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Propagation,
+    Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -50,6 +50,9 @@ pub(super) async fn handle(
 ) -> Result<Response, ApiError> {
     if let Some((review, namespace)) = reviews::find(request.uri().path()) {
         return reviews::respond(state, review, namespace, request).await;
+    }
+    if let Some(question) = usage::find(request.uri().path()) {
+        return usage::respond(state, question, request).await;
     }
     // These need the connection itself.
     if let Some(Target {
@@ -87,6 +90,9 @@ pub(super) fn action(method: &Method, uri: &Uri) -> Action {
                 name: String::new(),
             },
         };
+    }
+    if let Some(question) = usage::find(path) {
+        return question.action(method);
     }
     let Some(target) = parse_path(path) else {
         let target = auth::Target::Path(path.to_owned());
@@ -386,7 +392,7 @@ fn parse_path(path: &str) -> Option<Target> {
         [
             "",
             "api",
-            API_VERSION,
+            "v1",
             "namespaces",
             _,
             "pods" | "services",
@@ -401,9 +407,13 @@ fn parse_path(path: &str) -> Option<Target> {
     };
     let segments: Vec<_> = path.strip_prefix('/')?.split('/').collect();
     let (group, segments) = match segments.as_slice() {
-        ["api", API_VERSION, rest @ ..] => ("", rest),
+        ["api", "v1", rest @ ..] => ("", rest),
         // The core group has no path of this form.
-        ["apis", group, API_VERSION, rest @ ..] if !group.is_empty() => (*group, rest),
+        ["apis", group, version, rest @ ..]
+            if !group.is_empty() && *version == Resource::version(group) =>
+        {
+            (*group, rest)
+        }
         _ => return None,
     };
     if segments.iter().any(|segment| segment.is_empty()) {
