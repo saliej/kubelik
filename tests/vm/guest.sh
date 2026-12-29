@@ -601,6 +601,70 @@ MANIFEST
         admin delete pod/high priorityclass/low priorityclass/high --timeout 30s
 }
 
+# recording_pods_run DIRECTORY: start pods, one of which records there how its container ends.
+recording_pods_run() {
+    admin wait --for=condition=Ready node --all --timeout 60s || return 1
+    admin apply -f - <<MANIFEST || return 1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: steady
+spec:
+  volumes:
+    - name: out
+      hostPath:
+        path: $1
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command:
+        - sh
+        - -c
+        - |
+          trap 'sleep 1; echo end >>/out/log; exit 0' TERM
+          echo start >>/out/log
+          while :; do sleep 0.1; done
+      volumeMounts:
+        - name: out
+          mountPath: /out
+      lifecycle:
+        preStop:
+          exec:
+            command: [sh, -c, echo hook >>/out/log]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: once
+spec:
+  restartPolicy: Never
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 0.1; done"]
+MANIFEST
+    admin wait --for=condition=Ready pod/steady pod/once --timeout 30s
+}
+
+# recorded_pods_return DIRECTORY: check how the pods ended, and that the right one runs again.
+recorded_pods_return() {
+    local log
+    for _ in $(seq 300); do
+        log=$(paste -s -d ' ' "$1/log")
+        [ "$log" = "start hook end start" ] && break
+        sleep 0.1
+    done
+    echo "log: $log"
+    admin get pods --output wide
+    [ "$log" = "start hook end start" ] &&
+        admin wait --for=condition=Ready pod/steady --timeout 30s &&
+        [ "$(admin get pod once --output 'jsonpath={.status.phase} {.status.reason}')" = \
+            "Failed Terminated" ] && return
+    admin get pods --output yaml
+    journalctl --no-pager -o short-monotonic | grep -i 'knx\|konex\|kubepods' | tail -n 40
+    return 1
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -669,6 +733,7 @@ host_is_clean() {
         find /var/lib/konex /var/lib/cni /run/konex /run/containerd /run/user/*/konex \
             /usr/local/bin/knx /home/tester/.local /etc/systemd/system/konex.service \
             "$units/konex.service" /run/netns -maxdepth 2 2>/dev/null
+        find /etc/systemd/system -name 'kubepods*'
         find /sys/fs/cgroup -name '*kubepods*' -o -name '*konex*'
         diff <(echo "$interfaces") <(ls /sys/class/net)
         "$nft" list tables
@@ -678,6 +743,22 @@ host_is_clean() {
 }
 
 port_is_closed() { ! (exec 3<>/dev/tcp/127.0.0.1/6443) 2>/dev/null; }
+
+# finish: report the result and end the test.
+finish() {
+    if [ "$failures" -eq 0 ]; then
+        echo "RESULT: pass"
+    else
+        echo "RESULT: $failures failed"
+    fi
+    exit
+}
+
+if [ "${1:-}" = after-reboot ]; then
+    failures=$(cat /root/failures)
+    check "pods end in order when the machine shuts down, and return" recorded_pods_return /root/out
+    finish
+fi
 
 mkdir /tmp/knx
 tar -xzf "$seed/knx.tar.gz" -C /tmp/knx --strip-components 1
@@ -816,7 +897,12 @@ check "a rootless pod still answers at its host port" host_port_answers
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
 check "deleted rootless pods leave nothing behind" nothing_remains
-check "rootless pods run again" pods_run
+as_tester mkdir /home/tester/out
+check "rootless pods can record their end" recording_pods_run /home/tester/out
+check "the user session ends and starts" systemctl restart "user@$(id -u tester).service"
+check "rootless pods end in order with the session, and return" \
+    recorded_pods_return /home/tester/out
+rm -r /home/tester/out
 check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes
 as_tester rm -r "$data_dir"
 as_tester rmdir /home/tester/.local/share /home/tester/.local/bin /home/tester/.local
@@ -826,8 +912,32 @@ if [ "$failures" -gt 0 ]; then
     ls -la "$data_dir/agent"
 fi
 
-if [ "$failures" -eq 0 ]; then
-    echo "RESULT: pass"
-else
-    echo "RESULT: $failures failed"
-fi
+echo "# reboot"
+data_dir=/var/lib/konex
+install -d -m 0700 "$data_dir" "$data_dir/images"
+cp "$seed/busybox.tar" "$data_dir/images/"
+mkdir /root/out
+check "installation as root again" /tmp/knx/install.sh
+check "pods can record their end" recording_pods_run /root/out
+echo "$failures" >/root/failures
+cp "$0" /root/guest.sh
+cat >/etc/systemd/system/konex-test.service <<'UNIT'
+[Unit]
+After=konex.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/guest.sh after-reboot
+StandardOutput=file:/dev/ttyS1
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl --quiet enable konex-test.service
+# The commands for the first boot must not run again.
+touch /etc/cloud/cloud-init.disabled
+systemctl reboot
+sleep infinity

@@ -978,6 +978,32 @@ impl Worker {
         }
     }
 
+    /// Stop the containers because the machine shuts down. Their Pod gets at most `limit` seconds.
+    pub(super) async fn halt(&self, pod: &Value, limit: i64) -> Result<(), Error> {
+        let observed = self.node.client.observe(&self.identity.uid).await?;
+        let mut containers = observed.containers.iter();
+        if !containers.any(|container| container.status.state() == ContainerState::ContainerRunning)
+        {
+            return self.stop(None).await;
+        }
+        let message = "Stopping containers because the node shuts down".to_owned();
+        self.event(pod, EventKind::Normal, "Killing", message).await;
+        let grace = grace_period(pod).min(limit);
+        self.stop_containers(Some(pod), grace).await?;
+        self.stop(None).await?;
+        // These start again after the boot. The others must not count as successful only because
+        // their containers ended cleanly.
+        let starts_again = at(pod, &["spec", "restartPolicy"]) == "Always";
+        let end = (!starts_again && !is_deleting(pod)).then(|| {
+            json!({
+                "phase": "Failed",
+                "reason": "Terminated",
+                "message": "Pod was terminated in response to imminent node shutdown.",
+            })
+        });
+        self.report_with(pod, end.as_ref()).await
+    }
+
     async fn wait_for_shorter(&self, pod: &Value) {
         let path = ["metadata", "deletionTimestamp"];
         loop {

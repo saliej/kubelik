@@ -5,6 +5,9 @@
 | `packaging/systemd/system/konex.service` | rootful | `/etc/systemd/system/konex.service` | `/etc/konex/config.json`, which must exist |
 | `packaging/systemd/user/konex.service` | rootless | `~/.config/systemd/user/konex.service` | Normal [discovery](configuration.md#discovery) |
 
+A system installation also needs `packaging/systemd/system/kubepods.conf` as `konex.conf` in the
+directories `kubepods.slice.d` and `kubepods-.slice.d` in `/etc/systemd/system`.
+
 [`install.sh`](installation.md) installs these units and adapts the path of the program. Both units:
 
 - set `KNX_MODE`, which overrides `mode` in the configuration file, so the mode always matches
@@ -12,8 +15,10 @@
 - count as started once the API is ready (`Type=notify`);
 - run `knx config validate` first, so an invalid configuration stops the start with a clear
   message in the journal;
-- restart on failure, up to five times in five minutes; and
-- keep containers running when they stop or restart. The next start takes them over.
+- restart on failure, up to five times in five minutes;
+- keep containers running when they stop or restart. The next start takes them over; and
+- stop all Pods in order when the machine shuts down or the user session ends, see
+  [ADR 0023](decisions/0023-node-shutdown.md).
 
 To stop containers as well, delete their Pods first. Containers of the user service are in the unit
 `konex-pods.scope`, which can be stopped with `systemctl --user stop konex-pods.scope`.

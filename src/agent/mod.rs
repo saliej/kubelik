@@ -22,12 +22,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc, watch};
+use futures_util::future::join_all;
+use serde_json::Value;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
-use crate::api::document::text;
+use crate::api::document::{self, at, text};
 use crate::api::{ApiError, CONFIG_MAPS, Filter, PODS, Registry, SECRETS, Scope};
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
@@ -42,6 +44,14 @@ pub use reset::reset;
 use worker::{Identity, Worker};
 
 const RETRY: Duration = Duration::from_secs(5);
+/// How many seconds Pods get to stop when the machine shuts down, and then those that are critical
+/// for the system. systemd waits longer than both together.
+const HALT_LIMITS: [(bool, i64); 2] = [(false, 50), (true, 10)];
+/// Pods with at least this priority are critical.
+const CRITICAL: i64 = 2_000_000_000;
+
+/// Asks the agent to stop all Pods. It answers when they are gone.
+pub type HaltRequest = oneshot::Sender<()>;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -71,6 +81,25 @@ struct Node {
     namespace: Option<Namespace>,
 }
 
+impl Node {
+    fn new(
+        registry: &Arc<Registry>,
+        tokens: &Arc<Issuer>,
+        settings: &Settings,
+        runtime: &Runtime,
+    ) -> Self {
+        Self {
+            registry: registry.clone(),
+            client: Client::new(&runtime.socket()),
+            tokens: tokens.clone(),
+            address: node::address(settings.address),
+            pods: runtime.data.join("pods"),
+            systemd: runtime.uses_systemd(),
+            namespace: runtime.namespace.clone(),
+        }
+    }
+}
+
 /// Wait until the server stops.
 async fn stopped(stopping: &mut watch::Receiver<bool>) {
     // An error means that the server is already gone.
@@ -85,15 +114,18 @@ async fn blocking<T: Send + 'static>(
     result.map_err(|error| error.message.into())
 }
 
-/// Run Pods until the server stops. Their containers continue without the agent.
+/// Run Pods until the server stops. Their containers continue without the agent, unless the server
+/// asks to stop them.
 pub async fn run(
     registry: Arc<Registry>,
     tokens: Arc<Issuer>,
     settings: Settings,
+    mut halting: oneshot::Receiver<HaltRequest>,
     stopping: watch::Receiver<bool>,
 ) {
     let mut end = stopping.clone();
     let mut supervisor = None;
+    let mut ready = None;
     let work = async {
         let runtime = match prepare(&registry, &settings).await {
             Ok(runtime) => runtime,
@@ -104,6 +136,7 @@ pub async fn run(
             }
         };
         supervisor = Some(tokio::spawn(runtime.clone().supervise(stopping)));
+        ready = Some(runtime.clone());
         // Workers have no state that matters, so that starting again is always possible.
         loop {
             let Err(error) = work(registry.clone(), tokens.clone(), &settings, &runtime).await;
@@ -112,13 +145,61 @@ pub async fn run(
             sleep(RETRY).await;
         }
     };
-    tokio::select! {
-        () = work => {}
-        () = stopped(&mut end) => {}
+    // This also ends the workers, so that nothing starts again.
+    let halt = tokio::select! {
+        () = work => None,
+        () = stopped(&mut end) => None,
+        Ok(done) = &mut halting => Some(done),
+    };
+    if let Some(done) = halt {
+        if let Some(runtime) = &ready
+            && let Err(error) = halt_pods(&registry, &tokens, &settings, runtime).await
+        {
+            error!("cannot stop all pods: {error}");
+        }
+        let _ = done.send(());
+        stopped(&mut end).await;
     }
     if let Some(supervisor) = supervisor {
         let _ = supervisor.await;
     }
+}
+
+/// Stop all Pods in order of their importance.
+async fn halt_pods(
+    registry: &Arc<Registry>,
+    tokens: &Arc<Issuer>,
+    settings: &Settings,
+    runtime: &Runtime,
+) -> Result<(), Error> {
+    let node = Arc::new(Node::new(registry, tokens, settings, runtime));
+    {
+        let (registry, name) = (registry.clone(), settings.node_name.clone());
+        let reason = "the node is shutting down";
+        blocking(move || node::set_ready(&registry, &name, Err(reason))).await?;
+    }
+    let mut pods = list(&node, &settings.node_name).await?;
+    pods.retain(|pod| !["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"])));
+    for (is_critical, limit) in HALT_LIMITS {
+        let priority = |pod: &Value| at(pod, &["spec", "priority"]).as_i64().unwrap_or(0);
+        let group = pods
+            .iter()
+            .filter(|pod| (priority(pod) >= CRITICAL) == is_critical);
+        let stops = group.map(|pod| {
+            let worker = Worker::new(node.clone(), Identity::of(pod), Arc::default());
+            async move {
+                // Stopping the network of a Pod takes a moment as well.
+                let time = Duration::from_secs(limit.unsigned_abs() + 5);
+                match timeout(time, worker.halt(pod, limit)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => warn!("cannot stop pod {}: {error}", document::name(pod)),
+                    Err(_) => warn!("pod {} does not stop", document::name(pod)),
+                }
+            }
+        });
+        join_all(stops).await;
+    }
+    Ok(())
 }
 
 async fn report_failure(registry: &Arc<Registry>, settings: &Settings, error: &Error) {
@@ -158,15 +239,7 @@ async fn work(
     }
     info!("node {name} runs pods with {version}");
 
-    let node = Arc::new(Node {
-        registry: registry.clone(),
-        client: client.clone(),
-        tokens,
-        address,
-        pods: runtime.data.join("pods"),
-        systemd: runtime.uses_systemd(),
-        namespace: runtime.namespace.clone(),
-    });
+    let node = Arc::new(Node::new(&registry, &tokens, settings, runtime));
     let (events, containers) = mpsc::channel(100);
     // Dropping the set ends the tasks.
     let mut tasks = JoinSet::new();
@@ -310,7 +383,7 @@ async fn manage(
     }
 }
 
-async fn list(node: &Node, name: &str) -> Result<Vec<serde_json::Value>, Error> {
+async fn list(node: &Node, name: &str) -> Result<Vec<Value>, Error> {
     let (registry, name) = (node.registry.clone(), name.to_owned());
     blocking(move || {
         let scope = Scope {

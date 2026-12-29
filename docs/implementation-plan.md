@@ -34,6 +34,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Services, Endpoints, and EndpointSlices as objects (ADR 0019).
 - ServiceAccounts and their tokens (ADR 0020), and role-based access control (ADR 0021).
 - PriorityClasses, preemption, and preferred node affinity (ADR 0022).
+- Graceful shutdown of the node (ADR 0023).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, connections to Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
@@ -200,7 +201,7 @@ Units, in this order:
    `kubernetes`, and the environment variables for Services are part of Phase 3.
 8. Done: ServiceAccounts and tokens (ADR 0020), and RBAC (ADR 0021).
 9. Done: priority classes, preemption, and preferred node affinity (ADR 0022).
-10. Graceful shutdown of the node.
+10. Done: graceful shutdown of the node (ADR 0023).
 
 Scope:
 

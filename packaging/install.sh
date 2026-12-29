@@ -55,6 +55,11 @@ mv "$binary.new" "$binary"
 install -d "$(dirname "$unit")"
 sed "s|/usr/local/bin/knx|$binary|" "$source" >"$unit"
 chmod 0644 "$unit"
+if [ "$(id -u)" -eq 0 ]; then
+    for slice in kubepods.slice kubepods-.slice; do
+        install -D -m 0644 systemd/system/kubepods.conf "/etc/systemd/system/$slice.d/konex.conf"
+    done
+fi
 "${systemctl[@]}" daemon-reload
 echo "Installed $("$binary" version) as $binary"
 

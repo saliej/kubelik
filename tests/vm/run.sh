@@ -104,7 +104,7 @@ TMPDIR=$1 exec timeout "$3" qemu-system-x86_64 \
     -drive "file=$2,format=qcow2,if=virtio,snapshot=on" \
     -drive file=seed.iso,format=raw,if=virtio,readonly=on \
     -nic user,model=virtio-net-pci,restrict=on \
-    -display none -monitor none -no-reboot \
+    -display none -monitor none \
     -serial file:console.log -serial file:result.log
 BOOT
 

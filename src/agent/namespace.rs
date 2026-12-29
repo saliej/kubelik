@@ -248,7 +248,9 @@ impl Namespace {
             .stderr(Stdio::null())
             .status()
             .await;
-        let mut keeper = tokio::process::Command::from(scope(&["--unit", SCOPE], true))
+        // When the user session ends, the server stops the containers before systemd does.
+        let options = ["--unit", SCOPE, "--property=Before=konex.service"];
+        let mut keeper = tokio::process::Command::from(scope(&options, true))
             .arg(this_program())
             .args(["internal", "keep"])
             .args([&self.state, &self.data, &self.slirp])

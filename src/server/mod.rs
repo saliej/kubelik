@@ -15,6 +15,7 @@ use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::watch as watch_channel;
+use tokio::sync::{oneshot, watch as watch_channel};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, rustls};
 use tracing::{debug, error, info, warn};
@@ -49,6 +50,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the agent may take to stop containerd during shutdown.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the agent may take to stop all Pods when the machine shuts down.
+const HALT_TIMEOUT: Duration = Duration::from_secs(75);
 /// Watch history is kept for one to two of these intervals.
 const COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -149,10 +152,17 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             let stopping = watch_channel::Sender::new(false);
             let settings = agent_settings(config, node_name);
             let access = settings.as_ref().map(agent::Access::new);
+            let (halt, halting) = oneshot::channel();
             let agent = settings
                 .map(|settings| {
                     let tokens = authority.tokens.clone();
-                    agent::run(registry.clone(), tokens, settings, stopping.subscribe())
+                    agent::run(
+                        registry.clone(),
+                        tokens,
+                        settings,
+                        halting,
+                        stopping.subscribe(),
+                    )
                 })
                 .map(tokio::spawn);
             let router = http::router(http::AppState {
@@ -162,7 +172,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
                 stopping: stopping.subscribe(),
                 access,
             });
-            serve(listener, tls, router, &mut signals, &stopping).await;
+            serve(listener, tls, router, &mut signals, &stopping, halt).await;
             cleaning.abort();
             controllers.abort();
             if let Some(agent) = agent
@@ -255,11 +265,71 @@ async fn serve(
     router: Router,
     signals: &mut Signals,
     stopping: &watch_channel::Sender<bool>,
+    halt: oneshot::Sender<agent::HaltRequest>,
 ) {
     let connections = GracefulShutdown::new();
+    accept(&listener, &tls, &router, &connections, signals.next()).await;
+    if is_system_stopping().await {
+        info!("the system shuts down; stopping all pods");
+        let (done, answer) = oneshot::channel();
+        // Fails if there is no agent. Then nobody answers either.
+        let _ = halt.send(done);
+        // The hooks of Pods can still use the API.
+        let end = async {
+            tokio::select! {
+                result = timeout(HALT_TIMEOUT, answer) => if result.is_err() {
+                    warn!("not all pods have stopped");
+                },
+                () = signals.next() => warn!("not waiting for pods"),
+            }
+        };
+        accept(&listener, &tls, &router, &connections, end).await;
+    }
+    drop(listener);
+    info!("stopping");
+    notify::send("STOPPING=1");
+    // Watches do not end by themselves.
+    stopping.send_replace(true);
+    tokio::select! {
+        () = connections.shutdown() => {}
+        () = sleep(SHUTDOWN_TIMEOUT) => warn!("closing connections with unfinished requests"),
+        () = signals.next() => warn!("stopping immediately"),
+    }
+}
+
+/// Whether systemd stops this service because the machine shuts down or the user session ends. In
+/// all other cases, containers continue.
+async fn is_system_stopping() -> bool {
+    if std::env::var_os("NOTIFY_SOCKET").is_none() {
+        return false;
+    }
+    let is_user = fs::metadata("/proc/self").is_ok_and(|process| process.uid() != 0);
+    let output = tokio::process::Command::new("systemctl")
+        .args(is_user.then_some("--user"))
+        .arg("is-system-running")
+        // Otherwise it reports its own state for this service.
+        .env_remove("NOTIFY_SOCKET")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match timeout(CLIENT_TIMEOUT, output).await {
+        Ok(Ok(output)) => output.stdout.trim_ascii() == b"stopping",
+        _ => false,
+    }
+}
+
+/// Accept connections until `end` completes.
+async fn accept(
+    listener: &TcpListener,
+    tls: &TlsAcceptor,
+    router: &Router,
+    connections: &GracefulShutdown,
+    end: impl Future<Output = ()>,
+) {
+    tokio::pin!(end);
     loop {
         tokio::select! {
-            () = signals.next() => break,
+            () = &mut end => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
                     let connection =
@@ -273,16 +343,6 @@ async fn serve(
                 }
             },
         }
-    }
-    drop(listener);
-    info!("stopping");
-    notify::send("STOPPING=1");
-    // Watches do not end by themselves.
-    stopping.send_replace(true);
-    tokio::select! {
-        () = connections.shutdown() => {}
-        () = sleep(SHUTDOWN_TIMEOUT) => warn!("closing connections with unfinished requests"),
-        () = signals.next() => warn!("stopping immediately"),
     }
 }
 

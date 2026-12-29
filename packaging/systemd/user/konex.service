@@ -13,6 +13,8 @@ ExecStart=/usr/local/bin/knx server
 Restart=on-failure
 RestartSec=5s
 TasksMax=infinity
+# When the machine shuts down, Pods get up to one minute to stop.
+TimeoutStopSec=120s
 
 [Install]
 WantedBy=default.target

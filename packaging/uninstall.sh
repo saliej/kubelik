@@ -32,6 +32,12 @@ fi
 # If this fails, the program is still there to try again.
 "$binary" reset --yes "${reset[@]}"
 rm -f "$unit" "$binary"
+if [ "$(id -u)" -eq 0 ]; then
+    for slice in kubepods.slice kubepods-.slice; do
+        rm -f "/etc/systemd/system/$slice.d/konex.conf"
+        rmdir --ignore-fail-on-non-empty "/etc/systemd/system/$slice.d" 2>/dev/null || true
+    done
+fi
 "${systemctl[@]}" daemon-reload
 "${systemctl[@]}" reset-failed konex.service 2>/dev/null || true
 echo "Konex is removed."

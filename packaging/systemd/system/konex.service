@@ -20,6 +20,8 @@ Delegate=yes
 KillMode=process
 LimitNOFILE=1048576
 TasksMax=infinity
+# When the machine shuts down, Pods get up to one minute to stop.
+TimeoutStopSec=120s
 
 [Install]
 WantedBy=multi-user.target
