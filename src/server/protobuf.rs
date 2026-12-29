@@ -231,9 +231,11 @@ fn read(
         match field.container {
             Container::One => {
                 let value = value(field.kind, wire, depth).map_err(at)?;
-                let is_empty = value.is_null()
-                    || field.presence == Presence::OmitEmpty
-                        && (value == "" || value == 0 || value == false);
+                let can_omit = field.presence == Presence::OmitEmpty;
+                // JSON has a null for a time that is not set, unless the field can be omitted.
+                let is_time = ["time", "microtime"].contains(&field.kind);
+                let is_empty = value.is_null() && (can_omit || !is_time)
+                    || can_omit && (value == "" || value == 0 || value == false);
                 if !is_empty {
                     object.insert(field.name.to_owned(), value);
                 }
@@ -434,6 +436,18 @@ mod tests {
                 "acquireTime": "1970-01-01T00:01:00.000000Z",
                 "leaseDurationSeconds": 15,
             })
+        );
+
+        let condition = [bytes(1, "Ready"), bytes(4, "")].concat();
+        let status = bytes(3, bytes(2, condition));
+        let service = decode(&body("v1", "Service", &status)).expect("service");
+        let condition = &service["status"]["conditions"][0];
+        assert_eq!(condition["type"], "Ready");
+        assert!(
+            condition
+                .as_object()
+                .expect("object")
+                .contains_key("lastTransitionTime")
         );
     }
 
