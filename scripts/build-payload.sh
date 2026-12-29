@@ -13,7 +13,14 @@ downloads=$payload/downloads
 containerd=2.4.4
 runc=1.6.1
 cni=1.10.0
+# Holds the namespaces of a Pod. The agent needs the same version, see src/agent/containerd.rs.
+pause=3.10.1
+nftables=1.1.7
+libnftnl=1.3.2
+libmnl=1.0.5
+jansson=2.15.1
 github=https://github.com
+netfilter=https://www.netfilter.org/pub
 raw=https://raw.githubusercontent.com
 
 if [ "$#" -eq 0 ]; then
@@ -47,22 +54,45 @@ fetch "cni-plugins-$cni-LICENSE" \
     b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1 \
     "$raw/containernetworking/plugins/v$cni/LICENSE"
 
+# The source of nft, which upstream does not provide as a static program.
+nft_sources=(
+    "nftables-$nftables.tar.xz" "libnftnl-$libnftnl.tar.xz"
+    "libmnl-$libmnl.tar.bz2" "jansson-$jansson.tar.bz2"
+)
+fetch "${nft_sources[0]}" a6fbf060d8d4fff001517a2b94f356bb4366bfbf0ba366366f9d27cc38caa58f \
+    "$netfilter/nftables/${nft_sources[0]}"
+fetch "${nft_sources[1]}" c97abc3409f8fa396b4462b2bb7f147a3a47a4ddc97cfa0b2f18890c9cfde8b0 \
+    "$netfilter/libnftnl/${nft_sources[1]}"
+fetch "${nft_sources[2]}" 274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca298d03b40d0525 \
+    "$netfilter/libmnl/${nft_sources[2]}"
+fetch "${nft_sources[3]}" f9aa4b3ec8496fee69db94f06f3d76fd4a26b012ee9bf1e917078c2cd2841881 \
+    "$github/akheron/jansson/releases/download/v$jansson/${nft_sources[3]}"
+
 stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-payload.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
+
+# Build nft again only if its sources or the way to build it change.
+mkdir "$stage/sources"
+for file in "${nft_sources[@]}"; do
+    cp "$downloads/$file" "$stage/sources/"
+done
+nft_key=$(cat scripts/build-nft.sh scripts/zig.sh "$stage"/sources/* | sha256sum | cut -c 1-16)
 
 # build ARCH: create the archive for one architecture.
 build() {
     local arch=$1
-    local containerd_sha256 runc_sha256 cni_sha256 containerd_archive cni_archive tree component archive
+    local containerd_sha256 runc_sha256 cni_sha256 pause_digest containerd_archive cni_archive tree component archive
     case $arch in
         amd64)
             containerd_sha256=5524fcfb7c16530df6f1301a721dad58755c1bde9101a636bfa2faaab4ecc7cc
             runc_sha256=6365b6142b042ad76e8bee7e9d2e55713f6ff67e7a764590257fc70b1a63fac8
+            pause_digest=sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
             cni_sha256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
             ;;
         arm64)
             containerd_sha256=be896bc722befedcc2bf825680611aebc9ba4624830652965cc391b4b3fb2f9e
             runc_sha256=ee5749fa3e7478e8579c4c74db8d83f1a3636ce89f9527a83b573b468ab6eca5
+            pause_digest=sha256:e9c466420bcaeede00f46ecfa0ca8cd854c549f2f13330e2723173d88f2de70f
             cni_sha256=4f25d7f136be368746185fba6557d799cf3e1890f7556d450744ea20d300d68c
             ;;
         *)
@@ -81,7 +111,11 @@ build() {
 
     # Only the programs that Konex uses, which keeps the binary small.
     tree=$stage/$arch
-    mkdir -p "$tree/bin" "$tree/licenses"
+    mkdir -p "$tree/bin" "$tree/images" "$tree/licenses"
+    if [ ! -f "$downloads/pause-$pause-$arch.tar" ]; then
+        scripts/fetch-image.sh "pause:$pause" "$pause_digest" "$downloads/pause-$pause-$arch.tar"
+    fi
+    cp "$downloads/pause-$pause-$arch.tar" "$tree/images/pause.tar"
     tar --extract --gzip --file "$downloads/$containerd_archive" --directory "$tree" \
         bin/containerd bin/containerd-shim-runc-v2 bin/ctr
     tar --extract --gzip --file "$downloads/$cni_archive" --directory "$tree/bin" \
@@ -93,17 +127,45 @@ build() {
             cp "$downloads/$component-NOTICE" "$tree/licenses/"
         fi
     done
+    if [ ! -f "$downloads/nft-$nft_key-$arch" ]; then
+        echo "Building nft for $arch"
+        : >"$stage/nft-$arch"
+        scripts/build-nft.sh "$arch" "$stage/sources" "$stage/nft-$arch"
+        cp "$stage/nft-$arch" "$downloads/nft-$nft_key-$arch.part"
+        mv "$downloads/nft-$nft_key-$arch.part" "$downloads/nft-$nft_key-$arch"
+    fi
+    cp "$downloads/nft-$nft_key-$arch" "$tree/bin/nft"
+    for component in nftables libnftnl libmnl jansson; do
+        cp "$stage/$component-LICENSE" "$tree/licenses/$component-LICENSE"
+    done
     chmod 0755 "$tree"/bin/*
-    chmod 0644 "$tree"/licenses/*
+    chmod 0644 "$tree"/images/* "$tree"/licenses/*
 
     # The same input always results in the same archive.
     archive=$payload/runtime-$arch.tar.gz
     tar --create --directory "$tree" --sort=name --owner=0 --group=0 --numeric-owner \
-        --mtime=@0 bin licenses | gzip --no-name --best >"$archive.part"
+        --mtime=@0 bin images licenses | gzip --no-name --best >"$archive.part"
     sha256sum "$archive.part" | cut -d ' ' -f 1 >"$archive.sha256"
     mv "$archive.part" "$archive"
     echo "$(cat "$archive.sha256")  $(basename "$archive")"
 }
+
+for file in "${nft_sources[@]}"; do
+    # The license has another name in some of the archives.
+    component=${file%%-*}
+    directory=${file%.tar.*}
+    license=COPYING
+    if [ "$component" = jansson ]; then
+        license=LICENSE
+    fi
+    tar --extract --to-stdout --file "$downloads/$file" "$directory/$license" \
+        >"$stage/$component-LICENSE"
+done
+
+# Everything that is necessary to build nft again.
+cp scripts/build-nft.sh scripts/zig.sh "$stage/sources/"
+tar --create --directory "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mode=a=rX,u+w \
+    --mtime=@0 --file "$payload/sources.tar" sources
 
 jobs=()
 for arch in "$@"; do

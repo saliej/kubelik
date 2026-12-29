@@ -12,7 +12,12 @@ installation must not depend on packages of the host, and versions must fit toge
 
 - **Contents.** Release binaries contain `containerd`, `containerd-shim-runc-v2`, `ctr`, `runc`, and
   the CNI plugins `bridge`, `host-local`, `loopback`, and `portmap`, with their licenses. All are the
-  static binaries of the upstream releases.
+  static binaries of the upstream releases. The `pause` image is included, so that Pods with local
+  images start without a network.
+- **nft.** The CNI plugins need the `nft` program for outgoing connections and host ports, and not
+  every distribution installs it, for example the Debian cloud images. Upstream has no static
+  binaries, so `scripts/build-nft.sh` builds it from the pinned sources of nftables, libnftnl,
+  libmnl, and jansson. The result does not depend on the time or place of the build.
 - **Versions.** containerd 2.4.4, runc 1.6.1, and CNI plugins 1.10.0. `scripts/build-payload.sh` pins
   versions and SHA-256 checksums, which were compared with the checksum files of the releases.
 - **Embedding.** `scripts/build-release.sh` packs the programs into a reproducible archive, and
@@ -25,11 +30,15 @@ installation must not depend on packages of the host, and versions must fit toge
 - **Use containerd of the host.** Its version and configuration are unknown, and changes for Konex
   could break Docker or other users.
 - **Download at first start.** Fails without a network, and moves trust from build to run time.
+- **Use nft of the host.** Pods would have no outgoing connections on a clean Debian system.
 - **zstd instead of gzip.** Would save several megabytes, but makes the build depend on the version
   of one more tool.
 
 ## Consequences
 
-- The binary grows from 9 MB to about 54 MB, and the unpacked runtime needs 110 MB on disk.
+- The binary grows from 9 MB to about 60 MB, and the unpacked runtime needs 110 MB on disk.
 - Konex has to publish a release when a component has a security problem.
+- nftables and libnftnl are under the GPL, libmnl under the LGPL. They stay separate programs, but
+  whoever distributes the binaries has to provide their source. `dist/` therefore contains
+  `knx-VERSION-sources.tar`, which must be published with the archives.
 - The license texts are shipped inside the archive and are unpacked next to the programs.
