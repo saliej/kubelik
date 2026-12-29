@@ -22,8 +22,9 @@ also use them more and more.
 - **How to merge a field** comes from the markers in the Go types, such as `+listType=map`. The script that
   generates `proto/kubernetes.txt` adds them to the description that already exists for Protobuf.
 - **Creating an object with an apply** needs the permission to create it, and not only to patch it.
-- **Bodies have to be JSON,** although the media type is `application/apply-patch+yaml`. JSON is valid YAML,
-  and it is what kubectl, Helm, and the libraries for Go and Python send.
+- **Bodies can be YAML,** as the media type says. `src/server/yaml.rs` converts them with a parser that only
+  reports events, so that aliases can be refused: a short text could stand for a huge document. Clients
+  usually send JSON, which is tried first.
 
 ## Consequences
 

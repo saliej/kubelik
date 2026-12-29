@@ -404,6 +404,7 @@ fn discovery_lists_the_resources() {
             "coordination.k8s.io",
             "discovery.k8s.io",
             "events.k8s.io",
+            "helm.konex.dev",
             "metrics.k8s.io",
             "networking.k8s.io",
             "node.k8s.io",
@@ -621,7 +622,7 @@ fn unsupported_requests_are_refused_clearly() {
             "PATCH",
             &format!("{path}?fieldManager=a"),
             apply,
-            "a: b",
+            "a: [b",
             400,
         ),
         ("POST", PODS, JSON, "{", 400),
@@ -1457,6 +1458,8 @@ fn objects_can_be_applied() {
     let entry = &forced["metadata"]["managedFields"][0];
     assert_eq!(entry["manager"], "two");
     assert_eq!(entry["fieldsV1"], json!({"f:data": {"f:a": {}}}));
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: web}\ndata:\n  a: \"3\"\n";
+    assert_eq!(send("fieldManager=two", APPLY, yaml).status, 200);
     assert_eq!(send("force=true", MERGE, &map("4")).status, 422);
     let long = format!("fieldManager={}", "a".repeat(129));
     assert_eq!(send(&long, MERGE, &map("4")).status, 422);

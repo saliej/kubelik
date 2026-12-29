@@ -14,7 +14,7 @@ use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{protobuf, proxy, reviews, streams, usage, watch};
+use super::{protobuf, proxy, reviews, streams, usage, watch, yaml};
 use crate::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Propagation,
     Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
@@ -322,7 +322,7 @@ async fn handle_objects(
         }
         Method::PATCH => {
             let patch_type = patch_type(&headers, &parameters)?;
-            let patch = parse_body(&body)?;
+            let patch = parse_patch(patch_type, &body)?;
             let validation = field_validation(&parameters)?;
             let written = blocking(move || {
                 let patch = (patch_type, &patch);
@@ -617,7 +617,17 @@ pub(super) fn parse(headers: &HeaderMap, body: &[u8], kind: &str) -> Result<Valu
     }
 }
 
-/// JSON is also the only form of YAML that clients send.
+/// Applies can be in YAML. Most clients send JSON nevertheless, which is much faster to read.
+fn parse_patch(patch_type: PatchType, body: &[u8]) -> Result<Value, ApiError> {
+    let result = parse_body(body);
+    if result.is_ok() || !matches!(patch_type, PatchType::Apply { .. }) {
+        return result;
+    }
+    let text = std::str::from_utf8(body).map_err(|error| error.to_string());
+    text.and_then(yaml::parse)
+        .map_err(|error| ApiError::bad_request(format!("the body is not valid YAML: {error}")))
+}
+
 fn parse_body(body: &[u8]) -> Result<Value, ApiError> {
     serde_json::from_slice(body)
         .map_err(|error| ApiError::bad_request(format!("the body is not valid JSON: {error}")))
