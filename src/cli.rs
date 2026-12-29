@@ -37,6 +37,12 @@ enum Command {
     Version,
     /// Run the Konex server
     Server,
+    /// Delete all containers, images, and data of Konex on this machine
+    Reset {
+        /// Confirm the deletion, which cannot be undone
+        #[arg(long)]
+        yes: bool,
+    },
     #[command(subcommand, hide = true)]
     Internal(Internal),
     /// Inspect or validate configuration
@@ -121,6 +127,11 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(
+        "this deletes all containers and their data, images, certificates, and API objects in {}; \
+         stop the server and repeat the command with --yes", .0.display()
+    )]
+    NotConfirmed(PathBuf),
     #[error(transparent)]
     Server(#[from] ServerError),
 }
@@ -165,6 +176,16 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Server => {
             let resolved = resolve(cli.overrides)?;
             server::run(&resolved.effective)?;
+        }
+        Command::Reset { yes } => {
+            let config = resolve(cli.overrides)?.effective;
+            if !yes {
+                return Err(CliError::NotConfirmed(config.data_dir));
+            }
+            for path in server::reset(&config)? {
+                let message = format!("kept, because it is not from Konex: {}\n", path.display());
+                write_stdout(message.as_bytes())?;
+            }
         }
         Command::Internal(step) => namespace::run(step)?,
         Command::Config { command } => {

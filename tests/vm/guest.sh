@@ -3,6 +3,7 @@
 set -uo pipefail
 
 seed=/mnt/seed
+units=/home/tester/.config/systemd/user
 failures=0
 
 # check DESCRIPTION COMMAND...: report whether the command succeeds.
@@ -19,7 +20,7 @@ check() {
 }
 
 as_tester() {
-    runuser -u tester -- env -i HOME=/home/tester PATH=/usr/local/bin:/usr/bin:/bin \
+    runuser -u tester -- env -i HOME=/home/tester PATH=/home/tester/.local/bin:/tmp/knx:/usr/local/bin:/usr/bin:/bin \
         XDG_RUNTIME_DIR="/run/user/$(id -u tester)" "$@"
 }
 
@@ -168,6 +169,9 @@ spec:
     - name: main
       image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
       command: [sh, -c, "($2) >/dev/termination-log 2>&1"]
+      resources:
+        limits:
+          memory: 64Mi
       env:
         - name: HOST
           valueFrom:
@@ -215,11 +219,54 @@ nothing_remains() {
     [ -z "$found" ]
 }
 
+# wait_until_ready START: print the seconds since START when the node is ready.
+wait_until_ready() {
+    for _ in $(seq 1200); do
+        if grep -q ' Ready ' <<<"$(admin get nodes 2>/dev/null)"; then
+            awk -v "start=$1" -v "end=$(date +%s.%N)" 'BEGIN { printf "%.1f s\n", end - start }'
+            return
+        fi
+        sleep 0.05
+    done
+    echo "not ready"
+}
+
+# memory: print the memory of the processes that run without any pod.
+memory() {
+    local process name
+    for name in knx containerd slirp4netns; do
+        for process in $(pgrep -x "$name"); do
+            awk -v "name=$name" '/^Rss:/ { rss = $2 } /^Pss:/ { pss = $2 }
+                END { printf "%s %.0f MB (proportional %.0f MB); ", name, rss / 1024, pss / 1024 }' \
+                "/proc/$process/smaps_rollup"
+        done
+    done
+    echo
+}
+
+# host_is_clean: look for everything that Konex can create on a host.
+host_is_clean() {
+    local found
+    found=$(
+        pgrep -af 'containerd|slirp4netns|/knx'
+        grep -E 'konex|cni-' /proc/mounts
+        find /var/lib/konex /var/lib/cni /run/konex /run/containerd /run/user/*/konex \
+            /usr/local/bin/knx /home/tester/.local /etc/systemd/system/konex.service \
+            "$units/konex.service" /run/netns -maxdepth 2 2>/dev/null
+        find /sys/fs/cgroup -name '*kubepods*' -o -name '*konex*'
+        diff <(echo "$interfaces") <(ls /sys/class/net)
+        "$nft" list tables
+    )
+    printf '%s\n' "$found"
+    [ -z "$found" ]
+}
+
 port_is_closed() { ! (exec 3<>/dev/tcp/127.0.0.1/6443) 2>/dev/null; }
 
 mkdir /tmp/knx
 tar -xzf "$seed/knx.tar.gz" -C /tmp/knx --strip-components 1
-install -m 0755 /tmp/knx/knx "$seed/kubectl" /usr/local/bin/
+install -m 0755 "$seed/kubectl" /usr/local/bin/
+PATH=/tmp/knx:$PATH
 
 echo "# host"
 check "cgroup v2 is in use" test -f /sys/fs/cgroup/cgroup.controllers
@@ -234,17 +281,29 @@ check "config commands create no state" \
 
 # The example configuration sets rootless mode, which the system unit must override.
 install -D -m 0644 /tmp/knx/config.example.json /etc/konex/config.json
-install -m 0644 "$seed/system.service" /etc/systemd/system/konex.service
-check "system unit is valid" systemd-analyze verify /etc/systemd/system/konex.service
-systemctl daemon-reload
 install -d -m 0700 /var/lib/konex /var/lib/konex/images
 cp "$seed/busybox.tar" /var/lib/konex/images/
-check "system unit starts" systemctl start konex.service
+interfaces=$(ls /sys/class/net)
+start=$(date +%s.%N)
+check "installation as root" /tmp/knx/install.sh
+echo "baseline: installation until the node is ready: $(wait_until_ready "$start")"
+check "system unit is valid" systemd-analyze verify /etc/systemd/system/konex.service
+check "system unit runs" systemctl is-active konex.service
+check "system unit starts with the host" systemctl is-enabled konex.service
 check "kubectl can use the rootful server" api_works /var/lib/konex env
+systemctl stop konex.service
+start=$(date +%s.%N)
+systemctl start konex.service
+echo "baseline: start until the node is ready: $(wait_until_ready "$start")"
+sleep 5
+echo "baseline: memory: $(memory)"
+start=$(date +%s.%N)
 check "pods run" pods_run
+echo "baseline: three pods: $(wait_until_ready "$start")"
 check "a pod answers at its address" pod_answers
 check "the host has no nftables" bash -c '! command -v nft'
 check "a pod answers at its host port" host_port_answers
+check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 running=$(containers)
 check "system unit restarts" systemctl restart konex.service
@@ -264,19 +323,29 @@ check "system unit rejects an invalid configuration" \
     bash -c '! systemctl start konex.service && journalctl -u konex.service -o cat | grep "api.port: must be at least 1"'
 systemctl stop konex.service
 
+echo "# uninstall as root"
+echo '{}' >/etc/konex/config.json
+systemctl start konex.service
+check "pods run again" pods_run
+check "uninstalling needs a confirmation" bash -c '! /tmp/knx/uninstall.sh'
+check "reset refuses while the server runs" bash -c '! knx reset --yes --mode rootful'
+# The host has no program of its own to inspect its firewall.
+nft=/tmp/nft
+cp /var/lib/konex/runtime/*/bin/nft "$nft"
+check "uninstallation as root" /tmp/knx/uninstall.sh --yes
+rm -r /var/lib/konex/images && rmdir /var/lib/konex
+check "nothing remains after uninstalling" host_is_clean
+
 echo "# rootless"
 check "knx reports its version" version_matches as_tester
-units=/home/tester/.config/systemd/user
-as_tester mkdir -p "$units"
-install -o tester -m 0644 "$seed/user.service" "$units/konex.service"
 check "user manager starts with lingering" loginctl enable-linger tester
 for _ in $(seq 50); do
     as_tester systemctl --user show-environment >/dev/null 2>&1 && break
     sleep 0.1
 done
+check "installation as a user" as_tester /tmp/knx/install.sh
 check "user unit is valid" as_tester systemd-analyze --user verify "$units/konex.service"
-check "user manager reloads" as_tester systemctl --user daemon-reload
-check "user unit starts" as_tester systemctl --user start konex.service
+check "user unit runs" as_tester systemctl --user is-active konex.service
 check "kubectl can use the rootless server" api_works /home/tester/.local/share/konex as_tester
 check "pods can be managed in the rootless server" \
     pods_work /home/tester/.local/share/konex as_tester
@@ -299,8 +368,13 @@ check "uidmap can be installed" dpkg --install "$seed"/*.deb
 as_tester mkdir -p "$data_dir/images"
 install -o tester -m 0644 "$seed/busybox.tar" "$data_dir/images/"
 check "user unit restarts" as_tester systemctl --user restart konex.service
+wait_until_ready 0 >/dev/null
+sleep 5
+echo "baseline: rootless memory: $(memory)"
 check "rootless pods run" pods_run
 check "a rootless pod answers at its host port" host_port_answers
+check "memory limits work in rootless pods" \
+    pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a rootless pod can connect to the host" \
     pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 running=$(containers)
@@ -310,7 +384,11 @@ check "a rootless pod still answers at its host port" host_port_answers
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
 check "deleted rootless pods leave nothing behind" nothing_remains
-check "user unit stops" as_tester systemctl --user stop konex.service
+check "rootless pods run again" pods_run
+check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes
+as_tester rm -r "$data_dir"
+as_tester rmdir /home/tester/.local/share /home/tester/.local/bin /home/tester/.local
+check "nothing remains after uninstalling as a user" host_is_clean
 if [ "$failures" -gt 0 ]; then
     journalctl -o cat _UID="$(id -u tester)" | tail -n 40
     ls -la "$data_dir/agent"

@@ -38,7 +38,7 @@ installation must not depend on packages of the host, and versions must fit toge
 
 ## Consequences
 
-- The binary grows from 9 MB to about 60 MB, and the unpacked runtime needs 110 MB on disk.
+- The binary grows from 9 MB to about 62 MB, and the unpacked runtime needs 113 MB on disk.
 - Konex has to publish a release when a component has a security problem.
 - nftables, libnftnl, and slirp4netns are under the GPL, libmnl under the LGPL. They stay separate programs, but
   whoever distributes the binaries has to provide their source. `dist/` therefore contains

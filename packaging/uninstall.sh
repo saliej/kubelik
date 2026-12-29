@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Remove Konex with all containers and data, for the user that runs this script.
+#
+# Usage: ./uninstall.sh --yes
+#
+# Configuration files stay.
+set -euo pipefail
+
+if [ "$#" -ne 1 ] || [ "$1" != --yes ]; then
+    echo "This deletes Konex with all its containers and their data." >&2
+    echo "usage: $0 --yes" >&2
+    exit 2
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    systemctl=(systemctl)
+    binary=/usr/local/bin/knx
+    unit=/etc/systemd/system/konex.service
+    reset=(--mode rootful --config /etc/konex/config.json)
+    config=/etc/konex
+else
+    systemctl=(systemctl --user)
+    binary=$HOME/.local/bin/knx
+    unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/konex.service
+    reset=(--mode rootless)
+    config=${XDG_CONFIG_HOME:-$HOME/.config}/konex
+fi
+
+if [ -f "$unit" ]; then
+    "${systemctl[@]}" --quiet disable --now konex.service
+fi
+# If this fails, the program is still there to try again.
+"$binary" reset --yes "${reset[@]}"
+rm -f "$unit" "$binary"
+"${systemctl[@]}" daemon-reload
+"${systemctl[@]}" reset-failed konex.service 2>/dev/null || true
+echo "Konex is removed."
+if [ -e "$config" ]; then
+    echo "The configuration is still in $config."
+fi

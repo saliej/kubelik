@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 
 use super::cri::Client;
 use super::namespace::Namespace;
-use super::stopped;
+use super::{Error, Settings, stopped};
 use crate::files;
 
 /// The image that holds the namespaces of a Pod, see `scripts/build-payload.sh`.
@@ -25,6 +25,8 @@ const PAUSE_IMAGE: &str = "registry.k8s.io/pause:3.10.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_DELAY: Duration = Duration::from_secs(5);
+/// The network interface of the host that connects the Pods.
+pub(super) const BRIDGE: &str = "knx0";
 /// Addresses of the Pods. This cannot be configured yet.
 pub(super) const POD_NETWORK: &str = "10.42.0.0/24";
 
@@ -42,19 +44,45 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    /// Create the files, namespaces, and rules that containerd needs.
+    pub(super) async fn prepare(settings: &Settings) -> Result<Self, Error> {
+        let (payload, parent) = (settings.payload, settings.data_dir.join("runtime"));
+        let programs = tokio::task::spawn_blocking(move || payload.extract(&parent)).await??;
+        let data = settings.data_dir.join("agent");
+        let namespace = settings.rootless.then(|| Namespace {
+            state: settings.state_dir.clone(),
+            data: data.clone(),
+            slirp: programs.join("bin/slirp4netns"),
+        });
+        let runtime = Self {
+            programs,
+            data,
+            state: settings.state_dir.clone(),
+            namespace,
+        };
+        runtime.configure()?;
+        if let Some(namespace) = &runtime.namespace {
+            // Connections to the host leave the namespace, and therefore need no rules.
+            namespace.ensure().await?;
+        } else if let Err(error) = runtime.configure_firewall() {
+            warn!("cannot configure the firewall: {error}");
+        }
+        Ok(runtime)
+    }
+
     pub(super) fn socket(&self) -> PathBuf {
         self.state.join("containerd.sock")
     }
 
-    fn program(&self, name: &str) -> PathBuf {
+    pub(super) fn program(&self, name: &str) -> PathBuf {
         self.programs.join("bin").join(name)
     }
 
     fn command(&self, name: &str) -> Command {
-        self.prepare(Command::new(self.program(name)))
+        self.with_path(Command::new(self.program(name)))
     }
 
-    fn prepare(&self, mut command: Command) -> Command {
+    fn with_path(&self, mut command: Command) -> Command {
         let path = std::env::var("PATH").unwrap_or_default();
         // containerd looks for its shim and runc here, and network plugins for nft.
         let path = format!("{}:{path}", self.programs.join("bin").display());
@@ -68,7 +96,7 @@ impl Runtime {
     }
 
     /// Write the configuration of containerd and of the Pod network.
-    pub(super) fn configure(&self) -> io::Result<()> {
+    fn configure(&self) -> io::Result<()> {
         for directory in [&self.data, &self.state] {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -89,7 +117,7 @@ impl Runtime {
 
     /// Let Pods reach each other through ports of the host. They share a bridge, so that replies would
     /// otherwise go directly to the client, which does not expect them from there.
-    pub(super) fn configure_firewall(&self) -> io::Result<()> {
+    fn configure_firewall(&self) -> io::Result<()> {
         // The first lines remove the rules of an earlier start.
         let rules = format!(
             "add table ip konex
@@ -206,7 +234,7 @@ disable = true
         };
         // Ctrl+C in a terminal is only meant for the server.
         command.process_group(0);
-        self.prepare(command.into())
+        self.with_path(command.into())
             .arg("--config")
             .arg(self.data.join("config.toml"))
             .arg("--log-level")
@@ -348,7 +376,7 @@ fn network_config(state: &Path) -> String {
         "plugins": [
             {
                 "type": "bridge",
-                "bridge": "knx0",
+                "bridge": BRIDGE,
                 "isGateway": true,
                 "hairpinMode": true,
                 "ipMasq": true,

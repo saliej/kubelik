@@ -34,9 +34,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::api::{ApiError, Registry, is_dns_subdomain};
 use crate::config::{EffectiveConfig, LogLevel, Mode};
-use crate::datastore::{Store, StoreError};
+use crate::datastore::{self, Store, StoreError};
 use crate::pki::{self, PkiError};
-use crate::{agent, controllers, kubeconfig};
+use crate::{agent, controllers, files, kubeconfig};
 
 /// How long a client may take for the TLS handshake or to send request headers.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,6 +74,10 @@ pub enum ServerError {
     Store(#[from] StoreError),
     #[error("cannot prepare the API: {}", .0.message)]
     Api(ApiError),
+    #[error("{0} does not contain the state of Konex")]
+    NoData(PathBuf),
+    #[error("cannot reset: {0}")]
+    Reset(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot set up TLS: {0}")]
     Tls(#[from] rustls::Error),
 }
@@ -141,6 +145,58 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             info!("stopped");
             Ok(())
         })
+}
+
+/// Delete all containers and the state of the server. Returns files in the data directory that
+/// do not belong to Konex and are therefore still there.
+pub fn reset(config: &EffectiveConfig) -> Result<Vec<PathBuf>, ServerError> {
+    init_logging(config.log_level);
+    check_user(config.mode)?;
+    let data_dir = &config.data_dir;
+    if !data_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let database = data_dir.join("konex.db");
+    // Never touch a directory that only happens to have the same names inside.
+    if !database.exists() && !data_dir.join("konex.db.lock").exists() {
+        return Err(ServerError::NoData(data_dir.clone()));
+    }
+    // The server must not run in the meantime.
+    let lock = datastore::lock(&database)?;
+    if let Some(settings) = agent_settings(config, String::new()) {
+        tokio::runtime::Runtime::new()
+            .map_err(ServerError::Runtime)?
+            .block_on(agent::reset(&settings))
+            .map_err(ServerError::Reset)?;
+    } else if data_dir.join("agent").exists() {
+        return Err(ServerError::Reset("containers cannot be removed".into()));
+    }
+    let pki = data_dir.join("pki");
+    files::remove_tree(&pki).map_err(io_error(&pki))?;
+    // The lock comes last, so that an interrupted reset can be repeated.
+    for name in [
+        "admin.kubeconfig",
+        "konex.db-shm",
+        "konex.db-wal",
+        "konex.db",
+        "konex.db.lock",
+    ] {
+        let path = data_dir.join(name);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(io_error(&path)(error));
+            }
+            _ => {}
+        }
+    }
+    drop(lock);
+    let entries = fs::read_dir(data_dir).map_err(io_error(data_dir))?;
+    let mut others: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    others.sort();
+    if others.is_empty() {
+        fs::remove_dir(data_dir).map_err(io_error(data_dir))?;
+    }
+    Ok(others)
 }
 
 /// Decide whether this server can run Pods.

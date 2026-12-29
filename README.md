@@ -21,6 +21,10 @@ cargo fmt --check
 
 The release binary is `target/release/knx`. For static release archives, see [building a release](docs/releasing.md).
 
+## Install
+
+Release archives contain `install.sh` and `uninstall.sh`, see [installation](docs/installation.md).
+
 ## Quick start
 
 ```sh
@@ -75,6 +79,7 @@ Precedence is flags > `KNX_*` environment > config file > profile defaults > bui
 
 ## Documentation
 
+- [Installation](docs/installation.md)
 - [Implementation plan](docs/implementation-plan.md)
 - [Configuration reference](docs/configuration.md)
 - [Running with systemd](docs/systemd.md)

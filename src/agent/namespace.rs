@@ -35,7 +35,7 @@ use tracing::{info, warn};
 use super::Error;
 use crate::files;
 
-const SCOPE: &str = "konex-pods.scope";
+pub(super) const SCOPE: &str = "konex-pods.scope";
 /// Connects the namespace to the host. The default of slirp4netns is also the network of virtual
 /// machines in QEMU and VirtualBox, where it would hide the address of the host.
 const NETWORK: &str = "10.41.0.0/24";
@@ -106,7 +106,7 @@ pub fn run(step: Internal) -> io::Result<()> {
             for cgroup in cgroups {
                 ignore_missing(fs::remove_dir(Path::new(CGROUPS).join(cgroup)))?;
             }
-            ignore_missing(fs::remove_dir_all(directory))
+            files::remove_tree(&directory)
         }
         Internal::Share {
             process,

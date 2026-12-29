@@ -1,0 +1,58 @@
+# Installation
+
+Konex needs Linux on amd64 or arm64 with control groups version 2, and systemd for the scripts here.
+[Verify](releasing.md#verify) the archive first, then unpack it:
+
+```sh
+tar -xzf knx-VERSION-linux-amd64.tar.gz
+cd knx-VERSION-linux-amd64
+```
+
+## Install
+
+```sh
+./install.sh         # for your user, containers have no root privileges
+sudo ./install.sh    # for the system, containers can have root privileges
+```
+
+| | User | System |
+| --- | --- | --- |
+| Program | `~/.local/bin/knx` | `/usr/local/bin/knx` |
+| systemd unit | `~/.config/systemd/user/konex.service` | `/etc/systemd/system/konex.service` |
+| Configuration | `~/.config/konex/config.json`, optional | `/etc/konex/config.json`, created if missing |
+| State | `~/.local/share/konex` | `/var/lib/konex` |
+
+Both start the service, also after a reboot. `--no-start` only installs the files. Without root,
+Pods have some [requirements](decisions/0013-rootless-pods.md#requirements), and the service stops
+when you log out unless you run `loginctl enable-linger`.
+
+Use one of them, not both: they use the same port by default.
+
+## Use
+
+```sh
+export KUBECONFIG=~/.local/share/konex/admin.kubeconfig
+kubectl get nodes
+```
+
+If the node is not ready, `kubectl describe node` shows the reason. More details are in the log:
+`journalctl --user -u konex` or `journalctl -u konex`.
+
+Without internet access, put image archives (`*.tar`, for example from `docker save`) into the
+directory `images` in the state directory and restart the service.
+
+## Update
+
+Run `install.sh` of the new version. Containers continue while the service restarts.
+
+## Uninstall
+
+```sh
+./uninstall.sh --yes
+```
+
+This deletes all containers, their data, images, certificates, and API objects. Files that are not
+from Konex, for example in `images`, and the configuration stay. The setting
+`net.ipv4.ip_forward`, which a system installation enables, stays until the next reboot.
+
+To delete only the state and keep the installation, stop the service and run `knx reset --yes`.

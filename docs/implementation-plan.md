@@ -11,8 +11,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 34 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 21 API, 14 controller,
-  and 15 server tests; CI workflow (format, clippy, tests).
+- 37 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 21 API, 14 controller,
+  and 16 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
@@ -27,6 +27,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Garbage collection, ReplicaSet and Deployment controllers, and a scheduler (ADR 0010).
 - Bundled container runtime (ADR 0011), and an agent that runs Pods as root (ADR 0012) and
   as a regular user (ADR 0013).
+- `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
 
@@ -100,7 +101,7 @@ konex/
 │   ├── config_resolution.rs    # resolution contract tests
 │   └── vm/                     # VM harness for release archives
 ├── scripts/                    # release archives, container runtime, and test images
-├── packaging/systemd/          # system and user units
+├── packaging/                  # install and uninstall scripts, systemd units
 ├── docs/
 │   ├── implementation-plan.md
 │   ├── configuration.md
@@ -139,7 +140,7 @@ justify it.
 | Metrics | metrics-server managed add-on | `kubectl top` and basic HPA. |
 | Observability surface | Build | `/healthz`, `/readyz`, `/metrics`, structured logs, event aggregation, debug bundle. |
 | Security | Build/integrate | Bootstrap CA, certificate auto-renewal, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
-| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`. Planned: `server`, `agent`, `status`, `doctor`, `backup`, `restore`, `reset`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
+| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `reset`. Planned: `status`, `doctor`, `backup`, `restore`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
 | Compatibility | Upstream | `k8s-openapi` types, conformance harness, Helm, CRDs, admission/conversion webhooks. |
 
 ## 5. Phased roadmap
@@ -166,9 +167,10 @@ release binary reports its version from a clean VM.
   restore primitives (these are used by later phases).
 - Done: API server subset, scheduler, and controllers (ADRs 0008 to 0010).
 - Done: agent with containerd, rootful and rootless (ADRs 0012 and 0013).
-- `knx server` and `knx agent`; install/uninstall scripts and systemd unit.
-- Record baseline startup time and idle memory.
-- VM harness covering rootless and rootful installs.
+- Done: install and uninstall scripts, systemd units, and `knx reset`. There is no separate
+  `knx agent`, see ADR 0012.
+- Done: baselines, see section 6.
+- Done: VM harness covering rootless and rootful installs.
 
 **Exit criteria:** From a clean VM: install → `knx config validate` → start → `kubectl apply` a
 bare Pod and a 2-replica Deployment → Running → delete → uninstall. Baselines recorded.
@@ -267,6 +269,17 @@ install/upgrade/rollback/e2e/chaos suites are green; security and correctness re
 ## 6. Non-functional targets
 
 Provisional targets; baseline in Phase 1 and ratchet each phase.
+
+Phase 1 baselines, measured on 2026-12-29 in the test VM (`tests/vm`, 2 CPUs, 2 GB memory) without
+Pods. They will grow with DNS, ingress, and other components.
+
+| | Rootful | Rootless |
+| --- | --- | --- |
+| Installation until the node is ready | 1.6 s | not measured |
+| Start until the node is ready | 0.3 s | not measured |
+| Memory of `knx`, containerd, and slirp4netns | 66 MB | 70 MB |
+| Release archive | 53 MB | |
+| Unpacked runtime | 113 MB | |
 
 - **Footprint:** distribution archive under ~150 MB; installed disk under ~300 MB excluding container
   images and volumes.

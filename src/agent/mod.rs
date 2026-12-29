@@ -5,6 +5,7 @@ mod cri;
 pub mod namespace;
 mod node;
 pub mod payload;
+mod reset;
 mod spec;
 mod state;
 mod worker;
@@ -28,6 +29,7 @@ use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
 use namespace::Namespace;
 use payload::Payload;
+pub use reset::reset;
 use worker::{Identity, Worker};
 
 const RETRY: Duration = Duration::from_secs(5);
@@ -112,32 +114,11 @@ async fn report_failure(registry: &Arc<Registry>, settings: &Settings, error: &E
     }
 }
 
-/// Create the node and the files that containerd needs.
+/// Create the node and everything that containerd needs.
 async fn prepare(registry: &Arc<Registry>, settings: &Settings) -> Result<Runtime, Error> {
     let (registry, name) = (registry.clone(), settings.node_name.clone());
     blocking(move || node::register(&registry, &name)).await?;
-    let (payload, parent) = (settings.payload, settings.data_dir.join("runtime"));
-    let programs = tokio::task::spawn_blocking(move || payload.extract(&parent)).await??;
-    let data = settings.data_dir.join("agent");
-    let namespace = settings.rootless.then(|| Namespace {
-        state: settings.state_dir.clone(),
-        data: data.clone(),
-        slirp: programs.join("bin/slirp4netns"),
-    });
-    let runtime = Runtime {
-        programs,
-        data,
-        state: settings.state_dir.clone(),
-        namespace,
-    };
-    runtime.configure()?;
-    if let Some(namespace) = &runtime.namespace {
-        // Connections to the host leave the namespace, and therefore need no rules.
-        namespace.ensure().await?;
-    } else if let Err(error) = runtime.configure_firewall() {
-        warn!("cannot configure the firewall: {error}");
-    }
-    Ok(runtime)
+    Runtime::prepare(settings).await
 }
 
 /// Manage Pods until something unexpected happens.

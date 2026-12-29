@@ -456,7 +456,7 @@ fn record(
 }
 
 /// Take the exclusive lock that protects the datastore at `path`.
-pub(super) fn lock(path: &Path) -> Result<File, StoreError> {
+pub(crate) fn lock(path: &Path) -> Result<File, StoreError> {
     let lock_path = with_suffix(path, ".lock");
     let file = OpenOptions::new()
         .create(true)

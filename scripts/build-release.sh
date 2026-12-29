@@ -82,6 +82,9 @@ for arch in "$@"; do
     install -d -m 0755 "$stage/$name"
     install -m 0755 "$binary" "$stage/$name/knx"
     install -m 0644 README.md config.example.json "$stage/$name/"
+    install -m 0755 packaging/install.sh packaging/uninstall.sh "$stage/$name/"
+    cp -R packaging/systemd "$stage/$name/"
+    chmod -R u=rwX,go=rX "$stage/$name/systemd"
     tar --create --directory "$stage" --sort=name --owner=0 --group=0 --numeric-owner \
         --mtime="@$SOURCE_DATE_EPOCH" "$name" | gzip --no-name --best >"$dist/$name.tar.gz"
 done

@@ -695,3 +695,56 @@ fn controllers_act_on_changes() {
         assert_eq!(next(&mut watch)["type"], expected);
     }
 }
+
+#[test]
+fn reset_deletes_only_the_state_of_konex() {
+    let setup = Setup::new();
+    let reset = |arguments: &[&str]| {
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = Command::new(env!("CARGO_BIN_EXE_knx"))
+            .env_clear()
+            .env("HOME", setup.dir.path())
+            .args(["reset", "--data-dir"])
+            .arg(setup.data_dir())
+            .args(arguments)
+            .output()
+            .expect("run reset");
+        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        (status.code(), text(stdout), text(stderr))
+    };
+    // Another program can have a directory with the same name.
+    fs::create_dir_all(setup.data_dir().join("pki")).expect("create directory");
+    let (code, _, log) = reset(&["--yes"]);
+    assert_eq!(code, Some(1));
+    assert!(log.contains("does not contain the state of Konex"), "{log}");
+    assert!(setup.data_dir().join("pki").exists());
+    fs::remove_dir_all(setup.data_dir()).expect("remove directory");
+    assert_eq!(reset(&["--yes"]).0, Some(0), "there is nothing to delete");
+
+    let server = setup.start();
+    let (code, _, log) = reset(&["--yes"]);
+    assert_eq!(code, Some(1));
+    assert!(log.contains("in use by another process"), "{log}");
+    assert_eq!(server.get(None, "/readyz").status, 200);
+    drop(server);
+
+    let (code, _, log) = reset(&[]);
+    assert_eq!(code, Some(1));
+    assert!(log.contains("repeat the command with --yes"), "{log}");
+    let own_file = setup.data_dir().join("notes.txt");
+    fs::write(&own_file, "important").expect("write file");
+    let (code, output, log) = reset(&["--yes"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(output.contains("notes.txt"), "{output}");
+    let entries = fs::read_dir(setup.data_dir()).expect("list directory");
+    let paths: Vec<_> = entries.map(|entry| entry.expect("entry").path()).collect();
+    assert_eq!(paths, std::slice::from_ref(&own_file));
+
+    fs::remove_file(own_file).expect("remove file");
+    drop(setup.start());
+    assert_eq!(reset(&["--yes"]).0, Some(0));
+    assert!(!setup.data_dir().exists());
+}
