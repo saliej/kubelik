@@ -1,0 +1,410 @@
+//! Requests for resources: `/api/v1/...`.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{ACCEPT, CONTENT_TYPE, WARNING};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+use super::http::{AppState, blocking};
+use super::watch;
+use crate::api::{
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Resource,
+    RowObject, Scope, Written, table,
+};
+use crate::datastore::Revision;
+
+type Parameters = HashMap<String, String>;
+
+/// What a path refers to.
+struct Target {
+    scope: Scope,
+    name: Option<String>,
+    subresource: Option<String>,
+}
+
+/// The representation that the client asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    Object,
+    Table(RowObject),
+}
+
+pub(super) async fn handle(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    Query(parameters): Query<Parameters>,
+    method: Method,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let target = parse_path(&path).ok_or_else(ApiError::unknown_path)?;
+    let format = format(&headers, &parameters)?;
+    let body = body.map_err(|error| {
+        let code = error.status().as_u16();
+        let reason = if code == 413 {
+            "RequestEntityTooLarge"
+        } else {
+            "BadRequest"
+        };
+        ApiError::new(code, reason, error.body_text())
+    })?;
+    // Executing such a request would do exactly what the client wants to avoid.
+    if parameters.contains_key("dryRun") {
+        return Err(ApiError::bad_request("dry run is not supported yet"));
+    }
+
+    let Target {
+        scope,
+        name,
+        subresource,
+    } = target;
+    let part = match subresource.as_deref() {
+        None => Part::Main,
+        Some("status") => Part::Status,
+        Some("binding") if scope.resource.kind == "Pod" => {
+            let name = name.unwrap_or_default();
+            if method != Method::POST {
+                return Err(ApiError::method_not_allowed());
+            }
+            let binding = parse_json(&headers, &body)?;
+            blocking(move || state.registry.bind(&scope, &name, &binding)).await?;
+            return Ok((StatusCode::CREATED, Json(success(None))).into_response());
+        }
+        Some(_) => return Err(ApiError::unknown_path()),
+    };
+
+    let Some(name) = name else {
+        return match method {
+            Method::GET if is_true(&parameters, "watch") => {
+                watch::respond(state, scope, format, &parameters).await
+            }
+            Method::GET => list(state, scope, format, &parameters).await,
+            // Objects are created in a specific namespace.
+            Method::POST if scope.namespace.is_some() == scope.resource.namespaced => {
+                let document = parse_json(&headers, &body)?;
+                let validation = field_validation(&parameters)?;
+                let resource = scope.resource;
+                let written =
+                    blocking(move || state.registry.create(&scope, document, validation)).await?;
+                Ok(written_response(
+                    StatusCode::CREATED,
+                    resource,
+                    format,
+                    written,
+                ))
+            }
+            _ => Err(ApiError::method_not_allowed()),
+        };
+    };
+
+    let resource = scope.resource;
+    match method {
+        Method::GET => {
+            let document = blocking(move || state.registry.get(&scope, &name)).await?;
+            Ok(Json(represent(resource, format, document)).into_response())
+        }
+        Method::PUT => {
+            let document = parse_json(&headers, &body)?;
+            let validation = field_validation(&parameters)?;
+            let written = blocking(move || {
+                state
+                    .registry
+                    .update(&scope, &name, part, &document, validation)
+            })
+            .await?;
+            Ok(written_response(StatusCode::OK, resource, format, written))
+        }
+        Method::PATCH => {
+            let patch_type = patch_type(&headers)?;
+            let patch = parse_body(&body)?;
+            let validation = field_validation(&parameters)?;
+            let written = blocking(move || {
+                state
+                    .registry
+                    .patch(&scope, &name, part, patch_type, &patch, validation)
+            })
+            .await?;
+            Ok(written_response(StatusCode::OK, resource, format, written))
+        }
+        Method::DELETE if part == Part::Main => {
+            let options = delete_options(&parameters, &headers, &body)?;
+            let deleted = blocking(move || state.registry.delete(&scope, &name, &options)).await?;
+            Ok(Json(match deleted {
+                Deleted::Terminating(document) => represent(resource, format, document),
+                Deleted::Removed(document) => success(Some(json!({
+                    "name": document["metadata"]["name"],
+                    "kind": resource.plural,
+                    "uid": document["metadata"]["uid"],
+                }))),
+            })
+            .into_response())
+        }
+        _ => Err(ApiError::method_not_allowed()),
+    }
+}
+
+async fn list(
+    state: AppState,
+    scope: Scope,
+    format: Format,
+    parameters: &Parameters,
+) -> Result<Response, ApiError> {
+    if parameters
+        .get("resourceVersionMatch")
+        .is_some_and(|value| value == "Exact")
+    {
+        return Err(ApiError::bad_request(
+            "resourceVersionMatch=Exact is not supported",
+        ));
+    }
+    let resource = scope.resource;
+    let filter = filter(resource, parameters)?;
+    let (items, revision) = blocking(move || state.registry.list(&scope, &filter)).await?;
+    let metadata = json!({"resourceVersion": revision.to_string()});
+    Ok(Json(match format {
+        Format::Table(row_object) => table(resource, &items, metadata, row_object),
+        Format::Object => json!({
+            "kind": resource.list_kind(),
+            "apiVersion": "v1",
+            "metadata": metadata,
+            "items": items,
+        }),
+    })
+    .into_response())
+}
+
+/// Split the path after `/api/v1/`. `None` if it does not refer to a known resource.
+fn parse_path(path: &str) -> Option<Target> {
+    let segments: Vec<_> = path.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    let (namespace, segments) = match segments.as_slice() {
+        // Otherwise the third part is a subresource of the namespace itself.
+        ["namespaces", namespace, rest @ ..]
+            if rest
+                .first()
+                .and_then(|plural| Resource::find(plural))
+                .is_some_and(|resource| resource.namespaced) =>
+        {
+            (Some((*namespace).to_owned()), rest)
+        }
+        all => (None, all),
+    };
+    let (plural, name, subresource) = match segments {
+        [plural] => (plural, None, None),
+        [plural, name] => (plural, Some(*name), None),
+        [plural, name, subresource] => (plural, Some(*name), Some(*subresource)),
+        _ => return None,
+    };
+    let resource = Resource::find(plural)?;
+    if resource.namespaced && namespace.is_none() && name.is_some() {
+        return None;
+    }
+    Some(Target {
+        scope: Scope {
+            resource,
+            namespace,
+        },
+        name: name.map(str::to_owned),
+        subresource: subresource.map(str::to_owned),
+    })
+}
+
+/// Choose the first representation in the `Accept` header that the server supports.
+fn format(headers: &HeaderMap, parameters: &Parameters) -> Result<Format, ApiError> {
+    let Some(accept) = headers.get(ACCEPT) else {
+        return Ok(Format::Object);
+    };
+    let row_object = match parameters.get("includeObject").map(String::as_str) {
+        Some("None") => RowObject::Nothing,
+        Some("Object") => RowObject::Full,
+        _ => RowObject::Metadata,
+    };
+    for range in accept.to_str().unwrap_or_default().split(',') {
+        let mut parts = range.split(';').map(str::trim);
+        if !matches!(
+            parts.next(),
+            Some("application/json" | "application/*" | "*/*")
+        ) {
+            continue;
+        }
+        let parts: HashMap<_, _> = parts.filter_map(|part| part.split_once('=')).collect();
+        match (parts.get("as"), parts.get("g"), parts.get("v")) {
+            (None, _, _) => return Ok(Format::Object),
+            (Some(&"Table"), Some(&"meta.k8s.io"), Some(&"v1")) => {
+                return Ok(Format::Table(row_object));
+            }
+            _ => {}
+        }
+    }
+    Err(ApiError::new(
+        406,
+        "NotAcceptable",
+        "only the following media types are accepted: application/json",
+    ))
+}
+
+/// Convert one object to the requested representation.
+pub(super) fn represent(resource: &Resource, format: Format, document: Value) -> Value {
+    match format {
+        Format::Object => document,
+        Format::Table(row_object) => {
+            let metadata = json!({"resourceVersion": document["metadata"]["resourceVersion"]});
+            table(resource, &[document], metadata, row_object)
+        }
+    }
+}
+
+fn written_response(
+    code: StatusCode,
+    resource: &Resource,
+    format: Format,
+    written: Written,
+) -> Response {
+    let mut response = (code, Json(represent(resource, format, written.object))).into_response();
+    for warning in written.warnings {
+        // 299 is the code for miscellaneous warnings.
+        let text = warning.replace('\\', "\\\\").replace('"', "\\\"");
+        if let Ok(value) = HeaderValue::from_str(&format!("299 - \"{text}\"")) {
+            response.headers_mut().append(WARNING, value);
+        }
+    }
+    response
+}
+
+fn success(details: Option<Value>) -> Value {
+    let mut status = json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "metadata": {},
+        "status": "Success",
+    });
+    match details {
+        Some(details) => status["details"] = details,
+        None => status["code"] = 201.into(),
+    }
+    status
+}
+
+fn media_type(headers: &HeaderMap) -> &str {
+    let value = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    value.split(';').next().unwrap_or_default().trim()
+}
+
+fn unsupported_media_type(media_type: &str, supported: &str) -> ApiError {
+    ApiError::new(
+        415,
+        "UnsupportedMediaType",
+        format!(
+            "the body of the request was in an unsupported format ({media_type:?}); accepted: {supported}"
+        ),
+    )
+}
+
+fn parse_json(headers: &HeaderMap, body: &[u8]) -> Result<Value, ApiError> {
+    match media_type(headers) {
+        "" | "application/json" => parse_body(body),
+        other => Err(unsupported_media_type(other, "application/json")),
+    }
+}
+
+fn parse_body(body: &[u8]) -> Result<Value, ApiError> {
+    serde_json::from_slice(body)
+        .map_err(|error| ApiError::bad_request(format!("the body is not valid JSON: {error}")))
+}
+
+fn patch_type(headers: &HeaderMap) -> Result<PatchType, ApiError> {
+    match media_type(headers) {
+        "application/merge-patch+json" => Ok(PatchType::Merge),
+        "application/strategic-merge-patch+json" => Ok(PatchType::Strategic),
+        other if other.starts_with("application/apply-patch") => Err(ApiError::new(
+            415,
+            "UnsupportedMediaType",
+            "server-side apply is not supported yet; use client-side apply",
+        )),
+        other => Err(unsupported_media_type(
+            other,
+            "application/merge-patch+json, application/strategic-merge-patch+json",
+        )),
+    }
+}
+
+fn field_validation(parameters: &Parameters) -> Result<FieldValidation, ApiError> {
+    match parameters.get("fieldValidation").map_or("", String::as_str) {
+        "" | "Warn" => Ok(FieldValidation::Warn),
+        "Ignore" => Ok(FieldValidation::Ignore),
+        "Strict" => Ok(FieldValidation::Strict),
+        other => Err(ApiError::bad_request(format!(
+            "fieldValidation {other:?} is not one of Ignore, Warn, Strict"
+        ))),
+    }
+}
+
+/// Options can be in the query or in the body. The body takes precedence.
+fn delete_options(
+    parameters: &Parameters,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<DeleteOptions, ApiError> {
+    let options = if body.is_empty() {
+        Value::Null
+    } else {
+        parse_json(headers, body)?
+    };
+    if options["dryRun"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
+    {
+        return Err(ApiError::bad_request("dry run is not supported yet"));
+    }
+    let grace_period_seconds = match (
+        &options["gracePeriodSeconds"],
+        parameters.get("gracePeriodSeconds"),
+    ) {
+        (Value::Null, None) => None,
+        (Value::Null, Some(text)) => Some(text.parse().map_err(|_| {
+            ApiError::bad_request(format!("gracePeriodSeconds {text:?} is not a number"))
+        })?),
+        (value, _) => Some(value.as_i64().ok_or_else(|| {
+            ApiError::bad_request(format!("gracePeriodSeconds {value} is not a number"))
+        })?),
+    };
+    let precondition = |name: &str| options["preconditions"][name].as_str().map(str::to_owned);
+    Ok(DeleteOptions {
+        grace_period_seconds,
+        uid: precondition("uid"),
+        resource_version: precondition("resourceVersion"),
+    })
+}
+
+pub(super) fn filter(resource: &Resource, parameters: &Parameters) -> Result<Filter, ApiError> {
+    let get = |name: &str| parameters.get(name).map_or("", String::as_str);
+    Filter::parse(resource, get("labelSelector"), get("fieldSelector"))
+}
+
+pub(super) fn is_true(parameters: &Parameters, name: &str) -> bool {
+    parameters
+        .get(name)
+        .is_some_and(|value| ["", "1", "true"].contains(&value.as_str()))
+}
+
+/// The revision to start after. `None` means the current state.
+pub(super) fn start_revision(parameters: &Parameters) -> Result<Option<Revision>, ApiError> {
+    match parameters.get("resourceVersion").map_or("", String::as_str) {
+        "" | "0" => Ok(None),
+        text => text
+            .parse()
+            .map(Some)
+            .map_err(|_| ApiError::bad_request(format!("invalid resource version {text:?}"))),
+    }
+}

@@ -1,0 +1,623 @@
+//! Kubernetes semantics of the API objects, without HTTP.
+
+use std::thread;
+
+use konex::api::{
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Registry, Resource,
+    RowObject, Scope, table,
+};
+use konex::datastore::Store;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Fixture {
+    registry: Registry,
+    dir: TempDir,
+}
+
+fn scope(plural: &str, namespace: Option<&str>) -> Scope {
+    Scope {
+        resource: Resource::find(plural).expect("resource"),
+        namespace: namespace.map(str::to_owned),
+    }
+}
+
+fn pods(namespace: &str) -> Scope {
+    scope("pods", Some(namespace))
+}
+
+fn namespaces() -> Scope {
+    scope("namespaces", None)
+}
+
+fn pod(name: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "labels": {"app": name}},
+        "spec": {"containers": [{"name": "main", "image": "nginx:1"}]},
+    })
+}
+
+fn grace(seconds: i64) -> DeleteOptions {
+    DeleteOptions {
+        grace_period_seconds: Some(seconds),
+        ..DeleteOptions::default()
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let registry = Registry::new(store).expect("create registry");
+        Self { registry, dir }
+    }
+
+    /// Open the same data again, like a restarted server.
+    fn restart(self) -> Self {
+        let Self { registry, dir } = self;
+        drop(registry);
+        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let registry = Registry::new(store).expect("create registry");
+        Self { registry, dir }
+    }
+
+    fn try_create(&self, scope: &Scope, document: Value) -> Result<Value, ApiError> {
+        self.registry
+            .create(scope, document, FieldValidation::Strict)
+            .map(|written| written.object)
+    }
+
+    fn create(&self, scope: &Scope, document: Value) -> Value {
+        self.try_create(scope, document).expect("create object")
+    }
+
+    fn update(&self, scope: &Scope, part: Part, document: &Value) -> Result<Value, ApiError> {
+        let name = document["metadata"]["name"].as_str().expect("name");
+        self.registry
+            .update(scope, name, part, document, FieldValidation::Strict)
+            .map(|written| written.object)
+    }
+
+    fn merge(&self, scope: &Scope, name: &str, patch: &Value) -> Result<Value, ApiError> {
+        let (part, kind) = (Part::Main, PatchType::Merge);
+        self.registry
+            .patch(scope, name, part, kind, patch, FieldValidation::Strict)
+            .map(|written| written.object)
+    }
+
+    fn names(&self, scope: &Scope, labels: &str, fields: &str) -> Vec<String> {
+        let filter = Filter::parse(scope.resource, labels, fields).expect("selector");
+        let (items, _) = self.registry.list(scope, &filter).expect("list");
+        items
+            .iter()
+            .map(|item| item["metadata"]["name"].as_str().expect("name").to_owned())
+            .collect()
+    }
+
+    fn exists(&self, scope: &Scope, name: &str) -> bool {
+        match self.registry.get(scope, name) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!((error.code, error.reason), (404, "NotFound"));
+                false
+            }
+        }
+    }
+
+    fn bind(&self, name: &str, node: &str) -> Result<(), ApiError> {
+        let binding = json!({"target": {"kind": "Node", "name": node}});
+        self.registry.bind(&pods("default"), name, &binding)
+    }
+}
+
+fn fields(error: &ApiError) -> Vec<&str> {
+    assert_eq!((error.code, error.reason), (422, "Invalid"), "{error:?}");
+    let details = error.details.as_ref().expect("details");
+    let causes = details["causes"].as_array().expect("causes");
+    causes
+        .iter()
+        .map(|cause| cause["field"].as_str().expect("field"))
+        .collect()
+}
+
+#[test]
+fn system_namespaces_exist_and_survive_restarts() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.names(&namespaces(), "", ""),
+        ["default", "kube-system"]
+    );
+    let before = fixture.registry.get(&namespaces(), "default").expect("get");
+    assert_eq!(before["status"]["phase"], "Active");
+    assert_eq!(
+        before["metadata"]["labels"]["kubernetes.io/metadata.name"],
+        "default"
+    );
+    let fixture = fixture.restart();
+    let after = fixture.registry.get(&namespaces(), "default").expect("get");
+    assert_eq!(before, after);
+
+    let error = fixture
+        .registry
+        .delete(&namespaces(), "default", &DeleteOptions::default())
+        .expect_err("protected");
+    assert_eq!(error.code, 403);
+}
+
+#[test]
+fn creation_sets_metadata_defaults_and_status() {
+    let fixture = Fixture::new();
+    let mut document = pod("web");
+    document["metadata"]["uid"] = "chosen by the client".into();
+    document["status"] = json!({"phase": "Running"});
+    document["spec"]["containers"][0]["resources"] =
+        json!({"limits": {"cpu": "1", "memory": "1Gi"}});
+    let created = fixture.create(&pods("default"), document);
+
+    let metadata = &created["metadata"];
+    assert_eq!(metadata["namespace"], "default");
+    assert_eq!(metadata["generation"], 1);
+    assert_eq!(metadata["uid"].as_str().map(str::len), Some(36));
+    assert!(metadata["creationTimestamp"].is_string());
+    assert_eq!(
+        created["status"],
+        json!({"phase": "Pending", "qosClass": "Guaranteed"})
+    );
+    let spec = &created["spec"];
+    assert_eq!(spec["restartPolicy"], "Always");
+    assert_eq!(spec["terminationGracePeriodSeconds"], 30);
+    let container = &spec["containers"][0];
+    assert_eq!(container["imagePullPolicy"], "IfNotPresent");
+    assert_eq!(container["resources"]["requests"]["cpu"], "1");
+    assert_eq!(fixture.registry.get(&pods("default"), "web"), Ok(created));
+
+    let error = fixture
+        .try_create(&pods("default"), pod("web"))
+        .expect_err("exists");
+    assert_eq!((error.code, error.reason), (409, "AlreadyExists"));
+}
+
+#[test]
+fn untagged_and_latest_images_are_always_pulled() {
+    let fixture = Fixture::new();
+    for (index, (image, policy)) in [
+        ("nginx", "Always"),
+        ("nginx:latest", "Always"),
+        ("registry:5000/nginx", "Always"),
+        ("registry:5000/nginx:1", "IfNotPresent"),
+        ("nginx@sha256:abc", "IfNotPresent"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut document = pod(&format!("pod-{index}"));
+        document["spec"]["containers"][0]["image"] = image.into();
+        let created = fixture.create(&pods("default"), document);
+        let actual = &created["spec"]["containers"][0]["imagePullPolicy"];
+        assert_eq!(actual, policy, "{image}");
+    }
+}
+
+#[test]
+fn names_can_be_generated() {
+    let fixture = Fixture::new();
+    let mut document = pod("");
+    document["metadata"] = json!({"generateName": "web-"});
+    let first = fixture.create(&pods("default"), document.clone());
+    let second = fixture.create(&pods("default"), document);
+    let name = first["metadata"]["name"].as_str().expect("name");
+    assert!(name.starts_with("web-") && name.len() == 9, "{name}");
+    assert_ne!(first["metadata"]["name"], second["metadata"]["name"]);
+}
+
+#[test]
+fn invalid_objects_are_rejected_with_the_fields() {
+    let fixture = Fixture::new();
+    let check = |change: fn(&mut Value), expected: &[&str]| {
+        let mut document = pod("web");
+        change(&mut document);
+        let error = fixture
+            .try_create(&pods("default"), document)
+            .expect_err("invalid");
+        assert_eq!(fields(&error), expected);
+    };
+    check(
+        |pod| pod["metadata"]["name"] = "Web_1".into(),
+        &["metadata.name"],
+    );
+    check(
+        |pod| pod["metadata"]["labels"]["a b"] = "c".into(),
+        &["metadata.labels"],
+    );
+    check(
+        |pod| pod["spec"]["containers"] = json!([]),
+        &["spec.containers"],
+    );
+    check(
+        |pod| {
+            pod["spec"]["restartPolicy"] = "Sometimes".into();
+            pod["spec"]["containers"][0] = json!({
+                "name": "main",
+                "ports": [{"containerPort": 70000}],
+                "volumeMounts": [{"name": "missing", "mountPath": "/data"}],
+                "resources": {"requests": {"cpu": "2"}, "limits": {"cpu": "1500m"}},
+            });
+        },
+        &[
+            "spec.restartPolicy",
+            "spec.containers[0].image",
+            "spec.containers[0].ports[0].containerPort",
+            "spec.containers[0].volumeMounts[0].name",
+            "spec.containers[0].resources.requests[cpu]",
+        ],
+    );
+    check(
+        |pod| {
+            let container = pod["spec"]["containers"][0].clone();
+            pod["spec"]["initContainers"] = json!([container]);
+        },
+        &["spec.containers[0].name"],
+    );
+    assert_eq!(fixture.names(&pods("default"), "", ""), [""; 0]);
+}
+
+#[test]
+fn malformed_objects_never_reach_the_defaults() {
+    let fixture = Fixture::new();
+    for document in [
+        json!([]),
+        json!("text"),
+        json!({"metadata": 1}),
+        json!({"kind": "Node", "metadata": {"name": "a"}}),
+        json!({"metadata": {"name": "a", "namespace": "other"}}),
+        json!({"metadata": {"name": "a", "resourceVersion": "1"}}),
+        json!({"metadata": {"name": "a"}, "spec": "text"}),
+        json!({"metadata": {"name": "a"}, "spec": {"containers": {"name": "a"}}}),
+        json!({"metadata": {"name": "a"}, "spec": {"containers": ["a"]}}),
+        json!({"metadata": {"name": "a"}, "spec": {"containers": [{"name": "a", "resources": 1}]}}),
+    ] {
+        let error = fixture
+            .try_create(&pods("default"), document.clone())
+            .expect_err("malformed");
+        assert_eq!(error.code, 400, "{document} {error:?}");
+    }
+    let error = fixture
+        .try_create(&pods("default"), json!({"metadata": {"name": "a"}}))
+        .expect_err("no spec");
+    assert_eq!(fields(&error), ["spec.containers"]);
+}
+
+#[test]
+fn unknown_fields_are_reported_and_kept() {
+    let fixture = Fixture::new();
+    let mut document = pod("web");
+    document["spec"]["containers"][0]["imagee"] = "x".into();
+    let error = fixture
+        .try_create(&pods("default"), document.clone())
+        .expect_err("unknown field");
+    assert_eq!(error.code, 400);
+    assert!(
+        error.message.contains("spec.containers[0].imagee"),
+        "{error:?}"
+    );
+
+    let create = |document, validation| {
+        let written = fixture
+            .registry
+            .create(&pods("default"), document, validation);
+        written.expect("create")
+    };
+    let written = create(document.clone(), FieldValidation::Warn);
+    assert_eq!(written.warnings.len(), 1);
+    assert_eq!(written.object["spec"]["containers"][0]["imagee"], "x");
+    document["metadata"]["name"] = "other".into();
+    assert!(
+        create(document, FieldValidation::Ignore)
+            .warnings
+            .is_empty()
+    );
+
+    // Fields that are already there do not get in the way of other changes.
+    let patch = json!({"metadata": {"labels": {"a": "b"}}});
+    fixture
+        .merge(&pods("default"), "web", &patch)
+        .expect("patch");
+}
+
+#[test]
+fn updates_detect_conflicts_and_keep_managed_fields() {
+    let fixture = Fixture::new();
+    let created = fixture.create(&pods("default"), pod("web"));
+    let mut changed = created.clone();
+    changed["spec"]["containers"][0]["image"] = "nginx:2".into();
+    changed["status"]["phase"] = "Running".into();
+    changed["metadata"]["creationTimestamp"] = "2000-01-01T00:00:00Z".into();
+    let updated = fixture
+        .update(&pods("default"), Part::Main, &changed)
+        .expect("update");
+    assert_eq!(updated["metadata"]["generation"], 2);
+    assert_eq!(updated["status"], created["status"]);
+    assert_eq!(
+        updated["metadata"]["creationTimestamp"],
+        created["metadata"]["creationTimestamp"]
+    );
+
+    let error = fixture
+        .update(&pods("default"), Part::Main, &changed)
+        .expect_err("outdated");
+    assert_eq!((error.code, error.reason), (409, "Conflict"));
+
+    // The same content again does not create a new version.
+    let same = fixture
+        .update(&pods("default"), Part::Main, &updated)
+        .expect("update");
+    assert_eq!(same, updated);
+
+    let mut other = updated.clone();
+    other["metadata"]["uid"] = "other".into();
+    let error = fixture
+        .update(&pods("default"), Part::Main, &other)
+        .expect_err("other uid");
+    assert_eq!(error.code, 409);
+
+    let mut status = updated.clone();
+    status["status"]["phase"] = "Running".into();
+    status["spec"]["containers"][0]["image"] = "ignored".into();
+    let updated = fixture
+        .update(&pods("default"), Part::Status, &status)
+        .expect("update status");
+    assert_eq!(updated["status"]["phase"], "Running");
+    assert_eq!(updated["spec"]["containers"][0]["image"], "nginx:2");
+    assert_eq!(updated["metadata"]["generation"], 2);
+
+    let missing = fixture.update(&pods("default"), Part::Main, &pod("missing"));
+    assert_eq!(missing.expect_err("missing").code, 404);
+}
+
+#[test]
+fn most_pod_fields_cannot_change() {
+    let fixture = Fixture::new();
+    fixture.create(&pods("default"), pod("web"));
+    for patch in [
+        json!({"spec": {"nodeName": "a"}}),
+        json!({"spec": {"restartPolicy": "Never"}}),
+        json!({"spec": {"containers": [{"name": "other", "image": "nginx:1"}]}}),
+    ] {
+        let error = fixture
+            .merge(&pods("default"), "web", &patch)
+            .expect_err("immutable");
+        assert_eq!(fields(&error), ["spec"], "{patch}");
+    }
+    let patch = json!({"spec": {"tolerations": [{"operator": "Exists"}]}});
+    fixture
+        .merge(&pods("default"), "web", &patch)
+        .expect("add toleration");
+    let patch = json!({"spec": {"tolerations": null}});
+    let error = fixture
+        .merge(&pods("default"), "web", &patch)
+        .expect_err("remove toleration");
+    assert_eq!(fields(&error), ["spec"]);
+}
+
+#[test]
+fn concurrent_patches_are_all_applied() {
+    let fixture = Fixture::new();
+    fixture.create(&pods("default"), pod("web"));
+    thread::scope(|threads| {
+        for worker in 0..4 {
+            let fixture = &fixture;
+            threads.spawn(move || {
+                for index in 0..10 {
+                    let key = format!("key-{worker}-{index}");
+                    let patch = json!({"metadata": {"annotations": {key: "x"}}});
+                    fixture
+                        .merge(&pods("default"), "web", &patch)
+                        .expect("patch");
+                }
+            });
+        }
+    });
+    let web = fixture.registry.get(&pods("default"), "web").expect("get");
+    let annotations = web["metadata"]["annotations"]
+        .as_object()
+        .expect("annotations");
+    assert_eq!(annotations.len(), 40);
+}
+
+#[test]
+fn selectors_filter_lists() {
+    let fixture = Fixture::new();
+    fixture.create(&namespaces(), json!({"metadata": {"name": "other"}}));
+    for name in ["a", "b"] {
+        fixture.create(&pods("default"), pod(name));
+    }
+    fixture.create(&pods("other"), pod("c"));
+    fixture.bind("b", "node-1").expect("bind");
+    let all = scope("pods", None);
+    assert_eq!(fixture.names(&all, "", ""), ["a", "b", "c"]);
+    assert_eq!(fixture.names(&pods("other"), "", ""), ["c"]);
+    assert_eq!(fixture.names(&all, "app in (a,c)", ""), ["a", "c"]);
+    assert_eq!(
+        fixture.names(&all, "app!=a", "metadata.namespace=default"),
+        ["b"]
+    );
+    assert_eq!(fixture.names(&all, "", "spec.nodeName="), ["a", "c"]);
+    assert_eq!(fixture.names(&all, "", "spec.nodeName=node-1"), ["b"]);
+    assert!(Filter::parse(all.resource, "", "spec.unknown=1").is_err());
+}
+
+#[test]
+fn a_pod_is_bound_once() {
+    let fixture = Fixture::new();
+    fixture.create(&pods("default"), pod("web"));
+    fixture.bind("web", "node-1").expect("bind");
+    let web = fixture.registry.get(&pods("default"), "web").expect("get");
+    assert_eq!(web["spec"]["nodeName"], "node-1");
+    assert_eq!(web["status"]["conditions"][0]["type"], "PodScheduled");
+    assert_eq!(fixture.bind("web", "node-2").expect_err("bound").code, 409);
+    assert_eq!(
+        fixture.bind("missing", "node-1").expect_err("missing").code,
+        404
+    );
+}
+
+#[test]
+fn running_pods_are_deleted_gracefully() {
+    let fixture = Fixture::new();
+    let scope = pods("default");
+    let delete = |options: &DeleteOptions| fixture.registry.delete(&scope, "web", options);
+
+    // Nothing has to stop before the pod has a node.
+    fixture.create(&scope, pod("web"));
+    let deleted = delete(&DeleteOptions::default()).expect("delete");
+    assert!(matches!(deleted, Deleted::Removed(_)));
+
+    fixture.create(&scope, pod("web"));
+    fixture.bind("web", "node-1").expect("bind");
+    let marked = |options: &DeleteOptions| match delete(options).expect("delete") {
+        Deleted::Terminating(pod) => pod["metadata"]["deletionGracePeriodSeconds"].clone(),
+        Deleted::Removed(_) => panic!("removed too early"),
+    };
+    assert_eq!(marked(&DeleteOptions::default()), 30);
+    assert_eq!(marked(&grace(5)), 5, "a deletion can be shortened");
+    assert_eq!(marked(&grace(60)), 5, "a deletion cannot be extended");
+    assert!(matches!(delete(&grace(0)), Ok(Deleted::Removed(_))));
+    assert!(!fixture.exists(&scope, "web"));
+}
+
+#[test]
+fn deletion_preconditions_are_checked() {
+    let fixture = Fixture::new();
+    let created = fixture.create(&pods("default"), pod("web"));
+    let with_uid = |uid: &str| DeleteOptions {
+        uid: Some(uid.to_owned()),
+        ..DeleteOptions::default()
+    };
+    let error = fixture
+        .registry
+        .delete(&pods("default"), "web", &with_uid("other"))
+        .expect_err("other uid");
+    assert_eq!(error.code, 409);
+    let uid = created["metadata"]["uid"].as_str().expect("uid");
+    fixture
+        .registry
+        .delete(&pods("default"), "web", &with_uid(uid))
+        .expect("delete");
+}
+
+#[test]
+fn finalizers_delay_a_deletion() {
+    let fixture = Fixture::new();
+    let nodes = scope("nodes", None);
+    let node = json!({"metadata": {"name": "a", "finalizers": ["example.com/cleanup"]}});
+    fixture.create(&nodes, node);
+    let deleted = fixture
+        .registry
+        .delete(&nodes, "a", &DeleteOptions::default());
+    assert!(matches!(deleted, Ok(Deleted::Terminating(_))));
+    assert!(fixture.exists(&nodes, "a"));
+    let patch = json!({"metadata": {"finalizers": null}});
+    fixture
+        .merge(&nodes, "a", &patch)
+        .expect("remove finalizer");
+    assert!(!fixture.exists(&nodes, "a"));
+}
+
+#[test]
+fn deleting_a_namespace_removes_its_contents_first() {
+    let fixture = Fixture::new();
+    fixture.create(&namespaces(), json!({"metadata": {"name": "demo"}}));
+    let scope = pods("demo");
+    fixture.create(&scope, pod("idle"));
+    fixture.create(&scope, pod("running"));
+    let binding = json!({"target": {"name": "node-1"}});
+    fixture
+        .registry
+        .bind(&scope, "running", &binding)
+        .expect("bind");
+
+    let options = DeleteOptions::default();
+    let delete = || fixture.registry.delete(&namespaces(), "demo", &options);
+    assert!(matches!(delete(), Ok(Deleted::Terminating(_))));
+    assert_eq!(fixture.names(&scope, "", ""), ["running"]);
+    let demo = fixture.registry.get(&namespaces(), "demo").expect("get");
+    assert_eq!(demo["status"]["phase"], "Terminating");
+    let error = fixture
+        .try_create(&scope, pod("late"))
+        .expect_err("terminating");
+    assert_eq!(error.code, 403);
+
+    // An interrupted deletion continues, but still waits for the running pod.
+    let fixture = fixture.restart();
+    assert!(fixture.exists(&namespaces(), "demo"));
+    fixture
+        .registry
+        .delete(&scope, "running", &grace(0))
+        .expect("delete");
+    assert!(!fixture.exists(&namespaces(), "demo"));
+    let error = fixture
+        .try_create(&scope, pod("late"))
+        .expect_err("no namespace");
+    assert_eq!(error.code, 404);
+}
+
+#[test]
+fn no_object_outlives_its_namespace() {
+    let fixture = Fixture::new();
+    for _ in 0..10 {
+        fixture.create(&namespaces(), json!({"metadata": {"name": "demo"}}));
+        thread::scope(|threads| {
+            for worker in 0..3 {
+                let fixture = &fixture;
+                threads.spawn(move || {
+                    for index in 0..10 {
+                        let name = format!("pod-{worker}-{index}");
+                        if let Err(error) = fixture.try_create(&pods("demo"), pod(&name)) {
+                            assert!([403, 404].contains(&error.code), "{error:?}");
+                        }
+                    }
+                });
+            }
+            fixture
+                .registry
+                .delete(&namespaces(), "demo", &DeleteOptions::default())
+                .expect("delete");
+        });
+        assert!(!fixture.exists(&namespaces(), "demo"));
+        assert_eq!(fixture.names(&pods("demo"), "", ""), [""; 0]);
+    }
+}
+
+#[test]
+fn tables_show_what_kubectl_prints() {
+    let web = json!({
+        "metadata": {"name": "web", "creationTimestamp": "2000-01-01T00:00:00Z"},
+        "spec": {"containers": [{}, {}], "nodeName": "node-1"},
+        "status": {"phase": "Running", "podIP": "10.0.0.1", "containerStatuses": [
+            {"ready": true, "restartCount": 1, "state": {"running": {}}},
+            {"ready": false, "restartCount": 2,
+             "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+        ]},
+    });
+    let pods = Resource::find("pods").expect("pods");
+    let table = table(pods, &[web], json!({}), RowObject::Metadata);
+    let row = &table["rows"][0];
+    let cells = row["cells"].as_array().expect("cells");
+    assert_eq!(
+        cells.len(),
+        table["columnDefinitions"].as_array().map_or(0, Vec::len)
+    );
+    assert_eq!(
+        cells[..4],
+        [
+            json!("web"),
+            json!("1/2"),
+            json!("CrashLoopBackOff"),
+            json!("3")
+        ]
+    );
+    assert_eq!(cells[5..7], [json!("10.0.0.1"), json!("node-1")]);
+    assert_eq!(row["object"]["kind"], "PartialObjectMetadata");
+}

@@ -1,0 +1,253 @@
+//! Validation rules shared by all resource types.
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use super::document::{at, items, text};
+use super::error::Cause;
+use super::resource::Resource;
+
+const LABEL_RULE: &str = "must consist of at most 63 lower case alphanumeric characters or '-', \
+                          and must start and end with an alphanumeric character";
+const SUBDOMAIN_RULE: &str = "must consist of at most 253 lower case alphanumeric characters, '-' \
+                              or '.', and must start and end with an alphanumeric character";
+const QUALIFIED_RULE: &str = "must be at most 63 alphanumeric characters, '-', '_' or '.', start \
+                              and end with an alphanumeric character, and can have a DNS subdomain \
+                              prefix followed by '/'";
+const MAX_ANNOTATIONS: usize = 256 * 1024;
+
+/// Whether `text` is a DNS label as defined by RFC 1123.
+pub(crate) fn is_dns_label(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    bytes.len() <= 63
+        && bytes.first().is_some_and(is_alphanumeric)
+        && bytes.last().is_some_and(is_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| is_alphanumeric(byte) || *byte == b'-')
+}
+
+/// Whether `text` is a DNS subdomain as defined by RFC 1123. Like Kubernetes, this does not limit
+/// the length of the single labels.
+pub(crate) fn is_dns_subdomain(text: &str) -> bool {
+    text.len() <= 253
+        && text.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            let is_alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+            bytes.first().is_some_and(is_alphanumeric)
+                && bytes.last().is_some_and(is_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|byte| is_alphanumeric(byte) || *byte == b'-')
+        })
+}
+
+/// Whether `text` is valid as a label value or as the last part of a label key.
+pub(super) fn is_label_value(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.is_empty()
+        || bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte))
+}
+
+pub(super) fn is_qualified_name(text: &str) -> bool {
+    let (prefix_is_valid, name) = match text.split_once('/') {
+        Some((prefix, name)) => (is_dns_subdomain(prefix), name),
+        None => (true, text),
+    };
+    prefix_is_valid && !name.is_empty() && is_label_value(name)
+}
+
+pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<Cause>) {
+    let name = at(document, &["metadata", "name"]);
+    match name.as_str().unwrap_or_default() {
+        "" => causes.push(Cause::required(
+            "metadata.name",
+            "name or generateName is required",
+        )),
+        text if resource.kind == "Namespace" && !is_dns_label(text) => {
+            causes.push(Cause::invalid("metadata.name", name, LABEL_RULE));
+        }
+        text if !is_dns_subdomain(text) => {
+            causes.push(Cause::invalid("metadata.name", name, SUBDOMAIN_RULE));
+        }
+        _ => {}
+    }
+
+    let labels = at(document, &["metadata", "labels"]).as_object();
+    for (key, value) in labels.into_iter().flatten() {
+        if !is_qualified_name(key) {
+            let key = Value::from(key.as_str());
+            causes.push(Cause::invalid("metadata.labels", &key, QUALIFIED_RULE));
+        }
+        if !value.as_str().is_some_and(is_label_value) {
+            causes.push(Cause::invalid(
+                "metadata.labels",
+                value,
+                "must be empty or at most 63 alphanumeric characters, '-', '_' or '.', and must \
+                 start and end with an alphanumeric character",
+            ));
+        }
+    }
+
+    let annotations = at(document, &["metadata", "annotations"]).as_object();
+    let mut size = 0;
+    for (key, value) in annotations.into_iter().flatten() {
+        if !is_qualified_name(&key.to_ascii_lowercase()) {
+            let key = Value::from(key.as_str());
+            causes.push(Cause::invalid("metadata.annotations", &key, QUALIFIED_RULE));
+        }
+        size += key.len() + value.as_str().map_or(0, str::len);
+    }
+    if size > MAX_ANNOTATIONS {
+        causes.push(Cause {
+            field: "metadata.annotations".to_owned(),
+            reason: "FieldValueTooLong",
+            message: format!("Too long: must have at most {MAX_ANNOTATIONS} bytes"),
+        });
+    }
+
+    for (index, finalizer) in items(at(document, &["metadata", "finalizers"]))
+        .iter()
+        .enumerate()
+    {
+        if !finalizer.as_str().is_some_and(is_qualified_name) {
+            let field = format!("metadata.finalizers[{index}]");
+            causes.push(Cause::invalid(field, finalizer, QUALIFIED_RULE));
+        }
+    }
+}
+
+/// Check an optional field against the allowed values.
+pub(super) fn one_of(
+    document: &Value,
+    path: &[&str],
+    field: &str,
+    allowed: &[&str],
+    causes: &mut Vec<Cause>,
+) {
+    if at(document, path).is_null() {
+        return;
+    }
+    let value = text(document, path);
+    if !allowed.contains(&value) {
+        causes.push(Cause::unsupported(field, value, allowed));
+    }
+}
+
+/// Check that the entries of a list have valid and different names. Returns the names.
+pub(super) fn unique_names<'a>(
+    list: &'a Value,
+    field: &str,
+    seen: &mut HashSet<&'a str>,
+    causes: &mut Vec<Cause>,
+) {
+    for (index, item) in items(list).iter().enumerate() {
+        let field = format!("{field}[{index}].name");
+        let name = text(item, &["name"]);
+        if name.is_empty() {
+            causes.push(Cause::required(field, ""));
+        } else if !is_dns_label(name) {
+            causes.push(Cause::invalid(field, &item["name"], LABEL_RULE));
+        } else if !seen.insert(name) {
+            causes.push(Cause::duplicate(field, name));
+        }
+    }
+}
+
+/// Parse a Kubernetes quantity such as `100m`, `1.5Gi` or `1e3`.
+pub(super) fn quantity(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return Some(number);
+    }
+    let text = value.as_str()?;
+    let suffixes = [
+        ("Ki", 1024.0),
+        ("Mi", 1024f64.powi(2)),
+        ("Gi", 1024f64.powi(3)),
+        ("Ti", 1024f64.powi(4)),
+        ("Pi", 1024f64.powi(5)),
+        ("Ei", 1024f64.powi(6)),
+        ("n", 1e-9),
+        ("u", 1e-6),
+        ("m", 1e-3),
+        ("k", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("T", 1e12),
+        ("P", 1e15),
+        ("E", 1e18),
+    ];
+    let (number, factor) = suffixes
+        .iter()
+        .find_map(|(suffix, factor)| Some((text.strip_suffix(suffix)?, *factor)))
+        .unwrap_or((text, 1.0));
+    // Rust also accepts words such as "inf", which are not quantities.
+    let is_number = number
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte));
+    let number: f64 = number.parse().ok().filter(|_| is_number)?;
+    number.is_finite().then_some(number * factor)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{is_dns_label, is_dns_subdomain, is_qualified_name, quantity};
+
+    #[test]
+    fn names_follow_the_dns_rules() {
+        for name in ["a", "my-pc", "a.b-c.d1", "0"] {
+            assert!(is_dns_subdomain(name), "{name}");
+        }
+        for name in [
+            "",
+            "My-PC",
+            "my_pc",
+            "-a",
+            "a-",
+            "a..b",
+            "a.",
+            "ä",
+            &"a".repeat(254),
+        ] {
+            assert!(!is_dns_subdomain(name), "{name}");
+        }
+        assert!(is_dns_label(&"a".repeat(63)));
+        assert!(!is_dns_label(&"a".repeat(64)) && !is_dns_label("a.b"));
+    }
+
+    #[test]
+    fn label_keys_can_have_a_prefix() {
+        for name in ["app", "example.com/App_1", "a.b"] {
+            assert!(is_qualified_name(name), "{name}");
+        }
+        for name in ["", "/a", "a/", "a/b/c", "A.com/b", "a b"] {
+            assert!(!is_qualified_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn quantities_have_units() {
+        for (value, expected) in [
+            (json!("100m"), Some(0.1)),
+            (json!("1.5Gi"), Some(1_610_612_736.0)),
+            (json!("1e3"), Some(1000.0)),
+            (json!("2E"), Some(2e18)),
+            (json!(2), Some(2.0)),
+            (json!("inf"), None),
+            (json!("1 Gi"), None),
+            (json!(""), None),
+            (json!("Gi"), None),
+        ] {
+            assert_eq!(quantity(&value), expected, "{value}");
+        }
+    }
+}

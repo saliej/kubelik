@@ -1,0 +1,687 @@
+//! Kubernetes API semantics on top of the datastore, independent of HTTP.
+//!
+//! All calls block, like those of the datastore.
+
+mod document;
+mod error;
+mod namespace;
+mod node;
+mod patch;
+mod pod;
+mod resource;
+mod selector;
+mod table;
+mod validation;
+
+use std::collections::HashSet;
+use std::sync::{PoisonError, RwLock};
+
+use serde_json::{Value, json};
+use time::Duration;
+
+pub use error::{ApiError, Cause};
+pub use resource::{RESOURCES, Resource};
+pub use selector::Filter;
+pub use table::{RowObject, table};
+pub(crate) use validation::is_dns_subdomain;
+
+use crate::datastore::{Object, ResourceKey, Revision, Selector, Store, StoreError, Watch};
+use document::{
+    at, has_finalizers, is_deleting, name, new_uid, object_mut, random_suffix, remove_metadata,
+    set_metadata, text, timestamp, unknown_fields,
+};
+use resource::{NAMESPACES, PODS};
+
+/// How often a generated name is replaced when it is already taken.
+const NAME_ATTEMPTS: usize = 8;
+
+/// A resource type in one namespace, in all namespaces, or without namespaces.
+#[derive(Clone)]
+pub struct Scope {
+    pub resource: &'static Resource,
+    pub namespace: Option<String>,
+}
+
+impl Scope {
+    fn key(&self, name: &str) -> ResourceKey {
+        let namespace = self.namespace.as_deref().unwrap_or_default();
+        ResourceKey::new("", self.resource.plural, namespace, name)
+    }
+
+    fn selector(&self) -> Selector {
+        Selector::new("", self.resource.plural, self.namespace.as_deref())
+    }
+}
+
+/// What to do with fields that the resource type does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldValidation {
+    Ignore,
+    Warn,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchType {
+    Merge,
+    Strategic,
+}
+
+/// Which part of an object a request changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// Everything except the status.
+    Main,
+    Status,
+}
+
+/// A stored object and warnings for the client.
+#[derive(Debug)]
+pub struct Written {
+    pub object: Value,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeleteOptions {
+    pub grace_period_seconds: Option<i64>,
+    pub uid: Option<String>,
+    pub resource_version: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Deleted {
+    /// The object is gone. Contains its last state.
+    Removed(Value),
+    /// The object is marked and is removed later.
+    Terminating(Value),
+}
+
+/// Reads and writes API objects.
+pub struct Registry {
+    store: Store,
+    /// Creating an object in a namespace takes a read lock, and removing a namespace takes the
+    /// write lock. This prevents objects without a namespace.
+    namespaces: RwLock<()>,
+}
+
+impl Registry {
+    /// Create the system namespaces and continue interrupted namespace deletions.
+    pub fn new(store: Store) -> Result<Self, ApiError> {
+        let registry = Self {
+            store,
+            namespaces: RwLock::new(()),
+        };
+        let scope = Scope {
+            resource: &NAMESPACES,
+            namespace: None,
+        };
+        for name in namespace::PROTECTED {
+            let document = json!({"metadata": {"name": name}});
+            match registry.create(&scope, document, FieldValidation::Strict) {
+                Err(error) if error.reason != "AlreadyExists" => return Err(error),
+                _ => {}
+            }
+        }
+        for namespace in registry.list(&scope, &Filter::default())?.0 {
+            registry.finish_namespace(name(&namespace))?;
+        }
+        Ok(registry)
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn get(&self, scope: &Scope, name: &str) -> Result<Value, ApiError> {
+        Ok(to_document(self.find(scope, name)?))
+    }
+
+    /// Return the matching objects and the revision of the list.
+    pub fn list(&self, scope: &Scope, filter: &Filter) -> Result<(Vec<Value>, Revision), ApiError> {
+        let list = self.store.list(&scope.selector())?;
+        let documents = list.items.into_iter().map(to_document);
+        Ok((
+            documents
+                .filter(|document| filter.matches(document))
+                .collect(),
+            list.revision,
+        ))
+    }
+
+    pub fn watch(&self, scope: &Scope, after: Revision) -> Result<Watch, ApiError> {
+        Ok(self.store.watch(scope.selector(), after)?)
+    }
+
+    pub fn create(
+        &self,
+        scope: &Scope,
+        mut document: Value,
+        validation: FieldValidation,
+    ) -> Result<Written, ApiError> {
+        let resource = scope.resource;
+        set_identity(scope, &mut document)?;
+        if !text(&document, &["metadata", "resourceVersion"]).is_empty() {
+            return Err(ApiError::bad_request(
+                "resourceVersion should not be set on objects to be created",
+            ));
+        }
+        let warnings = check_fields(resource, &document, None, validation)?;
+
+        let prefix = text(&document, &["metadata", "generateName"]).to_owned();
+        let generated = name(&document).is_empty() && !prefix.is_empty();
+        for key in [
+            "resourceVersion",
+            "managedFields",
+            "selfLink",
+            "deletionTimestamp",
+            "deletionGracePeriodSeconds",
+            "generation",
+        ] {
+            remove_metadata(&mut document, key);
+        }
+        set_metadata(&mut document, "uid", new_uid());
+        set_metadata(
+            &mut document,
+            "creationTimestamp",
+            timestamp(Duration::ZERO),
+        );
+        if resource.has_generation {
+            set_metadata(&mut document, "generation", 1);
+        }
+
+        // Held until the object is stored, so that the namespace cannot disappear in between.
+        let _guard = self
+            .namespaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        for attempt in 1.. {
+            if generated {
+                set_metadata(
+                    &mut document,
+                    "name",
+                    format!("{prefix}{}", random_suffix()),
+                );
+            }
+            (resource.set_defaults)(&mut document);
+            (resource.prepare)(&mut document);
+            let mut causes = Vec::new();
+            validation::metadata(resource, &document, &mut causes);
+            (resource.validate)(&document, &mut causes);
+            let name = name(&document).to_owned();
+            if !causes.is_empty() {
+                return Err(ApiError::invalid(resource, &name, causes));
+            }
+            self.check_namespace(scope, &name)?;
+            match self.store.create(&scope.key(&name), document.clone()) {
+                Ok(object) => {
+                    return Ok(Written {
+                        object: to_document(object),
+                        warnings,
+                    });
+                }
+                Err(StoreError::AlreadyExists(_)) if generated && attempt < NAME_ATTEMPTS => {}
+                Err(StoreError::AlreadyExists(_)) => {
+                    return Err(ApiError::already_exists(resource, &name));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!("the loop only ends by returning")
+    }
+
+    /// Replace an object. With a `resourceVersion`, only if it has not changed since then.
+    pub fn update(
+        &self,
+        scope: &Scope,
+        name: &str,
+        part: Part,
+        document: &Value,
+        validation: FieldValidation,
+    ) -> Result<Written, ApiError> {
+        self.modify(scope, name, part, validation, |_| {
+            let mut new = document.clone();
+            set_identity(scope, &mut new)?;
+            Ok(new)
+        })
+    }
+
+    pub fn patch(
+        &self,
+        scope: &Scope,
+        name: &str,
+        part: Part,
+        patch_type: PatchType,
+        patch: &Value,
+        validation: FieldValidation,
+    ) -> Result<Written, ApiError> {
+        if !patch.is_object() {
+            return Err(ApiError::bad_request("the patch must be an object"));
+        }
+        self.modify(scope, name, part, validation, |old| {
+            let mut new = old.clone();
+            match patch_type {
+                PatchType::Merge => patch::merge(&mut new, patch),
+                PatchType::Strategic => patch::strategic(&mut new, patch)
+                    .map_err(|error| ApiError::bad_request(format!("invalid patch: {error}")))?,
+            }
+            set_identity(scope, &mut new)?;
+            Ok(new)
+        })
+    }
+
+    /// Assign a Pod to a node.
+    pub fn bind(&self, scope: &Scope, name: &str, binding: &Value) -> Result<(), ApiError> {
+        let node = text(binding, &["target", "name"]);
+        if node.is_empty() {
+            let cause = Cause::required("target.name", "");
+            return Err(ApiError::invalid(&PODS, name, vec![cause]));
+        }
+        loop {
+            let object = self.find(scope, name)?;
+            let mut pod = object.value;
+            let assigned = text(&pod, &["spec", "nodeName"]);
+            if is_deleting(&pod) {
+                let detail = "the pod is being deleted and cannot be assigned to a node";
+                return Err(ApiError::conflict(&PODS, name, detail));
+            }
+            if !assigned.is_empty() {
+                let detail = format!("the pod is already assigned to node {assigned:?}");
+                return Err(ApiError::conflict(&PODS, name, &detail));
+            }
+            pod["spec"]["nodeName"] = node.into();
+            let conditions = json!({"status": {"conditions": [{
+                "type": "PodScheduled",
+                "status": "True",
+                "lastProbeTime": null,
+                "lastTransitionTime": timestamp(Duration::ZERO),
+            }]}});
+            patch::strategic(&mut pod, &conditions).map_err(ApiError::bad_request)?;
+            match self.store.update(&object.key, object.revision, pod) {
+                Ok(_) => return Ok(()),
+                // Changed in the meantime. Decide again.
+                Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn delete(
+        &self,
+        scope: &Scope,
+        name: &str,
+        options: &DeleteOptions,
+    ) -> Result<Deleted, ApiError> {
+        if scope.resource.kind == "Namespace" && namespace::PROTECTED.contains(&name) {
+            let detail = "this namespace may not be deleted";
+            return Err(ApiError::forbidden(scope.resource, name, detail));
+        }
+        let deleted = self.mark_or_remove(scope, name, options)?;
+        if scope.resource.kind == "Namespace" {
+            self.finish_namespace(name)?;
+        } else if let (Deleted::Removed(_), Some(namespace)) = (&deleted, &scope.namespace) {
+            self.finish_namespace(namespace)?;
+        }
+        Ok(deleted)
+    }
+
+    /// Remove an object, or mark it if something else has to finish first.
+    fn mark_or_remove(
+        &self,
+        scope: &Scope,
+        name: &str,
+        options: &DeleteOptions,
+    ) -> Result<Deleted, ApiError> {
+        let resource = scope.resource;
+        loop {
+            let object = self.find(scope, name)?;
+            let (key, revision) = (object.key.clone(), object.revision);
+            let mut document = to_document(object);
+            let unexpected = |wanted: &Option<String>, field| {
+                wanted
+                    .as_deref()
+                    .is_some_and(|wanted| wanted != text(&document, &["metadata", field]))
+            };
+            if unexpected(&options.uid, "uid")
+                || unexpected(&options.resource_version, "resourceVersion")
+            {
+                let detail = "the precondition of the request does not match the object";
+                return Err(ApiError::conflict(resource, name, detail));
+            }
+
+            let is_pod = resource.kind == "Pod";
+            let was_deleting = is_deleting(&document);
+            let grace = if is_pod {
+                pod_grace_period(&document, options.grace_period_seconds)
+            } else {
+                0
+            };
+            let result = if grace == 0 && !has_finalizers(&document) && resource.kind != "Namespace"
+            {
+                self.store
+                    .delete(&key, Some(revision))
+                    .map(|object| Deleted::Removed(to_document(object)))
+            } else {
+                let previous = at(&document, &["metadata", "deletionGracePeriodSeconds"]).as_i64();
+                // Repeating a deletion can only make it faster.
+                if was_deleting && (!is_pod || previous.is_some_and(|previous| previous <= grace)) {
+                    return Ok(Deleted::Terminating(document));
+                }
+                let deadline = timestamp(Duration::seconds(grace));
+                set_metadata(&mut document, "deletionTimestamp", deadline);
+                set_metadata(&mut document, "deletionGracePeriodSeconds", grace);
+                if resource.kind == "Namespace"
+                    && let Some(status) = object_mut(&mut document, "status")
+                {
+                    status.insert("phase".to_owned(), "Terminating".into());
+                }
+                remove_metadata(&mut document, "resourceVersion");
+                self.store
+                    .update(&key, revision, document)
+                    .map(|object| Deleted::Terminating(to_document(object)))
+            };
+            match result {
+                Ok(deleted) => return Ok(deleted),
+                // Changed in the meantime. Decide again.
+                Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Delete the contents of a terminating namespace, and the namespace itself once it is empty.
+    ///
+    /// Called whenever something happens that can complete a deletion.
+    fn finish_namespace(&self, name: &str) -> Result<(), ApiError> {
+        let scope = Scope {
+            resource: &NAMESPACES,
+            namespace: None,
+        };
+        let key = scope.key(name);
+        let is_terminating = |object: &Option<Object>| {
+            object
+                .as_ref()
+                .is_some_and(|object| is_deleting(&object.value))
+        };
+        // Usually the namespace is not terminating. Find out without blocking others.
+        if !is_terminating(&self.store.get(&key)?) {
+            return Ok(());
+        }
+
+        let _guard = self
+            .namespaces
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut is_empty = true;
+        for resource in RESOURCES.into_iter().filter(|resource| resource.namespaced) {
+            let contents = Scope {
+                resource,
+                namespace: Some(name.to_owned()),
+            };
+            for object in self.store.list(&contents.selector())?.items {
+                let options = DeleteOptions::default();
+                match self.mark_or_remove(&contents, &object.key.name, &options) {
+                    Ok(Deleted::Removed(_)) => {}
+                    Ok(Deleted::Terminating(_)) => is_empty = false,
+                    Err(error) if error.reason == "NotFound" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        while is_empty
+            && let Some(object) = self.store.get(&key)?
+            && is_deleting(&object.value)
+            && !has_finalizers(&object.value)
+        {
+            match self.store.delete(&key, Some(object.revision)) {
+                Ok(_) | Err(StoreError::NotFound(_)) => break,
+                Err(StoreError::Conflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Change an object. Repeats `change` with the latest version if there is a conflict, unless
+    /// the client asked for a specific version.
+    fn modify(
+        &self,
+        scope: &Scope,
+        name: &str,
+        part: Part,
+        validation: FieldValidation,
+        change: impl Fn(&Value) -> Result<Value, ApiError>,
+    ) -> Result<Written, ApiError> {
+        let resource = scope.resource;
+        loop {
+            let object = self.find(scope, name)?;
+            let (key, revision) = (object.key.clone(), object.revision);
+            let old = to_document(object);
+            let changed = change(&old)?;
+
+            let requested = text(&changed, &["metadata", "resourceVersion"]);
+            if !requested.is_empty() && requested != revision.to_string() {
+                return Err(ApiError::changed(resource, name));
+            }
+            let uid = text(&changed, &["metadata", "uid"]);
+            if !uid.is_empty() && uid != text(&old, &["metadata", "uid"]) {
+                let detail = "the UID in the request does not match the UID of the object";
+                return Err(ApiError::conflict(resource, name, detail));
+            }
+            let requested_name = document::name(&changed);
+            if !requested_name.is_empty() && requested_name != name {
+                return Err(ApiError::bad_request(format!(
+                    "the name of the object ({requested_name}) does not match the name on the URL \
+                     ({name})"
+                )));
+            }
+            let warnings = check_fields(resource, &changed, Some(&old), validation)?;
+
+            let mut new = combine(resource, part, &old, changed);
+            let mut causes = Vec::new();
+            validation::metadata(resource, &new, &mut causes);
+            (resource.validate)(&new, &mut causes);
+            if part == Part::Main {
+                (resource.validate_update)(&new, &old, &mut causes);
+            }
+            if !causes.is_empty() {
+                return Err(ApiError::invalid(resource, name, causes));
+            }
+            if new == old {
+                return Ok(Written {
+                    object: old,
+                    warnings,
+                });
+            }
+
+            remove_metadata(&mut new, "resourceVersion");
+            // Removing the last finalizer completes a deletion.
+            let grace = at(&new, &["metadata", "deletionGracePeriodSeconds"]);
+            let is_done = resource.kind != "Namespace"
+                && is_deleting(&new)
+                && !has_finalizers(&new)
+                && grace.as_i64().unwrap_or(0) == 0;
+            let result = if is_done {
+                self.store.delete(&key, Some(revision))
+            } else {
+                self.store.update(&key, revision, new)
+            };
+            match result {
+                Ok(object) => {
+                    if resource.kind == "Namespace" {
+                        self.finish_namespace(name)?;
+                    } else if let (true, Some(namespace)) = (is_done, &scope.namespace) {
+                        self.finish_namespace(namespace)?;
+                    }
+                    return Ok(Written {
+                        object: to_document(object),
+                        warnings,
+                    });
+                }
+                Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn find(&self, scope: &Scope, name: &str) -> Result<Object, ApiError> {
+        self.store
+            .get(&scope.key(name))?
+            .ok_or_else(|| ApiError::not_found(scope.resource, name))
+    }
+
+    fn check_namespace(&self, scope: &Scope, name: &str) -> Result<(), ApiError> {
+        let Some(namespace) = &scope.namespace else {
+            return Ok(());
+        };
+        let key = ResourceKey::new("", NAMESPACES.plural, "", namespace);
+        match self.store.get(&key)? {
+            None => Err(ApiError::not_found(&NAMESPACES, namespace)),
+            Some(object) if is_deleting(&object.value) => {
+                let detail = format!(
+                    "unable to create new content in namespace {namespace} because it is being \
+                     terminated"
+                );
+                Err(ApiError::forbidden(scope.resource, name, &detail))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// Add the revision, which is not part of the stored document.
+pub(crate) fn to_document(object: Object) -> Value {
+    with_revision(object.value, object.revision)
+}
+
+pub(crate) fn with_revision(mut document: Value, revision: Revision) -> Value {
+    set_metadata(&mut document, "resourceVersion", revision.to_string());
+    document
+}
+
+/// Check that type and namespace fit the request, and fill them in.
+fn set_identity(scope: &Scope, document: &mut Value) -> Result<(), ApiError> {
+    let resource = scope.resource;
+    if !document.is_object() || object_mut(document, "metadata").is_none() {
+        return Err(ApiError::bad_request(
+            "the body must be a Kubernetes object",
+        ));
+    }
+    for (field, expected) in [("apiVersion", "v1"), ("kind", resource.kind)] {
+        let actual = &document[field];
+        if !actual.is_null() && actual != expected {
+            return Err(ApiError::bad_request(format!(
+                "the object has {field} {actual}, but the request needs {expected:?}"
+            )));
+        }
+        document[field] = expected.into();
+    }
+    let namespace = text(document, &["metadata", "namespace"]);
+    match &scope.namespace {
+        Some(expected) if namespace.is_empty() || namespace == expected => {
+            set_metadata(document, "namespace", expected.as_str());
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "the namespace of the provided object does not match the namespace sent on the \
+                 request",
+            ));
+        }
+        None => remove_metadata(document, "namespace"),
+    }
+    Ok(())
+}
+
+/// Check the types of all fields, and handle unknown ones. Unknown fields that the object already
+/// had are accepted.
+fn check_fields(
+    resource: &Resource,
+    document: &Value,
+    old: Option<&Value>,
+    validation: FieldValidation,
+) -> Result<Vec<String>, ApiError> {
+    let decode = |document: &Value| {
+        (resource.decode)(document).map_err(|error| {
+            ApiError::bad_request(format!(
+                "{} in version \"v1\" cannot be handled as a {}: {error}",
+                resource.kind, resource.kind
+            ))
+        })
+    };
+    let known = decode(document)?;
+    if validation == FieldValidation::Ignore {
+        return Ok(Vec::new());
+    }
+    let existing: HashSet<_> = match old {
+        Some(old) => unknown_fields(old, &decode(old)?).into_iter().collect(),
+        None => HashSet::new(),
+    };
+    let warnings: Vec<_> = unknown_fields(document, &known)
+        .into_iter()
+        .filter(|field| !existing.contains(field))
+        .map(|field| format!("unknown field {field:?}"))
+        .collect();
+    if validation == FieldValidation::Strict && !warnings.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "{} in version \"v1\" cannot be handled as a {}: strict decoding error: {}",
+            resource.kind,
+            resource.kind,
+            warnings.join(", ")
+        )));
+    }
+    Ok(warnings)
+}
+
+/// Build the new object from the parts that the request may change.
+fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> Value {
+    if part == Part::Status {
+        let mut new = old.clone();
+        new["status"] = changed["status"].take();
+        return new;
+    }
+    match old.get("status") {
+        Some(status) => changed["status"] = status.clone(),
+        None => {
+            if let Some(fields) = changed.as_object_mut() {
+                fields.remove("status");
+            }
+        }
+    }
+    for key in [
+        "name",
+        "generateName",
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+        "generation",
+        "deletionTimestamp",
+        "deletionGracePeriodSeconds",
+    ] {
+        match at(old, &["metadata", key]) {
+            Value::Null => remove_metadata(&mut changed, key),
+            value => set_metadata(&mut changed, key, value.clone()),
+        }
+    }
+    remove_metadata(&mut changed, "managedFields");
+    remove_metadata(&mut changed, "selfLink");
+    (resource.set_defaults)(&mut changed);
+    if resource.has_generation && changed.get("spec") != old.get("spec") {
+        let generation = at(old, &["metadata", "generation"]).as_i64().unwrap_or(0);
+        set_metadata(&mut changed, "generation", generation + 1);
+    }
+    changed
+}
+
+/// How long a Pod may take to stop. Pods that do not run are removed immediately.
+fn pod_grace_period(pod: &Value, requested: Option<i64>) -> i64 {
+    let is_finished = ["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"]));
+    if is_finished || text(pod, &["spec", "nodeName"]).is_empty() {
+        return 0;
+    }
+    let default = at(pod, &["spec", "terminationGracePeriodSeconds"]).as_i64();
+    match requested.or(default).unwrap_or(30) {
+        // Kubernetes treats negative values like this as well.
+        negative if negative < 0 => 1,
+        seconds => seconds,
+    }
+}

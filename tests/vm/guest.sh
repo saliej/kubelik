@@ -48,6 +48,33 @@ api_works() {
         "$@" "${kubectl[@]}" api-resources
 }
 
+# pods_work DATA_DIR COMMAND...: create, read and delete objects as a user would.
+pods_work() {
+    local kubectl=(kubectl --kubeconfig "$1/admin.kubeconfig" --request-timeout 10s)
+    local pods
+    shift
+    "$@" "${kubectl[@]}" apply -f - <<'MANIFEST' || return 1
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: demo
+spec:
+  containers:
+    - name: main
+      image: nginx:1
+MANIFEST
+    pods=$("$@" "${kubectl[@]}" get pods --all-namespaces) || return 1
+    grep -q 'demo .*web .*Pending' <<<"$pods" &&
+        "$@" "${kubectl[@]}" delete namespace demo --timeout 10s &&
+        ! "$@" "${kubectl[@]}" get namespace demo
+}
+
 port_is_closed() { ! (exec 3<>/dev/tcp/127.0.0.1/6443) 2>/dev/null; }
 
 mkdir /tmp/knx
@@ -72,6 +99,7 @@ check "system unit is valid" systemd-analyze verify /etc/systemd/system/konex.se
 systemctl daemon-reload
 check "system unit starts" systemctl start konex.service
 check "kubectl can use the rootful server" api_works /var/lib/konex env
+check "pods can be managed in the rootful server" pods_work /var/lib/konex env
 check "system unit restarts" systemctl restart konex.service
 check "kubectl can use the restarted server" api_works /var/lib/konex env
 check "a regular user cannot read the rootful state" \
@@ -99,6 +127,8 @@ check "user unit is valid" as_tester systemd-analyze --user verify "$units/konex
 check "user manager reloads" as_tester systemctl --user daemon-reload
 check "user unit starts" as_tester systemctl --user start konex.service
 check "kubectl can use the rootless server" api_works /home/tester/.local/share/konex as_tester
+check "pods can be managed in the rootless server" \
+    pods_work /home/tester/.local/share/konex as_tester
 check "user unit stops" as_tester systemctl --user stop konex.service
 check "the port is closed" port_is_closed
 

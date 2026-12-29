@@ -1,0 +1,218 @@
+//! Tables for `kubectl get`.
+
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use super::document::{at, is_deleting, items, name, parse_timestamp, text};
+use super::resource::Resource;
+
+/// What each row carries besides its cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowObject {
+    Nothing,
+    Metadata,
+    Full,
+}
+
+/// Convert objects to a `meta.k8s.io/v1` table.
+pub fn table(
+    resource: &Resource,
+    objects: &[Value],
+    metadata: Value,
+    row_object: RowObject,
+) -> Value {
+    let columns: &[(&str, &str, u8)] = match resource.kind {
+        "Pod" => &[
+            ("Name", "string", 0),
+            ("Ready", "string", 0),
+            ("Status", "string", 0),
+            ("Restarts", "string", 0),
+            ("Age", "string", 0),
+            ("IP", "string", 1),
+            ("Node", "string", 1),
+            ("Nominated Node", "string", 1),
+            ("Readiness Gates", "string", 1),
+        ],
+        "Node" => &[
+            ("Name", "string", 0),
+            ("Status", "string", 0),
+            ("Roles", "string", 0),
+            ("Age", "string", 0),
+            ("Version", "string", 0),
+            ("Internal-IP", "string", 1),
+        ],
+        "Namespace" => &[
+            ("Name", "string", 0),
+            ("Status", "string", 0),
+            ("Age", "string", 0),
+        ],
+        _ => &[("Name", "string", 0), ("Age", "string", 0)],
+    };
+    let now = OffsetDateTime::now_utc();
+    let rows: Vec<_> = objects
+        .iter()
+        .map(|object| {
+            let age = age(object, now);
+            let cells = match resource.kind {
+                "Pod" => pod_cells(object, age),
+                "Node" => node_cells(object, age),
+                "Namespace" => {
+                    json!([name(object), text(object, &["status", "phase"]), age])
+                }
+                _ => json!([name(object), age]),
+            };
+            let object = match row_object {
+                RowObject::Nothing => Value::Null,
+                RowObject::Metadata => json!({
+                    "kind": "PartialObjectMetadata",
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": object["metadata"],
+                }),
+                RowObject::Full => object.clone(),
+            };
+            json!({"cells": cells, "object": object})
+        })
+        .collect();
+    json!({
+        "kind": "Table",
+        "apiVersion": "meta.k8s.io/v1",
+        "metadata": metadata,
+        "columnDefinitions": columns
+            .iter()
+            .map(|(title, kind, priority)| json!({
+                "name": title,
+                "type": kind,
+                "format": if *title == "Name" { "name" } else { "" },
+                "description": "",
+                "priority": priority,
+            }))
+            .collect::<Vec<_>>(),
+        "rows": rows,
+    })
+}
+
+fn or_none(text: &str) -> &str {
+    if text.is_empty() { "<none>" } else { text }
+}
+
+fn pod_cells(pod: &Value, age: String) -> Value {
+    let statuses = items(at(pod, &["status", "containerStatuses"]));
+    let ready = statuses
+        .iter()
+        .filter(|status| status["ready"] == true)
+        .count();
+    let restarts: i64 = statuses
+        .iter()
+        .filter_map(|status| status["restartCount"].as_i64())
+        .sum();
+    // The reason of a waiting or failed container says more than the phase.
+    let container_reason = statuses.iter().rev().find_map(|status| {
+        ["waiting", "terminated"].iter().find_map(|state| {
+            let reason = text(status, &["state", state, "reason"]);
+            (!reason.is_empty()).then_some(reason)
+        })
+    });
+    let status = if is_deleting(pod) {
+        "Terminating"
+    } else if let Some(reason) = container_reason {
+        reason
+    } else {
+        match text(pod, &["status", "reason"]) {
+            "" => text(pod, &["status", "phase"]),
+            reason => reason,
+        }
+    };
+    json!([
+        name(pod),
+        format!("{ready}/{}", items(at(pod, &["spec", "containers"])).len()),
+        status,
+        restarts.to_string(),
+        age,
+        or_none(text(pod, &["status", "podIP"])),
+        or_none(text(pod, &["spec", "nodeName"])),
+        or_none(text(pod, &["status", "nominatedNodeName"])),
+        "<none>",
+    ])
+}
+
+fn node_cells(node: &Value, age: String) -> Value {
+    let ready = items(at(node, &["status", "conditions"]))
+        .iter()
+        .find(|condition| condition["type"] == "Ready");
+    let mut status = match ready.map(|condition| text(condition, &["status"])) {
+        Some("True") => "Ready",
+        Some(_) => "NotReady",
+        None => "Unknown",
+    }
+    .to_owned();
+    if at(node, &["spec", "unschedulable"]) == true {
+        status.push_str(",SchedulingDisabled");
+    }
+    let labels = at(node, &["metadata", "labels"]).as_object();
+    let roles: Vec<_> = labels
+        .into_iter()
+        .flat_map(|labels| labels.keys())
+        .filter_map(|label| label.strip_prefix("node-role.kubernetes.io/"))
+        .collect();
+    let address = items(at(node, &["status", "addresses"]))
+        .iter()
+        .find(|address| address["type"] == "InternalIP")
+        .map_or("", |address| text(address, &["address"]));
+    json!([
+        name(node),
+        status,
+        or_none(&roles.join(",")),
+        age,
+        text(node, &["status", "nodeInfo", "kubeletVersion"]),
+        or_none(address),
+    ])
+}
+
+fn age(object: &Value, now: OffsetDateTime) -> String {
+    parse_timestamp(text(object, &["metadata", "creationTimestamp"])).map_or_else(
+        || "<unknown>".to_owned(),
+        |created| short_duration((now - created).whole_seconds().max(0)),
+    )
+}
+
+/// Format a duration like kubectl: precise when short, rounded down when long.
+fn short_duration(seconds: i64) -> String {
+    let (minutes, hours, days) = (seconds / 60, seconds / 3600, seconds / 86400);
+    let with_rest = |value: i64, unit: &str, rest: i64, rest_unit: &str| match rest {
+        0 => format!("{value}{unit}"),
+        rest => format!("{value}{unit}{rest}{rest_unit}"),
+    };
+    match seconds {
+        0..120 => format!("{seconds}s"),
+        120..600 => with_rest(minutes, "m", seconds % 60, "s"),
+        600..10_800 => format!("{minutes}m"),
+        10_800..28_800 => with_rest(hours, "h", minutes % 60, "m"),
+        28_800..172_800 => format!("{hours}h"),
+        172_800..691_200 => with_rest(days, "d", hours % 24, "h"),
+        _ if days < 730 => format!("{days}d"),
+        _ if days < 2920 => with_rest(days / 365, "y", days % 365, "d"),
+        _ => format!("{}y", days / 365),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_duration;
+
+    #[test]
+    fn durations_are_short() {
+        for (seconds, text) in [
+            (0, "0s"),
+            (119, "119s"),
+            (120, "2m"),
+            (125, "2m5s"),
+            (600, "10m"),
+            (10_860, "3h1m"),
+            (86_400, "24h"),
+            (180_000, "2d2h"),
+            (864_000, "10d"),
+        ] {
+            assert_eq!(short_duration(seconds), text);
+        }
+    }
+}

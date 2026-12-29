@@ -11,7 +11,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 19 configuration resolution, 18 CLI, 18 datastore, 12 certificate, and 9 server tests; CI workflow (format, clippy, tests).
+- 12 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 18 API, and 14 server
+  tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
@@ -21,8 +22,10 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Certificate authority, certificates, and administrator kubeconfig (ADR 0007).
 - `knx server`: TLS, client certificates, health checks, version, discovery, clean shutdown, and
   systemd readiness (ADR 0008).
+- API resources Namespace, Node, and Pod: reads, writes, patches, watches, validation, defaults,
+  and tables for `kubectl` (ADR 0009). Nothing runs the Pods yet.
 
-**Not yet implemented:** API resources, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
+**Not yet implemented:** the other API resources, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden. The schedule must be re-baselined after Phase 1.
 
@@ -71,6 +74,7 @@ konex/
 ├── config.example.json
 ├── src/
 │   ├── bin/knx.rs              # knx entry point
+│   ├── api/                    # API objects: validation, defaults, patches, selectors, tables
 │   ├── cli.rs                  # CLI parsing and config commands
 │   ├── config/
 │   │   ├── mod.rs              # public configuration API and constants
@@ -84,6 +88,8 @@ konex/
 │   ├── server/                 # knx server: TLS, HTTP endpoints, lifecycle
 │   └── lib.rs
 ├── tests/
+│   ├── api.rs                  # API objects without HTTP
+│   ├── server.rs               # compiled binary over TLS
 │   ├── cli_config.rs           # compiled-binary CLI behavior
 │   ├── config_resolution.rs    # resolution contract tests
 │   └── vm/                     # VM harness for release archives
@@ -103,7 +109,7 @@ konex/
 └── .github/workflows/          # ci, release-build, vm
 ```
 
-Planned modules under `src/` as phases land: `api/`, `scheduler/`,
+Planned modules under `src/` as phases land: `scheduler/`,
 `controllers/`, `agent/`, `net/`, `storage/`, `addons/`, `lifecycle/`, `diagnostics/`.
 The crate can be split into a Cargo workspace (`crates/*`) when build times or boundaries
 justify it.

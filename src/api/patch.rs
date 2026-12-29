@@ -1,0 +1,381 @@
+//! JSON merge patch (RFC 7386) and Kubernetes strategic merge patch.
+
+use serde_json::{Map, Value};
+
+/// Apply a JSON merge patch: null removes a field, objects merge, everything else replaces.
+pub(super) fn merge(target: &mut Value, patch: &Value) {
+    let Value::Object(patch) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    if let Value::Object(target) = target {
+        for (key, value) in patch {
+            if value.is_null() {
+                target.remove(key);
+            } else {
+                merge(target.entry(key.as_str()).or_insert(Value::Null), value);
+            }
+        }
+    }
+}
+
+/// How a strategic merge patch combines a list.
+enum ListStrategy {
+    Replace,
+    /// Entries are objects, identified by this field.
+    MergeBy(&'static str),
+    /// Entries are plain values, treated as a set.
+    Union,
+}
+
+/// The strategies that Kubernetes declares for the fields of Pods, Nodes, and Namespaces.
+fn list_strategy(path: &[&str]) -> ListStrategy {
+    use ListStrategy::{MergeBy, Replace, Union};
+    match path {
+        ["metadata", "ownerReferences"] => MergeBy("uid"),
+        ["metadata", "finalizers"] => Union,
+        ["status", "conditions"] => MergeBy("type"),
+        ["status", "addresses"] => MergeBy("type"),
+        ["status", "podIPs" | "hostIPs"] => MergeBy("ip"),
+        ["spec", "podCIDRs"] => Union,
+        [
+            "spec",
+            "containers" | "initContainers" | "ephemeralContainers",
+            rest @ ..,
+        ] => match rest {
+            [] | ["env"] => MergeBy("name"),
+            ["ports"] => MergeBy("containerPort"),
+            ["volumeMounts"] => MergeBy("mountPath"),
+            ["volumeDevices"] => MergeBy("devicePath"),
+            _ => Replace,
+        },
+        [
+            "spec",
+            "volumes" | "imagePullSecrets" | "schedulingGates" | "resourceClaims",
+        ] => MergeBy("name"),
+        ["spec", "hostAliases"] => MergeBy("ip"),
+        ["spec", "topologySpreadConstraints"] => MergeBy("topologyKey"),
+        _ => Replace,
+    }
+}
+
+/// Apply a strategic merge patch, which merges lists by key and supports `$` directives.
+pub(super) fn strategic(target: &mut Value, patch: &Value) -> Result<(), String> {
+    if !patch.is_object() {
+        return Err("the patch must be an object".to_owned());
+    }
+    strategic_at(target, patch, &mut Vec::new())
+}
+
+fn strategic_at<'a>(
+    target: &mut Value,
+    patch: &'a Value,
+    path: &mut Vec<&'a str>,
+) -> Result<(), String> {
+    let Value::Object(patch) = patch else {
+        *target = patch.clone();
+        return Ok(());
+    };
+    match directive(patch)? {
+        Some("replace") => {
+            let mut value = Value::Object(patch.clone());
+            strip_directives(&mut value);
+            *target = value;
+            return Ok(());
+        }
+        Some("delete") => {
+            *target = Value::Object(Map::new());
+            return Ok(());
+        }
+        _ => {}
+    }
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    let Value::Object(target) = target else {
+        return Ok(());
+    };
+
+    if let Some(retained) = patch.get("$retainKeys") {
+        let retained = retained.as_array().ok_or("$retainKeys must be a list")?;
+        target.retain(|key, _| retained.iter().any(|name| name == key.as_str()));
+    }
+    for (key, removed) in patch {
+        if let Some(field) = key.strip_prefix("$deleteFromPrimitiveList/") {
+            let removed = removed
+                .as_array()
+                .ok_or("$deleteFromPrimitiveList must be a list")?;
+            if let Some(list) = target.get_mut(field).and_then(Value::as_array_mut) {
+                list.retain(|item| !removed.contains(item));
+            }
+        }
+    }
+    for (key, value) in patch.iter().filter(|(key, _)| !key.starts_with('$')) {
+        if value.is_null() {
+            target.remove(key);
+            continue;
+        }
+        path.push(key);
+        match value {
+            Value::Array(items) => merge_list(target, key, items, path)?,
+            _ => strategic_at(
+                target.entry(key.as_str()).or_insert(Value::Null),
+                value,
+                path,
+            )?,
+        }
+        path.pop();
+    }
+    for (key, order) in patch {
+        if let Some(field) = key.strip_prefix("$setElementOrder/")
+            && let Some(list) = target.get_mut(field).and_then(Value::as_array_mut)
+        {
+            path.push(field);
+            let order = order.as_array().ok_or("$setElementOrder must be a list")?;
+            sort_list(list, order, &list_strategy(path));
+            path.pop();
+        }
+    }
+    Ok(())
+}
+
+fn directive(patch: &Map<String, Value>) -> Result<Option<&str>, String> {
+    match patch.get("$patch") {
+        None => Ok(None),
+        Some(Value::String(name)) if ["merge", "replace", "delete"].contains(&name.as_str()) => {
+            Ok(Some(name))
+        }
+        Some(other) => Err(format!("unknown $patch directive {other}")),
+    }
+}
+
+fn merge_list<'a>(
+    target: &mut Map<String, Value>,
+    key: &str,
+    patch: &'a [Value],
+    path: &mut Vec<&'a str>,
+) -> Result<(), String> {
+    // An entry with only this directive replaces the whole list.
+    let replaces = |item: &Value| {
+        item.as_object()
+            .is_some_and(|item| item.len() == 1 && item.get("$patch") == Some(&"replace".into()))
+    };
+    let strategy = if patch.iter().any(replaces) {
+        ListStrategy::Replace
+    } else {
+        list_strategy(path)
+    };
+    let mut list = match target.remove(key) {
+        Some(Value::Array(list)) => list,
+        _ => Vec::new(),
+    };
+    match strategy {
+        ListStrategy::Replace => {
+            list = patch
+                .iter()
+                .filter(|item| !replaces(item))
+                .cloned()
+                .collect();
+            list.iter_mut().for_each(strip_directives);
+        }
+        ListStrategy::Union => {
+            for item in patch {
+                if !list.contains(item) {
+                    list.push(item.clone());
+                }
+            }
+        }
+        ListStrategy::MergeBy(merge_key) => {
+            for item in patch {
+                let fields = item
+                    .as_object()
+                    .ok_or_else(|| format!("entries of {} must be objects", path.join(".")))?;
+                let id = fields.get(merge_key).ok_or_else(|| {
+                    format!("entries of {} need the field {merge_key}", path.join("."))
+                })?;
+                let position = list
+                    .iter()
+                    .position(|entry| entry.get(merge_key) == Some(id));
+                match (directive(fields)?, position) {
+                    (Some("delete"), Some(position)) => {
+                        list.remove(position);
+                    }
+                    (Some("delete"), None) => {}
+                    (_, Some(position)) => strategic_at(&mut list[position], item, path)?,
+                    (_, None) => {
+                        let mut entry = Value::Null;
+                        strategic_at(&mut entry, item, path)?;
+                        list.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    target.insert(key.to_owned(), Value::Array(list));
+    Ok(())
+}
+
+/// Put the listed entries into the given order. Other entries keep their positions.
+fn sort_list(list: &mut [Value], order: &[Value], strategy: &ListStrategy) {
+    let rank = |item: &Value| {
+        order.iter().position(|wanted| match strategy {
+            ListStrategy::MergeBy(key) => {
+                wanted.get(key).is_some() && wanted.get(key) == item.get(key)
+            }
+            _ => wanted == item,
+        })
+    };
+    let positions: Vec<_> = (0..list.len())
+        .filter(|index| rank(&list[*index]).is_some())
+        .collect();
+    let mut sorted: Vec<_> = positions.iter().map(|index| list[*index].clone()).collect();
+    sorted.sort_by_key(rank);
+    for (position, item) in positions.into_iter().zip(sorted) {
+        list[position] = item;
+    }
+}
+
+fn strip_directives(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|key, _| !key.starts_with('$'));
+            fields.values_mut().for_each(strip_directives);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_directives),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn patched(mut target: Value, patch: Value) -> Value {
+        strategic(&mut target, &patch).expect("valid patch");
+        target
+    }
+
+    #[test]
+    fn merge_patch_follows_rfc_7386() {
+        for (target, patch, expected) in [
+            (json!({"a": "b"}), json!({"a": "c"}), json!({"a": "c"})),
+            (
+                json!({"a": "b", "b": 1}),
+                json!({"a": null}),
+                json!({"b": 1}),
+            ),
+            (json!({"a": ["b"]}), json!({"a": "c"}), json!({"a": "c"})),
+            (
+                json!({"a": [{"b": 1}]}),
+                json!({"a": [1]}),
+                json!({"a": [1]}),
+            ),
+            (
+                json!({}),
+                json!({"a": {"b": {"c": null}}}),
+                json!({"a": {"b": {}}}),
+            ),
+            (json!(["a"]), json!({"a": 1}), json!({"a": 1})),
+        ] {
+            let mut result = target;
+            merge(&mut result, &patch);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn lists_merge_by_their_key() {
+        let pod = json!({"spec": {"containers": [
+            {"name": "a", "image": "a:1", "env": [{"name": "X", "value": "1"}], "args": ["1"]},
+            {"name": "b", "image": "b:1"},
+        ]}});
+        let patch = json!({"spec": {"containers": [
+            {"name": "a", "image": "a:2", "env": [{"name": "Y", "value": "2"}], "args": ["2"]},
+            {"name": "b", "$patch": "delete"},
+            {"name": "c", "image": "c:1"},
+        ]}});
+        assert_eq!(
+            patched(pod, patch),
+            json!({"spec": {"containers": [
+                {
+                    "name": "a",
+                    "image": "a:2",
+                    "env": [{"name": "X", "value": "1"}, {"name": "Y", "value": "2"}],
+                    "args": ["2"],
+                },
+                {"name": "c", "image": "c:1"},
+            ]}})
+        );
+    }
+
+    #[test]
+    fn directives_replace_delete_and_retain() {
+        assert_eq!(
+            patched(
+                json!({"spec": {"nodeSelector": {"a": "1"}}, "metadata": {"labels": {"x": "1"}}}),
+                json!({
+                    "spec": {"nodeSelector": {"$patch": "replace", "b": "2"}},
+                    "metadata": {"labels": {"x": null}},
+                })
+            ),
+            json!({"spec": {"nodeSelector": {"b": "2"}}, "metadata": {"labels": {}}})
+        );
+        assert_eq!(
+            patched(
+                json!({"spec": {"volumes": [{"name": "v", "emptyDir": {}}]}}),
+                json!({"spec": {"volumes": [
+                    {"name": "v", "$retainKeys": ["name", "hostPath"], "hostPath": {"path": "/x"}},
+                ]}})
+            ),
+            json!({"spec": {"volumes": [{"name": "v", "hostPath": {"path": "/x"}}]}})
+        );
+        assert_eq!(
+            patched(
+                json!({"spec": {"containers": [{"name": "a"}]}}),
+                json!({"spec": {"containers": [{"$patch": "replace"}, {"name": "b"}]}})
+            ),
+            json!({"spec": {"containers": [{"name": "b"}]}})
+        );
+    }
+
+    #[test]
+    fn primitive_lists_are_sets_and_can_be_ordered() {
+        assert_eq!(
+            patched(
+                json!({"metadata": {"finalizers": ["a", "b"]}}),
+                json!({"metadata": {
+                    "$deleteFromPrimitiveList/finalizers": ["a"],
+                    "$setElementOrder/finalizers": ["c", "b"],
+                    "finalizers": ["b", "c"],
+                }})
+            ),
+            json!({"metadata": {"finalizers": ["c", "b"]}})
+        );
+        assert_eq!(
+            patched(
+                json!({"spec": {"containers": [{"name": "a"}, {"name": "x"}, {"name": "b"}]}}),
+                json!({"spec": {
+                    "$setElementOrder/containers": [{"name": "b"}, {"name": "a"}],
+                }})
+            ),
+            json!({"spec": {"containers": [{"name": "b"}, {"name": "x"}, {"name": "a"}]}})
+        );
+    }
+
+    #[test]
+    fn invalid_patches_are_reported() {
+        for patch in [
+            json!([]),
+            json!({"$patch": "other"}),
+            json!({"spec": {"containers": [{"image": "x"}]}}),
+            json!({"spec": {"containers": ["x"]}}),
+        ] {
+            assert!(strategic(&mut json!({}), &patch).is_err(), "{patch}");
+        }
+    }
+}

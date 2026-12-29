@@ -2,36 +2,59 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
-use tracing::{debug, error};
+use tokio::sync::watch;
+use tracing::debug;
 
 use super::tls::Identity;
-use crate::datastore::{ResourceKey, Store};
+use super::{openapi, resources};
+use crate::api::{ApiError, RESOURCES, Registry};
+use crate::datastore::ResourceKey;
 use crate::{KUBERNETES_VERSION, VERSION};
 
 /// Paths that clients can use without credentials.
 const PUBLIC_PATHS: [&str; 4] = ["/healthz", "/livez", "/readyz", "/version"];
 /// Paths that every authenticated client can use, to find out what the server offers.
-const DISCOVERY_PATHS: [&str; 2] = ["/api", "/apis"];
+const DISCOVERY_PATHS: [&str; 5] = [
+    "/api",
+    "/api/v1",
+    "/apis",
+    "/openapi/v3",
+    "/openapi/v3/api/v1",
+];
+/// The largest accepted request body, as in upstream Kubernetes.
+const MAX_BODY: usize = 3 * 1024 * 1024;
 
-pub(super) fn router(store: Store) -> Router {
+#[derive(Clone)]
+pub(super) struct AppState {
+    pub(super) registry: Arc<Registry>,
+    /// Becomes true when the server stops.
+    pub(super) stopping: watch::Receiver<bool>,
+}
+
+pub(super) fn router(registry: Arc<Registry>, stopping: watch::Receiver<bool>) -> Router {
     Router::new()
         .route("/livez", get("ok"))
         .route("/healthz", get(ready))
         .route("/readyz", get(ready))
         .route("/version", get(version))
         .route("/api", get(core_versions))
+        .route("/api/v1", get(core_resources))
+        .route("/api/v1/{*path}", any(resources::handle))
         .route("/apis", get(groups))
+        .route("/openapi/v3", get(openapi::index))
+        .route("/openapi/v3/api/v1", get(openapi::core))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(authorize))
-        .with_state(store)
+        .with_state(AppState { registry, stopping })
 }
 
 /// Check permissions and log the request.
@@ -45,10 +68,13 @@ async fn authorize(
     let response = if is_allowed(&identity, &path) {
         next.run(request).await
     } else if identity.is_in("system:authenticated") {
-        ApiError::forbidden(format!("user {:?} cannot use path {path:?}", identity.user))
-            .into_response()
+        let message = format!(
+            "forbidden: user {:?} cannot use path {path:?}",
+            identity.user
+        );
+        ApiError::new(403, "Forbidden", message).into_response()
     } else {
-        ApiError::unauthorized().into_response()
+        ApiError::new(401, "Unauthorized", "Unauthorized").into_response()
     };
     debug!(
         user = identity.user,
@@ -68,13 +94,18 @@ fn is_allowed(identity: &Identity, path: &str) -> bool {
 }
 
 /// Ready as long as the datastore can be read.
-async fn ready(State(store): State<Store>) -> Result<&'static str, ApiError> {
+async fn ready(State(state): State<AppState>) -> Result<&'static str, ApiError> {
     let probe = ResourceKey::new("", "namespaces", "", "default");
-    match tokio::task::spawn_blocking(move || store.get(&probe)).await {
-        Ok(Ok(_)) => Ok("ok"),
-        Ok(Err(error)) => Err(ApiError::internal(&error)),
-        Err(error) => Err(ApiError::internal(&error)),
-    }
+    blocking(move || Ok(state.registry.store().get(&probe).map(|_| "ok")?)).await
+}
+
+/// Run a datastore operation without blocking other requests.
+pub(super) async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .unwrap_or_else(|error| Err(ApiError::internal(&error)))
 }
 
 async fn version() -> Json<Value> {
@@ -101,12 +132,23 @@ fn architecture() -> &'static str {
     }
 }
 
-/// No version is listed while there are no resources, because kubectl rejects empty versions.
 async fn core_versions() -> Json<Value> {
     Json(json!({
         "kind": "APIVersions",
-        "versions": [],
+        "versions": ["v1"],
         "serverAddressByClientCIDRs": [],
+    }))
+}
+
+async fn core_resources() -> Json<Value> {
+    let resources: Vec<_> = RESOURCES
+        .iter()
+        .flat_map(|resource| resource.discovery())
+        .collect();
+    Json(json!({
+        "kind": "APIResourceList",
+        "groupVersion": "v1",
+        "resources": resources,
     }))
 }
 
@@ -119,67 +161,16 @@ async fn groups() -> Json<Value> {
 }
 
 async fn not_found() -> ApiError {
-    ApiError {
-        code: StatusCode::NOT_FOUND,
-        reason: "NotFound",
-        message: "the server could not find the requested resource".to_owned(),
-    }
+    ApiError::unknown_path()
 }
 
 async fn method_not_allowed() -> ApiError {
-    ApiError {
-        code: StatusCode::METHOD_NOT_ALLOWED,
-        reason: "MethodNotAllowed",
-        message: "the server does not allow this method on the requested resource".to_owned(),
-    }
-}
-
-/// An error that is sent as a Kubernetes `Status` object.
-struct ApiError {
-    code: StatusCode,
-    reason: &'static str,
-    message: String,
-}
-
-impl ApiError {
-    fn unauthorized() -> Self {
-        Self {
-            code: StatusCode::UNAUTHORIZED,
-            reason: "Unauthorized",
-            message: "Unauthorized".to_owned(),
-        }
-    }
-
-    fn forbidden(message: String) -> Self {
-        Self {
-            code: StatusCode::FORBIDDEN,
-            reason: "Forbidden",
-            message: format!("forbidden: {message}"),
-        }
-    }
-
-    /// Log the details, which can contain local paths, and hide them from the client.
-    fn internal(source: &dyn std::error::Error) -> Self {
-        error!("request failed: {source}");
-        Self {
-            code: StatusCode::INTERNAL_SERVER_ERROR,
-            reason: "InternalError",
-            message: "internal error; see the server log".to_owned(),
-        }
-    }
+    ApiError::method_not_allowed()
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = json!({
-            "kind": "Status",
-            "apiVersion": "v1",
-            "metadata": {},
-            "status": "Failure",
-            "message": self.message,
-            "reason": self.reason,
-            "code": self.code.as_u16(),
-        });
-        (self.code, Json(status)).into_response()
+        let code = StatusCode::from_u16(self.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (code, Json(self.to_status())).into_response()
     }
 }

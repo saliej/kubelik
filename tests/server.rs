@@ -1,7 +1,7 @@
 //! Runs the compiled binary and talks to it over TLS.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
@@ -20,6 +20,8 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName}
 use tokio_rustls::rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 const PORT: u16 = 6443;
+const PODS: &str = "/api/v1/namespaces/default/pods";
+const JSON: &str = "Content-Type: application/json\r\n";
 /// Upper limit for things that must happen. Tests do not wait this long unless they fail.
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -112,6 +114,8 @@ impl Drop for Server {
 
 struct Response {
     status: u16,
+    /// Status line and headers in lower case.
+    head: String,
     body: String,
 }
 
@@ -122,6 +126,7 @@ impl Response {
 }
 
 type Connection = StreamOwned<ClientConnection, TcpStream>;
+type Lines = std::io::Lines<BufReader<Connection>>;
 
 impl Server {
     fn next_state(&self) -> String {
@@ -159,10 +164,24 @@ impl Server {
     }
 
     fn request(&self, client: Option<&str>, method: &str, path: &str) -> Response {
+        self.send(client, method, path, "", "")
+    }
+
+    /// Send a request with additional header lines, which must end with a line break.
+    fn send(
+        &self,
+        client: Option<&str>,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &str,
+    ) -> Response {
         let mut connection = self.connect(client.map(|name| (self.pki.as_path(), name)));
         write!(
             connection,
-            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+             Content-Length: {}\r\n{headers}\r\n{body}",
+            body.len()
         )
         .expect("send request");
         let mut response = String::new();
@@ -172,8 +191,30 @@ impl Server {
         let (head, body) = response.split_once("\r\n\r\n").expect("header and body");
         Response {
             status: head[9..12].parse().expect("status code"),
+            head: head.to_ascii_lowercase(),
             body: body.to_owned(),
         }
+    }
+
+    fn create(&self, path: &str, body: &Value) -> Response {
+        self.send(Some("admin"), "POST", path, JSON, &body.to_string())
+    }
+
+    /// Start a watch and return its lines.
+    fn watch(&self, path: &str) -> Lines {
+        let mut connection = self.connect(Some((self.pki.as_path(), "admin")));
+        // HTTP/1.0 responses are not split into chunks.
+        write!(connection, "GET {path} HTTP/1.0\r\n\r\n").expect("send request");
+        let mut lines = BufReader::new(connection).lines();
+        let status = lines.next().expect("status").expect("read status");
+        assert!(status.contains(" 200 "), "{status}");
+        while !lines
+            .next()
+            .expect("header")
+            .expect("read header")
+            .is_empty()
+        {}
+        lines
     }
 
     fn get(&self, client: Option<&str>, path: &str) -> Response {
@@ -235,6 +276,9 @@ fn access_depends_on_the_client_certificate() {
         (Some("node"), "/api", 200),
         (Some("node"), "/apis", 200),
         (Some("node"), "/api/v1/secrets", 403),
+        (Some("node"), "/api/v1/pods", 403),
+        (None, "/api/v1/pods", 401),
+        (Some("admin"), "/api/v1/pods", 200),
         (Some("node"), "/apis/", 403),
         (Some("admin"), "/api", 200),
         (Some("admin"), "/api/v1/secrets", 404),
@@ -276,11 +320,29 @@ fn certificates_of_other_authorities_are_rejected() {
 }
 
 #[test]
-fn discovery_lists_no_resources_yet() {
+fn discovery_lists_the_resources() {
     let setup = Setup::new();
     let server = setup.start();
     let get = |path| server.get(Some("admin"), path).json();
-    assert_eq!(get("/api")["versions"], json!([]));
+    assert_eq!(get("/api")["versions"], json!(["v1"]));
+    let resources = get("/api/v1")["resources"].clone();
+    let names: Vec<_> = resources
+        .as_array()
+        .expect("resources")
+        .iter()
+        .filter_map(|resource| resource["name"].as_str())
+        .filter(|name| !name.contains('/'))
+        .collect();
+    assert_eq!(names, ["namespaces", "nodes", "pods"]);
+
+    // kubectl does not create objects without this.
+    let index = get("/openapi/v3");
+    let path = index["paths"]["api/v1"]["serverRelativeURL"]
+        .as_str()
+        .expect("path");
+    let patch = get(path)["paths"]["/api/v1/namespaces/{namespace}/pods/{name}"]["patch"].clone();
+    assert_eq!(patch["x-kubernetes-group-version-kind"]["kind"], "Pod");
+    assert_eq!(patch["parameters"][0]["name"], "fieldValidation");
     assert_eq!(get("/apis")["groups"], json!([]));
 }
 
@@ -295,6 +357,9 @@ fn signals_stop_the_server_cleanly_and_state_survives() {
         let mut idle = server.connect(None);
         write!(idle, "GET /livez HTTP/1.1\r\nHost: test\r\n\r\n").expect("send request");
         assert!(idle.read(&mut [0; 512]).expect("read response") > 0);
+        // Neither must a watch.
+        let mut watch = server.watch("/api/v1/namespaces?watch=1");
+        assert!(next(&mut watch)["type"] == "ADDED");
 
         server.signal(signal);
         assert_eq!(server.next_state(), "STOPPING=1");
@@ -348,4 +413,233 @@ fn rootful_mode_requires_root() {
     assert_eq!(code, Some(1));
     assert!(log.contains("requires root"), "{log}");
     assert!(!setup.data_dir().exists());
+}
+
+fn pod(name: &str) -> Value {
+    json!({
+        "metadata": {"name": name, "labels": {"app": name}},
+        "spec": {"containers": [{"name": "main", "image": "nginx:1"}]},
+    })
+}
+
+fn next(lines: &mut Lines) -> Value {
+    let line = lines.next().expect("open stream").expect("read line");
+    serde_json::from_str(&line).expect("JSON line")
+}
+
+#[test]
+fn objects_are_created_read_changed_and_deleted() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let created = server.create(PODS, &pod("web"));
+    assert_eq!(created.status, 201);
+    let path = format!("{PODS}/web");
+    let send = |method, path: &str, headers, body: &str| {
+        server.send(Some("admin"), method, path, headers, body)
+    };
+    assert_eq!(server.get(Some("admin"), &path).json(), created.json());
+
+    let merge = "Content-Type: application/merge-patch+json\r\n";
+    let patched = send(
+        "PATCH",
+        &path,
+        merge,
+        r#"{"metadata":{"labels":{"a":"b"}}}"#,
+    );
+    assert_eq!(
+        patched.json()["metadata"]["labels"],
+        json!({"app": "web", "a": "b"})
+    );
+    let conflict = send("PUT", &path, JSON, &created.body);
+    assert_eq!(
+        (conflict.status, conflict.json()["reason"].as_str()),
+        (409, Some("Conflict"))
+    );
+    assert_eq!(send("PUT", &path, JSON, &patched.body).status, 200);
+
+    let list = server
+        .get(Some("admin"), "/api/v1/pods?labelSelector=a%3Db")
+        .json();
+    assert_eq!(
+        (&list["kind"], &list["items"][0]),
+        (&json!("PodList"), &patched.json())
+    );
+
+    let deleted = send("DELETE", &path, "", "").json();
+    assert_eq!(
+        (&deleted["status"], &deleted["details"]["name"]),
+        (&json!("Success"), &json!("web"))
+    );
+    assert_eq!(server.get(Some("admin"), &path).status, 404);
+}
+
+#[test]
+fn pods_are_bound_and_report_their_status() {
+    let setup = Setup::new();
+    let server = setup.start();
+    server.create(PODS, &pod("web"));
+    let binding = json!({"target": {"name": "node-1"}});
+    let path = format!("{PODS}/web");
+    assert_eq!(
+        server.create(&format!("{path}/binding"), &binding).status,
+        201
+    );
+    let strategic = "Content-Type: application/strategic-merge-patch+json\r\n";
+    let body = r#"{"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}"#;
+    let status = server.send(
+        Some("admin"),
+        "PATCH",
+        &format!("{path}/status"),
+        strategic,
+        body,
+    );
+    let web = status.json();
+    assert_eq!(web["spec"]["nodeName"], "node-1");
+    assert_eq!(web["status"]["phase"], "Running");
+    // Conditions are merged by type.
+    assert_eq!(
+        web["status"]["conditions"].as_array().map(Vec::len),
+        Some(2)
+    );
+}
+
+#[test]
+fn unsupported_requests_are_refused_clearly() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let path = format!("{PODS}/web");
+    let body = pod("web").to_string();
+    let large = " ".repeat(3 * 1024 * 1024 + 1);
+    let apply = "Content-Type: application/apply-patch+yaml\r\n";
+    let protobuf = "Content-Type: application/vnd.kubernetes.protobuf\r\n";
+    for (method, path, headers, body, status) in [
+        ("POST", PODS, protobuf, body.as_str(), 415),
+        ("PATCH", &path, apply, &body, 415),
+        ("POST", PODS, JSON, "{", 400),
+        ("POST", PODS, JSON, &large, 413),
+        ("POST", "/api/v1/pods", JSON, &body, 405),
+        ("DELETE", PODS, "", "", 405),
+        ("POST", &format!("{PODS}?dryRun=All"), JSON, &body, 400),
+        (
+            "POST",
+            &format!("{PODS}?fieldValidation=Maybe"),
+            JSON,
+            &body,
+            400,
+        ),
+        ("GET", PODS, "Accept: application/yaml\r\n", "", 406),
+        ("GET", "/api/v1/pods/web", "", "", 404),
+        ("GET", "/api/v1/namespaces/default/pods/", "", "", 404),
+        ("GET", "/api/v1/namespaces/default/nodes", "", "", 404),
+        ("GET", &format!("{path}/log"), "", "", 404),
+        (
+            "GET",
+            "/api/v1/pods?watch=1&sendInitialEvents=true",
+            "",
+            "",
+            422,
+        ),
+        ("GET", "/api/v1/pods?watch=1&resourceVersion=x", "", "", 400),
+    ] {
+        let response = server.send(Some("admin"), method, path, headers, body);
+        assert_eq!(response.status, status, "{method} {path} {headers}");
+        assert_eq!(response.json()["kind"], "Status");
+    }
+    assert_eq!(server.get(Some("admin"), PODS).json()["items"], json!([]));
+}
+
+#[test]
+fn unknown_fields_cause_a_warning_header() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let mut document = pod("web");
+    document["spec"]["colour"] = "red".into();
+    let strict = format!("{PODS}?fieldValidation=Strict");
+    assert_eq!(server.create(&strict, &document).status, 400);
+    let response = server.create(PODS, &document);
+    assert_eq!(response.status, 201);
+    let warning = r#"warning: 299 - "unknown field \"spec.colour\"""#;
+    assert!(response.head.contains(warning), "{}", response.head);
+}
+
+#[test]
+fn kubectl_gets_tables() {
+    let setup = Setup::new();
+    let server = setup.start();
+    server.create(PODS, &pod("web"));
+    let accept = "Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json\r\n";
+    let list = server.send(Some("admin"), "GET", PODS, accept, "").json();
+    assert_eq!(list["kind"], "Table");
+    assert_eq!(list["rows"][0]["cells"][0], "web");
+    let one = server.send(Some("admin"), "GET", &format!("{PODS}/web"), accept, "");
+    assert_eq!(one.json()["rows"], list["rows"]);
+}
+
+#[test]
+fn watches_follow_the_selected_objects() {
+    let setup = Setup::new();
+    let server = setup.start();
+    server.create(PODS, &pod("web"));
+    let list = server.get(Some("admin"), PODS).json();
+    let revision = list["metadata"]["resourceVersion"]
+        .as_str()
+        .expect("revision");
+
+    let mut all = server.watch(&format!("{PODS}?watch=1&resourceVersion={revision}"));
+    let mut selected = server.watch(&format!("{PODS}?watch=1&labelSelector=app%3Dweb"));
+    let event = next(&mut selected);
+    assert_eq!(
+        (&event["type"], &event["object"]),
+        (&json!("ADDED"), &list["items"][0])
+    );
+
+    let merge = "Content-Type: application/merge-patch+json\r\n";
+    let path = format!("{PODS}/web");
+    let label = |value: &str| {
+        let body = json!({"metadata": {"labels": {"app": value}}}).to_string();
+        server
+            .send(Some("admin"), "PATCH", &path, merge, &body)
+            .json()
+    };
+    let other = label("other");
+    let web = label("web");
+    server.create(PODS, &pod("ignored"));
+    server.request(Some("admin"), "DELETE", &path);
+
+    let types = |lines: &mut Lines, count: usize| -> Vec<(String, String)> {
+        (0..count)
+            .map(|_| {
+                let event = next(lines);
+                let name = &event["object"]["metadata"]["name"];
+                let text = |value: &Value| value.as_str().expect("text").to_owned();
+                (text(&event["type"]), text(name))
+            })
+            .collect()
+    };
+    let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    };
+    // Objects that no longer match look deleted.
+    let event = next(&mut selected);
+    assert_eq!(event["type"], "DELETED");
+    let revision = &event["object"]["metadata"]["resourceVersion"];
+    assert_eq!(revision, &other["metadata"]["resourceVersion"]);
+    let event = next(&mut selected);
+    assert_eq!((&event["type"], &event["object"]), (&json!("ADDED"), &web));
+    assert_eq!(types(&mut selected, 1), pairs(&[("DELETED", "web")]));
+    let expected = [
+        ("MODIFIED", "web"),
+        ("MODIFIED", "web"),
+        ("ADDED", "ignored"),
+        ("DELETED", "web"),
+    ];
+    assert_eq!(types(&mut all, 4), pairs(&expected));
+
+    // The time limit ends the stream properly.
+    let mut short = server.watch(&format!(
+        "{PODS}?watch=1&timeoutSeconds=1&labelSelector=none"
+    ));
+    assert!(short.next().is_none());
 }

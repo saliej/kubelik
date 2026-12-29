@@ -19,7 +19,7 @@ resources follow later, but access must be restricted from the start.
   organizations are groups. Clients without a certificate are anonymous. Certificates of other
   authorities fail the TLS handshake.
 - **Authorization.** Fixed rules until RBAC exists: health checks and `/version` are public,
-  discovery needs any valid certificate, and everything else needs the group `system:masters`.
+  discovery and the OpenAPI document need any valid certificate, and everything else needs the group `system:masters`.
 - **Node name.** The host name in lower case. It must be a valid Kubernetes name.
 - **Lifecycle.** The server tells systemd when it is ready. SIGTERM and SIGINT stop new
   connections and give open requests ten seconds; a second signal stops immediately.

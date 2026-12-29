@@ -1,8 +1,11 @@
 //! The `knx server` process.
 
-mod api;
+mod http;
 mod notify;
+mod openapi;
+mod resources;
 mod tls;
+mod watch;
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, IsTerminal};
@@ -21,6 +24,7 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::watch as watch_channel;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, rustls};
 use tracing::{debug, error, info, warn};
@@ -28,6 +32,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::api::{ApiError, Registry, is_dns_subdomain};
 use crate::config::{EffectiveConfig, LogLevel, Mode};
 use crate::datastore::{Store, StoreError};
 use crate::kubeconfig;
@@ -65,6 +70,8 @@ pub enum ServerError {
     Pki(#[from] PkiError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("cannot prepare the API: {}", .0.message)]
+    Api(ApiError),
     #[error("cannot set up TLS: {0}")]
     Tls(#[from] rustls::Error),
 }
@@ -92,6 +99,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     if !pki.issued.is_empty() {
         info!("issued certificates: {}", pki.issued.join(", "));
     }
+    let registry = Arc::new(Registry::new(store.clone()).map_err(ServerError::Api)?);
     let tls = TlsAcceptor::from(Arc::new(tls::server_config(&pki)?));
 
     let address = SocketAddr::new(config.api.bind_address, config.api.port);
@@ -113,8 +121,10 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             );
             notify::send("READY=1");
 
-            let compaction = tokio::spawn(compact_regularly(store.clone()));
-            serve(listener, tls, api::router(store), &mut signals).await;
+            let compaction = tokio::spawn(compact_regularly(store));
+            let stopping = watch_channel::Sender::new(false);
+            let router = http::router(registry, stopping.subscribe());
+            serve(listener, tls, router, &mut signals, &stopping).await;
             compaction.abort();
             info!("stopped");
             Ok(())
@@ -122,7 +132,13 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
 }
 
 /// Accept connections until a signal arrives, then let open requests finish.
-async fn serve(listener: TcpListener, tls: TlsAcceptor, router: Router, signals: &mut Signals) {
+async fn serve(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    router: Router,
+    signals: &mut Signals,
+    stopping: &watch_channel::Sender<bool>,
+) {
     let connections = GracefulShutdown::new();
     loop {
         tokio::select! {
@@ -144,6 +160,8 @@ async fn serve(listener: TcpListener, tls: TlsAcceptor, router: Router, signals:
     drop(listener);
     info!("stopping");
     notify::send("STOPPING=1");
+    // Watches do not end by themselves.
+    stopping.send_replace(true);
     tokio::select! {
         () = connections.shutdown() => {}
         () = sleep(SHUTDOWN_TIMEOUT) => warn!("closing connections with unfinished requests"),
@@ -269,37 +287,7 @@ fn node_name() -> Result<String, ServerError> {
     }
 }
 
-/// Whether `name` is a DNS subdomain as defined by RFC 1123.
-fn is_dns_subdomain(name: &str) -> bool {
-    let is_alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            let bytes = label.as_bytes();
-            bytes.first().is_some_and(|byte| is_alphanumeric(*byte))
-                && bytes.last().is_some_and(|byte| is_alphanumeric(*byte))
-                && bytes
-                    .iter()
-                    .all(|byte| is_alphanumeric(*byte) || *byte == b'-')
-        })
-}
-
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ServerError {
     let path = path.to_path_buf();
     move |source| ServerError::Io { path, source }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_dns_subdomain;
-
-    #[test]
-    fn node_names_follow_kubernetes_rules() {
-        for name in ["node", "node-1", "1.example.com"] {
-            assert!(is_dns_subdomain(name), "{name}");
-        }
-        let long = "a".repeat(254);
-        for name in ["", "my_pc", "-a", "a-", "a..b", "A", "a b", "(none)", &long] {
-            assert!(!is_dns_subdomain(name), "{name}");
-        }
-    }
 }
