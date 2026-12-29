@@ -3,11 +3,9 @@
 use serde_json::{Value, json};
 
 use super::pods::{self, BATCH, is_active};
-use super::{
-    Pass, available_at, controller_uid, is_ready, namespace, number, owner_reference, uid,
-};
-use crate::api::document::{at, is_deleting, items, now_timestamp};
-use crate::api::{ApiError, PODS, Part, REPLICA_SETS, matches_labels};
+use super::{Pass, is_available, is_ready, number};
+use crate::api::document::{at, is_deleting, now_timestamp};
+use crate::api::{ApiError, PODS, Part, REPLICA_SETS};
 
 const COMPONENT: &str = "replicaset-controller";
 
@@ -22,30 +20,7 @@ pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
 }
 
 fn reconcile_one(pass: &mut Pass, set: &Value, all: &[Value]) -> Result<(), ApiError> {
-    let selector = at(set, &["spec", "selector"]);
-    let mut own = Vec::new();
-    for pod in all.iter().filter(|pod| namespace(pod) == namespace(set)) {
-        let matches = matches_labels(selector, at(pod, &["metadata", "labels"])).unwrap_or(false);
-        match controller_uid(pod) {
-            Some(owner) if owner == uid(set) && matches => own.push(pod),
-            // The labels changed, for example to take a Pod out for debugging.
-            Some(owner) if owner == uid(set) => {
-                let references = items(at(pod, &["metadata", "ownerReferences"])).iter();
-                let others: Vec<_> = references.filter(|entry| entry["uid"] != owner).collect();
-                let patch = json!({"metadata": {"ownerReferences": others}});
-                pass.patch(&PODS, pod, Part::Main, patch)?;
-            }
-            None if matches && is_active(pod) => {
-                let references = items(at(pod, &["metadata", "ownerReferences"])).iter();
-                let reference = owner_reference(set);
-                let references: Vec<_> = references.chain([&reference]).collect();
-                let patch = json!({"metadata": {"ownerReferences": references}});
-                pass.patch(&PODS, pod, Part::Main, patch)?;
-                own.push(pod);
-            }
-            _ => {}
-        }
-    }
+    let mut own = pods::claim(pass, set, all, |_| true)?;
     own.retain(|pod| is_active(pod));
 
     let wanted = usize::try_from(number(set, &["spec", "replicas"])).unwrap_or(0);
@@ -78,14 +53,9 @@ fn update_status(
     failure: Option<&ApiError>,
 ) -> Result<(), ApiError> {
     let min_ready = number(set, &["spec", "minReadySeconds"]);
-    let mut available = 0;
-    for time in pods.iter().filter_map(|pod| available_at(pod, min_ready)) {
-        if time <= pass.now {
-            available += 1;
-        } else {
-            pass.wake_at(time);
-        }
-    }
+    let available = pods.iter();
+    let available = available.filter(|pod| is_available(pass, pod, min_ready));
+    let available = available.count();
     let labels = at(set, &["spec", "template", "metadata", "labels"]).as_object();
     let has_all_labels = |pod: &&&Value| {
         let actual = at(pod, &["metadata", "labels"]);

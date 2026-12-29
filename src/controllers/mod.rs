@@ -5,13 +5,16 @@
 //! do does not write, which ends the sequence of passes that a change causes.
 
 mod cron_job;
+mod daemon_set;
 mod deployment;
 mod garbage;
 mod job;
 mod pods;
 mod recorder;
 mod replica_set;
+mod revisions;
 mod scheduler;
+mod stateful_set;
 mod timer;
 
 use std::sync::Arc;
@@ -26,18 +29,20 @@ pub(crate) use recorder::{EventKind, record};
 
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, CRON_JOBS, DEPLOYMENTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PODS, Part,
-    PatchType, REPLICA_SETS, Registry, Resource, Scope,
+    ApiError, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, FieldValidation, Filter, JOBS, NAMESPACES,
+    NODES, PODS, Part, PatchType, REPLICA_SETS, Registry, Resource, STATEFUL_SETS, Scope,
 };
 use crate::datastore::{Revision, StoreError, Watch};
 
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 7] = [
+const WATCHED: [&Resource; 9] = [
     &PODS,
     &REPLICA_SETS,
     &DEPLOYMENTS,
+    &STATEFUL_SETS,
+    &DAEMON_SETS,
     &JOBS,
     &CRON_JOBS,
     &NODES,
@@ -117,6 +122,8 @@ pub fn reconcile(
     job::reconcile(&mut pass)?;
     deployment::reconcile(&mut pass)?;
     replica_set::reconcile(&mut pass)?;
+    stateful_set::reconcile(&mut pass)?;
+    daemon_set::reconcile(&mut pass)?;
     scheduler::schedule(&mut pass)?;
     Ok(pass.wake)
 }
@@ -247,6 +254,17 @@ fn condition<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
 
 fn is_ready(pod: &Value) -> bool {
     condition(pod, "Ready").is_some_and(|condition| condition["status"] == "True")
+}
+
+/// Whether a Pod is available now. If it is going to be, this also plans the next pass.
+fn is_available(pass: &mut Pass, pod: &Value, min_ready_seconds: i64) -> bool {
+    match available_at(pod, min_ready_seconds) {
+        Some(time) if time > pass.now => {
+            pass.wake_at(time);
+            false
+        }
+        time => time.is_some(),
+    }
 }
 
 /// When a Pod counts as available: after being ready for `min_ready_seconds`.

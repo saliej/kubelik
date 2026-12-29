@@ -364,7 +364,10 @@ fn discovery_lists_the_resources() {
     assert_eq!(groups[1]["name"], "batch");
     assert_eq!(groups[2]["name"], "coordination.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
-    assert_eq!(get("/apis/apps/v1")["resources"][0]["name"], "deployments");
+    assert_eq!(
+        get("/apis/apps/v1")["resources"][0]["name"],
+        "controllerrevisions"
+    );
     assert_eq!(get("/openapi/v3/apis/apps/v1")["openapi"], "3.0.0");
     for path in [
         "/apis/other",

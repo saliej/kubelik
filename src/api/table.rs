@@ -73,6 +73,32 @@ pub fn table(
             ("Images", "string", 1),
             ("Selector", "string", 1),
         ],
+        "StatefulSet" => &[
+            ("Name", "string", 0),
+            ("Ready", "string", 0),
+            ("Age", "string", 0),
+            ("Containers", "string", 1),
+            ("Images", "string", 1),
+        ],
+        "DaemonSet" => &[
+            ("Name", "string", 0),
+            ("Desired", "integer", 0),
+            ("Current", "integer", 0),
+            ("Ready", "integer", 0),
+            ("Up-to-date", "integer", 0),
+            ("Available", "integer", 0),
+            ("Node Selector", "string", 0),
+            ("Age", "string", 0),
+            ("Containers", "string", 1),
+            ("Images", "string", 1),
+            ("Selector", "string", 1),
+        ],
+        "ControllerRevision" => &[
+            ("Name", "string", 0),
+            ("Controller", "string", 0),
+            ("Revision", "integer", 0),
+            ("Age", "string", 0),
+        ],
         "Job" => &[
             ("Name", "string", 0),
             ("Status", "string", 0),
@@ -126,6 +152,15 @@ pub fn table(
             let cells = match resource.kind {
                 "Event" => event_cells(object, now),
                 "Deployment" | "ReplicaSet" => workload_cells(resource, object, age),
+                "StatefulSet" => {
+                    let [names, images] = containers(object);
+                    let ready = at(object, &["status", "readyReplicas"]).as_i64();
+                    let wanted = &object["spec"]["replicas"];
+                    let ready = format!("{}/{wanted}", ready.unwrap_or(0));
+                    json!([name(object), ready, age, names, images])
+                }
+                "DaemonSet" => daemon_set_cells(object, age),
+                "ControllerRevision" => revision_cells(object, age),
                 "Job" => job_cells(object, age, now),
                 "CronJob" => cron_job_cells(object, age, now),
                 "Lease" => {
@@ -286,6 +321,44 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
         let current = status("replicas");
         json!([name, desired, current, ready, age, names, images, selector])
     }
+}
+
+fn daemon_set_cells(set: &Value, age: String) -> Value {
+    let status = |key: &str| at(set, &["status", key]).as_i64().unwrap_or(0);
+    let selector = at(set, &["spec", "template", "spec", "nodeSelector"]);
+    let selector = format_selector(&json!({"matchLabels": selector}));
+    let [names, images] = containers(set);
+    json!([
+        name(set),
+        status("desiredNumberScheduled"),
+        status("currentNumberScheduled"),
+        status("numberReady"),
+        status("updatedNumberScheduled"),
+        status("numberAvailable"),
+        or_none(&selector),
+        age,
+        names,
+        images,
+        format_selector(at(set, &["spec", "selector"])),
+    ])
+}
+
+fn revision_cells(revision: &Value, age: String) -> Value {
+    let owner = items(at(revision, &["metadata", "ownerReferences"]))
+        .iter()
+        .find(|owner| owner["controller"] == true)
+        .map(|owner| {
+            // Such as `statefulset.apps/web`.
+            let group = text(owner, &["apiVersion"]).split('/').next();
+            let kind = text(owner, &["kind"]).to_lowercase();
+            format!("{kind}.{}/{}", group.unwrap_or(""), text(owner, &["name"]))
+        });
+    json!([
+        name(revision),
+        or_none(owner.as_deref().unwrap_or("")),
+        revision["revision"],
+        age
+    ])
 }
 
 fn job_cells(job: &Value, age: String, now: OffsetDateTime) -> Value {

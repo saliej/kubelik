@@ -12,17 +12,17 @@
 - **Completion modes.** `NonIndexed` and `Indexed` are supported, including growing and shrinking
   indexed Jobs, and Jobs without `completions`.
 - **Failures.** A failed Pod is replaced after 10 seconds. The delay doubles with every further
-  failure, up to 10 minutes, and starts again after a success. It follows from the Pods that exist, so
-  that it survives a restart of the server.
+  failure, up to 10 minutes, and starts again after a success. It follows from the Pods that exist,
+  so that it survives a restart of the server.
 - **End of a Job.** `Complete` and `Failed` are set when no Pod runs any more. Before that,
   `SuccessCriteriaMet` or `FailureTarget` announce the result.
 - **Other fields.** `suspend`, `activeDeadlineSeconds`, `ttlSecondsAfterFinished`,
   `podReplacementPolicy`, `managedBy`, and `podFailurePolicy` work.
 - **Deleted Pods.** The agent reports `Failed` or `Succeeded` for a deleted Pod after its containers
   ended, whatever its restart policy is. `podReplacementPolicy: Failed` depends on this.
-- **Schedules.** Konex parses schedules itself and follows the rules of upstream, for example when both
-  the day and the weekday are restricted. Times that a clock change skips do not start a Job, and
-  times that it repeats start two.
+- **Schedules.** Konex parses schedules itself and follows the rules of upstream, for example when
+  both the day and the weekday are restricted. Times that a clock change skips do not start a Job,
+  and times that it repeats start two.
 - **Time zones.** The crate `jiff` calculates local times. It uses the time zone database of the
   system, and contains one for systems without it.
 - **Clock.** The controllers wait with a timer that follows the clock of the system. Ordinary timers
@@ -32,13 +32,13 @@
 
 ## Differences from upstream
 
-- `backoffLimitPerIndex`, `maxFailedIndexes`, `successPolicy`, and the action `FailIndex` are refused
-  with an error, because a Job that ignores them could report a wrong result.
+- `backoffLimitPerIndex`, `maxFailedIndexes`, `successPolicy`, and the action `FailIndex` are
+  refused with an error, because a Job that ignores them could report a wrong result.
 - Indexed Jobs can have at most 100,000 completions.
 - The Pod template cannot change, not even while a Job is suspended.
 - Pods that the controller stops itself, for example for `suspend`, do not count as failed.
 - Pods without an owner are not adopted.
 - Schedules of the form `@every 1h` are refused.
 - `concurrencyPolicy: Forbid` delays a start without an event.
-- `kubectl create job` and `kubectl create cronjob` do not work, because they send Protobuf
-  (ADR 0009).
+- `kubectl create job` and `kubectl create cronjob` do not work, because they send Protobuf (ADR
+  0009).

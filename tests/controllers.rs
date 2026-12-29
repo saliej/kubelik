@@ -1,8 +1,9 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
 use konex::api::{
-    CRON_JOBS, DEPLOYMENTS, DeleteOptions, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS,
-    Part, PatchType, Propagation, REPLICA_SETS, Registry, Resource, Scope,
+    CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, EVENTS,
+    FieldValidation, Filter, JOBS, NODES, PODS, Part, PatchType, Propagation, REPLICA_SETS,
+    Registry, Resource, STATEFUL_SETS, Scope,
 };
 use konex::controllers::reconcile;
 use konex::datastore::Store;
@@ -1059,4 +1060,309 @@ fn cron_jobs_can_skip_late_starts() {
     cluster.now += Duration::minutes(30);
     cluster.settle();
     assert_eq!(cluster.jobs().len(), 1);
+}
+
+/// A StatefulSet or a DaemonSet with the name `db`.
+fn numbered(image: &str, spec: Value) -> Value {
+    let mut set = json!({
+        "metadata": {"name": "db"},
+        "spec": {
+            "selector": {"matchLabels": {"app": "db"}},
+            "template": {
+                "metadata": {"labels": {"app": "db"}},
+                "spec": {"containers": [{"name": "main", "image": image}]},
+            },
+        },
+    });
+    for (key, value) in spec.as_object().expect("object") {
+        set["spec"][key] = value.clone();
+    }
+    set
+}
+
+impl Cluster {
+    fn names(&self) -> Vec<String> {
+        let pods = self.list(&PODS).into_iter();
+        pods.map(|pod| name(&pod).to_owned()).collect()
+    }
+
+    /// The names of the Pods with their images.
+    fn versions(&self) -> Vec<String> {
+        let pods = self.list(&PODS).into_iter();
+        pods.map(|pod| {
+            let image = pod["spec"]["containers"][0]["image"].as_str();
+            format!("{} {}", name(&pod), image.expect("image"))
+        })
+        .collect()
+    }
+
+    /// The number of Pods that are ready and not shutting down.
+    fn ready(&self) -> usize {
+        let is_working =
+            |pod: &&Value| is_ready(pod) && pod["metadata"]["deletionTimestamp"].is_null();
+        self.list(&PODS).iter().filter(is_working).count()
+    }
+
+    fn set_image(&self, resource: &'static Resource, version: &str) {
+        self.patch(resource, "db", Part::Main, image(version));
+    }
+}
+
+#[test]
+fn stateful_sets_start_and_stop_in_order() {
+    let cluster = Cluster::new();
+    let spec = json!({"replicas": 3, "serviceName": "db"});
+    cluster.create(&STATEFUL_SETS, numbered("db:1", spec));
+    for count in 1..=3 {
+        cluster.settle();
+        let names: Vec<_> = (0..count).map(|ordinal| format!("db-{ordinal}")).collect();
+        assert_eq!(cluster.names(), names);
+        assert!(cluster.work());
+    }
+    cluster.run(|_| {});
+    let pod = cluster.get(&PODS, "db-1");
+    let labels = &pod["metadata"]["labels"];
+    assert_eq!(labels["statefulset.kubernetes.io/pod-name"], "db-1");
+    assert_eq!(labels["apps.kubernetes.io/pod-index"], "1");
+    assert_eq!(
+        (&pod["spec"]["hostname"], &pod["spec"]["subdomain"]),
+        (&json!("db-1"), &json!("db"))
+    );
+    let status = cluster.get(&STATEFUL_SETS, "db")["status"].clone();
+    for key in [
+        "replicas",
+        "readyReplicas",
+        "availableReplicas",
+        "currentReplicas",
+        "updatedReplicas",
+    ] {
+        assert_eq!(status[key], 3, "{key}");
+    }
+    assert_eq!(
+        labels["controller-revision-hash"],
+        status["currentRevision"]
+    );
+
+    // A lost Pod returns with the same name.
+    cluster.delete(&PODS, "db-1", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.names(), ["db-0", "db-1", "db-2"]);
+    assert_ne!(
+        cluster.get(&PODS, "db-1")["metadata"]["uid"],
+        pod["metadata"]["uid"]
+    );
+
+    let patch = json!({"spec": {"replicas": 1}});
+    cluster.patch(&STATEFUL_SETS, "db", Part::Main, patch);
+    cluster.settle();
+    let deleting =
+        |name: &str| cluster.get(&PODS, name)["metadata"]["deletionTimestamp"].is_string();
+    assert!(deleting("db-2") && !deleting("db-1"));
+    cluster.run(|_| {});
+    assert_eq!(cluster.names(), ["db-0"]);
+
+    cluster.delete(&STATEFUL_SETS, "db", Propagation::Background);
+    cluster.run(|_| {});
+    assert!(cluster.names().is_empty() && cluster.list(&CONTROLLER_REVISIONS).is_empty());
+}
+
+#[test]
+fn stateful_sets_update_from_the_end() {
+    let cluster = Cluster::new();
+    cluster.create(&STATEFUL_SETS, numbered("db:1", json!({"replicas": 3})));
+    cluster.run(|_| {});
+    let partition = |value: i64| {
+        let patch = json!({"spec": {"updateStrategy": {"rollingUpdate": {"partition": value}}}});
+        cluster.patch(&STATEFUL_SETS, "db", Part::Main, patch);
+    };
+    partition(2);
+    cluster.set_image(&STATEFUL_SETS, "db:2");
+    cluster.run(|cluster| assert!(cluster.ready() >= 2));
+    assert_eq!(cluster.versions(), ["db-0 db:1", "db-1 db:1", "db-2 db:2"]);
+    let status = cluster.get(&STATEFUL_SETS, "db")["status"].clone();
+    assert_eq!(
+        (&status["currentReplicas"], &status["updatedReplicas"]),
+        (&json!(2), &json!(1))
+    );
+    assert_ne!(status["currentRevision"], status["updateRevision"]);
+
+    // A Pod below the partition keeps its version, even if it is lost.
+    cluster.delete(&PODS, "db-0", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.versions()[0], "db-0 db:1");
+
+    partition(0);
+    cluster.run(|cluster| {
+        assert!(cluster.ready() >= 2);
+        // The later Pod is always updated first.
+        let versions = cluster.versions();
+        assert!(
+            !(versions.contains(&"db-0 db:2".into()) && versions.contains(&"db-1 db:1".into()))
+        );
+    });
+    assert_eq!(cluster.versions(), ["db-0 db:2", "db-1 db:2", "db-2 db:2"]);
+    let status = cluster.get(&STATEFUL_SETS, "db")["status"].clone();
+    assert_eq!(status["currentRevision"], status["updateRevision"]);
+    assert_eq!(cluster.list(&CONTROLLER_REVISIONS).len(), 2);
+
+    // Returning to an earlier version uses its revision again.
+    cluster.set_image(&STATEFUL_SETS, "db:1");
+    cluster.run(|_| {});
+    let mut numbers: Vec<_> = cluster
+        .list(&CONTROLLER_REVISIONS)
+        .iter()
+        .map(|revision| revision["revision"].as_i64().expect("number"))
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [2, 3]);
+}
+
+#[test]
+fn a_new_rollout_replaces_a_broken_one() {
+    let cluster = Cluster::new();
+    cluster.create(&STATEFUL_SETS, numbered("db:1", json!({"replicas": 2})));
+    cluster.run(|_| {});
+    cluster.set_image(&STATEFUL_SETS, "broken:1");
+    cluster.run(|_| {});
+    assert_eq!(cluster.versions(), ["db-0 db:1", "db-1 broken:1"]);
+    cluster.set_image(&STATEFUL_SETS, "db:2");
+    cluster.run(|cluster| assert!(cluster.ready() >= 1));
+    assert_eq!(cluster.versions(), ["db-0 db:2", "db-1 db:2"]);
+}
+
+#[test]
+fn stateful_sets_can_work_in_parallel() {
+    let cluster = Cluster::new();
+    let spec = json!({
+        "replicas": 3,
+        "ordinals": {"start": 5},
+        "podManagementPolicy": "Parallel",
+        "updateStrategy": {"type": "OnDelete"},
+        "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {}}],
+    });
+    cluster.create(&STATEFUL_SETS, numbered("db:1", spec));
+    cluster.settle();
+    assert_eq!(cluster.names(), ["db-5", "db-6", "db-7"]);
+    let volume = &cluster.get(&PODS, "db-6")["spec"]["volumes"][0];
+    assert_eq!(volume["persistentVolumeClaim"]["claimName"], "data-db-6");
+    cluster.run(|_| {});
+
+    cluster.set_image(&STATEFUL_SETS, "db:2");
+    cluster.run(|_| {});
+    assert_eq!(cluster.images(), ["db:1", "db:1", "db:1"]);
+    cluster.delete(&PODS, "db-5", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.versions(), ["db-5 db:2", "db-6 db:1", "db-7 db:1"]);
+}
+
+#[test]
+fn orphans_return_to_their_stateful_set() {
+    let cluster = Cluster::new();
+    let set = numbered("db:1", json!({"replicas": 2}));
+    cluster.create(&STATEFUL_SETS, set.clone());
+    cluster.run(|_| {});
+    let uids = || -> Vec<_> {
+        let pods = cluster.list(&PODS).into_iter();
+        pods.map(|pod| pod["metadata"]["uid"].clone()).collect()
+    };
+    let before = uids();
+    cluster.delete(&STATEFUL_SETS, "db", Propagation::Orphan);
+    cluster.run(|_| {});
+    assert!(cluster.list(&STATEFUL_SETS).is_empty());
+    let created = cluster.create(&STATEFUL_SETS, set);
+    cluster.run(|_| {});
+    assert_eq!(uids(), before);
+    let owner = &cluster.get(&PODS, "db-0")["metadata"]["ownerReferences"][0]["uid"];
+    assert_eq!(*owner, created["metadata"]["uid"]);
+}
+
+#[test]
+fn daemon_sets_run_on_every_suitable_node() {
+    let cluster = Cluster::new();
+    let taint = |effect: &str| json!({"spec": {"taints": [{"key": "gpu", "effect": effect}]}});
+    cluster.add_node("node-2", json!({"spec": {"unschedulable": true}}));
+    cluster.add_node("node-3", taint("NoSchedule"));
+    cluster.add_node("node-4", json!({"metadata": {"labels": {"disk": "hdd"}}}));
+    let mut set = numbered("db:1", json!({}));
+    set["spec"]["template"]["spec"]["nodeSelector"] = json!({"disk": "ssd"});
+    cluster.create(&DAEMON_SETS, set);
+    cluster.run(|_| {});
+    let nodes = || {
+        let pods = cluster.list(&PODS).into_iter();
+        let mut nodes: Vec<_> = pods
+            .map(|pod| pod["spec"]["nodeName"].as_str().expect("node").to_owned())
+            .collect();
+        nodes.sort();
+        nodes
+    };
+    assert_eq!(nodes(), ["node-1", "node-2"]);
+    let status = cluster.get(&DAEMON_SETS, "db")["status"].clone();
+    for key in [
+        "desiredNumberScheduled",
+        "currentNumberScheduled",
+        "numberReady",
+        "numberAvailable",
+        "updatedNumberScheduled",
+    ] {
+        assert_eq!(status[key], 2, "{key}");
+    }
+
+    // Pods stay on nodes that do not accept new ones, unless the node does not tolerate them.
+    cluster.patch(&NODES, "node-2", Part::Main, taint("NoSchedule"));
+    cluster.run(|_| {});
+    assert_eq!(nodes(), ["node-1", "node-2"]);
+    assert_eq!(
+        cluster.get(&DAEMON_SETS, "db")["status"]["numberMisscheduled"],
+        1
+    );
+    cluster.patch(&NODES, "node-2", Part::Main, taint("NoExecute"));
+    cluster.patch(
+        &NODES,
+        "node-3",
+        Part::Main,
+        json!({"spec": {"taints": null}}),
+    );
+    cluster.run(|_| {});
+    assert_eq!(nodes(), ["node-1", "node-3"]);
+}
+
+#[test]
+fn daemon_sets_update_within_the_limits() {
+    let update = |strategy: Value, minimum: usize, maximum: usize| {
+        let cluster = Cluster::new();
+        cluster.add_node("node-2", json!({}));
+        cluster.add_node("node-3", json!({}));
+        let spec = json!({"updateStrategy": {"rollingUpdate": strategy}});
+        cluster.create(&DAEMON_SETS, numbered("db:1", spec));
+        cluster.run(|_| {});
+        cluster.set_image(&DAEMON_SETS, "db:2");
+        cluster.run(|cluster| {
+            assert!(cluster.ready() >= minimum && cluster.names().len() <= maximum);
+        });
+        assert_eq!(cluster.images(), ["db:2", "db:2", "db:2"]);
+
+        // A broken version stops the rollout, and the next one repairs it.
+        cluster.set_image(&DAEMON_SETS, "broken:1");
+        cluster.run(|cluster| assert!(cluster.ready() >= minimum));
+        cluster.set_image(&DAEMON_SETS, "db:3");
+        cluster.run(|cluster| assert!(cluster.ready() >= minimum));
+        assert_eq!(cluster.images(), ["db:3", "db:3", "db:3"]);
+    };
+    update(json!({}), 2, 3);
+    update(json!({"maxUnavailable": 0, "maxSurge": 1}), 3, 4);
+}
+
+#[test]
+fn failed_daemon_pods_are_replaced_slowly() {
+    let mut cluster = Cluster::new();
+    cluster.create(&DAEMON_SETS, numbered("db:1", json!({})));
+    cluster.run(|_| {});
+    let first = cluster.names();
+    cluster.end(&first[0], 1);
+    assert!(cluster.settle().is_some());
+    assert_eq!(cluster.names(), first);
+    cluster.now += Duration::seconds(11);
+    cluster.run(|_| {});
+    let names = cluster.names();
+    assert!(names.len() == 1 && names != first);
 }

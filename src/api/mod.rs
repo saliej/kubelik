@@ -27,14 +27,15 @@ use time::{Duration, OffsetDateTime};
 
 pub use error::{ApiError, Cause};
 pub use resource::{
-    API_VERSION, CONFIG_MAPS, CRON_JOBS, DEPLOYMENTS, EVENTS, JOBS, LEASES, NAMESPACES, NODES,
-    PODS, REPLICA_SETS, RESOURCES, Resource, SECRETS,
+    API_VERSION, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, EVENTS,
+    JOBS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS, RESOURCES, Resource, SECRETS,
+    STATEFUL_SETS,
 };
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
 pub use table::{RowObject, table};
 pub(crate) use validation::{is_dns_subdomain, quantity};
-pub(crate) use workload::share;
+pub(crate) use workload::{share, with_claims};
 
 use crate::datastore::{Object, ResourceKey, Revision, Selector, Store, StoreError, Watch};
 use document::{

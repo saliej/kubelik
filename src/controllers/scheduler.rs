@@ -197,7 +197,7 @@ fn obstacle(pod: &Value, node: &Node) -> Option<String> {
     })
 }
 
-fn is_tolerated(pod: &Value, taint: &Value) -> bool {
+pub(super) fn is_tolerated(pod: &Value, taint: &Value) -> bool {
     items(at(pod, &["spec", "tolerations"]))
         .iter()
         .any(|toleration| {
@@ -214,7 +214,7 @@ fn is_tolerated(pod: &Value, taint: &Value) -> bool {
 }
 
 /// Check the node selector and the required node affinity.
-fn is_selected(pod: &Value, node: &Value) -> bool {
+pub(super) fn is_selected(pod: &Value, node: &Value) -> bool {
     let labels = at(node, &["metadata", "labels"]);
     let selector = at(pod, &["spec", "nodeSelector"]).as_object();
     let has_labels = selector

@@ -1111,3 +1111,89 @@ fn cron_jobs_have_defaults_and_rules() {
         ["work", "Complete", "2/2", "42s"].map(Value::from)
     );
 }
+
+#[test]
+fn stateful_and_daemon_sets_have_defaults_and_rules() {
+    let fixture = Fixture::new();
+    let stateful_sets = scope("statefulsets", Some("default"));
+    let daemon_sets = scope("daemonsets", Some("default"));
+    let set = |change: Value| {
+        // The strategy of Deployments does not exist here.
+        let mut set = deployment("db");
+        for (key, value) in change.as_object().expect("object") {
+            set["spec"][key] = value.clone();
+        }
+        set.as_object_mut().expect("object").remove("kind");
+        set
+    };
+    let mut document = set(json!({"volumeClaimTemplates": [{"metadata": {"name": "data"}}]}));
+    let mount = json!([{"name": "data", "mountPath": "/data"}]);
+    document["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] = mount;
+    let created = fixture.create(&stateful_sets, document);
+    let spec = &created["spec"];
+    assert_eq!(spec["podManagementPolicy"], "OrderedReady");
+    let rolling = json!({"partition": 0, "maxUnavailable": 1});
+    assert_eq!(
+        spec["updateStrategy"],
+        json!({"type": "RollingUpdate", "rollingUpdate": rolling})
+    );
+    let error = fixture.merge(&stateful_sets, "db", &json!({"spec": {"serviceName": "x"}}));
+    assert_eq!(fields(&error.expect_err("immutable")), ["spec.serviceName"]);
+
+    let daemon_set = set(json!({"replicas": null}));
+    let created = fixture.create(&daemon_sets, daemon_set);
+    assert!(created["spec"]["replicas"].is_null());
+    let rolling = json!({"maxUnavailable": 1, "maxSurge": 0});
+    assert_eq!(created["spec"]["updateStrategy"]["rollingUpdate"], rolling);
+
+    let strategy = |kind: &str, rolling: Value| json!({"replicas": null, "updateStrategy": {"type": kind, "rollingUpdate": rolling}});
+    let field = |name: &str| format!("spec.updateStrategy.{name}");
+    for (scope, change, expected) in [
+        (
+            &daemon_sets,
+            strategy("RollingUpdate", json!({"maxSurge": 1})),
+            "rollingUpdate.maxSurge",
+        ),
+        (
+            &daemon_sets,
+            strategy("RollingUpdate", json!({"maxUnavailable": 0})),
+            "rollingUpdate.maxSurge",
+        ),
+        (&daemon_sets, strategy("Recreate", Value::Null), "type"),
+        (
+            &stateful_sets,
+            strategy("OnDelete", json!({"partition": 1})),
+            "rollingUpdate",
+        ),
+        (
+            &stateful_sets,
+            strategy("RollingUpdate", json!({"partition": -1})),
+            "rollingUpdate.partition",
+        ),
+    ] {
+        let mut document = set(change);
+        document["metadata"]["name"] = "other".into();
+        let error = fixture.try_create(scope, document).expect_err("invalid");
+        assert_eq!(fields(&error), [field(expected)]);
+    }
+
+    for scope in [
+        &stateful_sets,
+        &daemon_sets,
+        &scope("controllerrevisions", Some("default")),
+    ] {
+        let object = json!({"metadata": {"name": "db"}, "revision": 1, "spec": {"replicas": 1}});
+        let table = table(scope.resource, &[object], json!({}), RowObject::Nothing);
+        let cells = table["rows"][0]["cells"].as_array().expect("cells");
+        assert_eq!(
+            cells.len(),
+            table["columnDefinitions"]
+                .as_array()
+                .expect("columns")
+                .len()
+        );
+        if scope.resource.kind == "DaemonSet" {
+            assert_eq!(cells[6], "<none>");
+        }
+    }
+}

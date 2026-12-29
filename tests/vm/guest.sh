@@ -454,6 +454,45 @@ MANIFEST
     return 1
 }
 
+# sets_work: update a StatefulSet and a DaemonSet, and return to the first version.
+sets_work() {
+    local set template='
+  selector: {matchLabels: {app: numbered}}
+  template:
+    metadata: {labels: {app: numbered}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+          command: [sleep, "1000"]'
+    admin apply -f - <<MANIFEST || return 1
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: numbered}
+spec:
+  replicas: 2
+  serviceName: numbered$template
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: everywhere}
+spec:${template//numbered/everywhere}
+MANIFEST
+    for set in statefulset/numbered daemonset/everywhere; do
+        admin rollout status "$set" --timeout 30s &&
+            admin set env "$set" VERSION=2 &&
+            admin rollout status "$set" --timeout 30s &&
+            [ "$(admin exec "$set" -- printenv VERSION)" = 2 ] &&
+            admin rollout undo "$set" &&
+            admin rollout status "$set" --timeout 30s &&
+            ! admin exec "$set" -- printenv VERSION || return 1
+    done
+    [ "$(admin exec numbered-1 -- hostname)" = numbered-1 ] &&
+        admin delete statefulset/numbered daemonset/everywhere --timeout 30s &&
+        admin wait --for=delete pod --selector 'app in (numbered, everywhere)' --timeout 30s
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -581,6 +620,7 @@ python3 "$seed/registry.py" 5000 right >/dev/null 2>&1 &
 check "pods use image pull secrets" private_images_work localhost:5000
 kill $!
 check "Jobs and CronJobs work" jobs_work
+check "StatefulSets and DaemonSets work" sets_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

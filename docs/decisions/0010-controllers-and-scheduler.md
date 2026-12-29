@@ -13,18 +13,19 @@ control plane nodes. Konex has one server and at most a few hundred objects.
 
 - **Passes.** The controllers and the scheduler run in the server, one after the other. Each pass
   lists the current objects from the datastore and changes what differs from the desired state. A
-  change of a Pod, Node, Namespace, or object with a controller starts the next pass, until a pass has
-  nothing to do. There are no caches, so that decisions are never based on outdated data.
+  change of a Pod, Node, Namespace, or object with a controller starts the next pass, until a pass
+  has nothing to do. There are no caches, so that decisions are never based on outdated data.
 - **Time.** A pass reports when time alone requires another one, for example for `minReadySeconds`.
   An idle server does not poll. Failed operations are repeated after five seconds.
 - **Isolation.** A failure for one object is logged and does not stop the work for others.
 - **Garbage collection.** Dependents are deleted when none of their owners exist. Background,
   foreground, and orphan deletion are supported. Owners of unknown types count as existing.
-- **Rollouts** follow the upstream rules for `RollingUpdate` and `Recreate`, and use the same labels,
-  annotations, conditions, and events, so that `kubectl rollout` works.
+- **Rollouts** follow the upstream rules for `RollingUpdate` and `Recreate`, and use the same
+  labels, annotations, conditions, and events, so that `kubectl rollout` works.
 - **Scheduling.** A node is suitable if it is ready and schedulable, and if taints, node selector,
   required node affinity, host ports, and resource requests fit. The node with the fewest Pods wins.
-- **Events.** The same event for the same object increases a counter instead of creating more events.
+- **Events.** The same event for the same object increases a counter instead of creating more
+  events.
 
 ## Consequences
 

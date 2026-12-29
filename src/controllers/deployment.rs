@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 use time::Duration;
 
-use super::recorder::hash;
+use super::revisions::short_hash;
 use super::{
     EventKind, Pass, condition, controller_uid, namespace, number, owner_reference, record,
     scope_of, uid,
@@ -118,10 +118,7 @@ fn create_set(pass: &Pass, deployment: &Value, revision: i64) -> Result<Value, A
     let mut template = at(deployment, &["spec", "template"]).clone();
     // Different templates can have the same hash. The count makes the next attempt differ.
     let collisions = number(deployment, &["status", "collisionCount"]);
-    let hash = format!(
-        "{:010x}",
-        hash(format!("{template}{collisions}").as_bytes()) >> 24
-    );
+    let hash = short_hash(&format!("{template}{collisions}"));
     let set_name = format!("{}-{hash}", name(deployment));
     template["metadata"]["labels"][HASH_LABEL] = hash.as_str().into();
     let mut selector = at(deployment, &["spec", "selector"]).clone();

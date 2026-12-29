@@ -1,6 +1,8 @@
 //! The resource types that the API serves.
 
-use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::apps::v1::{
+    ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet,
+};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{ConfigMap, Event, Namespace, Node, Pod, Secret};
@@ -154,6 +156,40 @@ pub static EVENTS: Resource = Resource {
     ..BASE
 };
 
+pub static CONTROLLER_REVISIONS: Resource = Resource {
+    group: "apps",
+    kind: "ControllerRevision",
+    plural: "controllerrevisions",
+    singular: "controllerrevision",
+    has_status: false,
+    decode: decode::<ControllerRevision>,
+    validate_update: workload::validate_revision_update,
+    ..BASE
+};
+
+pub static DAEMON_SETS: Resource = Resource {
+    group: "apps",
+    kind: "DaemonSet",
+    plural: "daemonsets",
+    singular: "daemonset",
+    short_names: &["ds"],
+    categories: &["all"],
+    decode: decode::<DaemonSet>,
+    prepare: |set| {
+        set["status"] = json!({
+            "currentNumberScheduled": 0,
+            "desiredNumberScheduled": 0,
+            "numberMisscheduled": 0,
+            "numberReady": 0,
+        });
+    },
+    set_defaults: workload::set_daemon_set_defaults,
+    validate: workload::validate_daemon_set,
+    validate_update: workload::validate_update,
+    has_generation: true,
+    ..BASE
+};
+
 pub static DEPLOYMENTS: Resource = Resource {
     group: "apps",
     kind: "Deployment",
@@ -183,6 +219,22 @@ pub static REPLICA_SETS: Resource = Resource {
     validate: workload::validate,
     validate_update: workload::validate_update,
     selectable_fields: &["status.replicas"],
+    has_generation: true,
+    ..BASE
+};
+
+pub static STATEFUL_SETS: Resource = Resource {
+    group: "apps",
+    kind: "StatefulSet",
+    plural: "statefulsets",
+    singular: "statefulset",
+    short_names: &["sts"],
+    categories: &["all"],
+    decode: decode::<StatefulSet>,
+    prepare: |set| set["status"] = json!({"replicas": 0}),
+    set_defaults: workload::set_stateful_set_defaults,
+    validate: workload::validate_stateful_set,
+    validate_update: workload::validate_stateful_set_update,
     has_generation: true,
     ..BASE
 };
@@ -229,15 +281,18 @@ pub static LEASES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 11] = [
+pub static RESOURCES: [&Resource; 14] = [
     &CONFIG_MAPS,
     &EVENTS,
     &NAMESPACES,
     &NODES,
     &PODS,
     &SECRETS,
+    &CONTROLLER_REVISIONS,
+    &DAEMON_SETS,
     &DEPLOYMENTS,
     &REPLICA_SETS,
+    &STATEFUL_SETS,
     &CRON_JOBS,
     &JOBS,
     &LEASES,

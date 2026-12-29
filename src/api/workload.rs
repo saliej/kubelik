@@ -1,6 +1,6 @@
-//! Defaults and rules for Deployments and ReplicaSets.
+//! Defaults and rules for Deployments, ReplicaSets, StatefulSets, and DaemonSets.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::document::{at, items, object_mut, set_default, text};
 use super::error::Cause;
@@ -15,9 +15,52 @@ pub(super) fn set_defaults(workload: &mut Value) {
         return;
     };
     set_default(spec, "replicas", 1);
+    set_template_defaults(spec);
+}
+
+fn set_template_defaults(spec: &mut Value) {
     if let Some(template) = spec.get_mut("template") {
         pod::set_defaults(template);
     }
+}
+
+pub(super) fn set_stateful_set_defaults(set: &mut Value) {
+    set_defaults(set);
+    let Some(spec) = set.get_mut("spec").filter(|spec| spec.is_object()) else {
+        return;
+    };
+    set_default(spec, "podManagementPolicy", "OrderedReady");
+    set_default(spec, "revisionHistoryLimit", 10);
+    let strategy = set_update_strategy(spec);
+    if let Some(rolling) = strategy {
+        set_default(rolling, "partition", 0);
+        set_default(rolling, "maxUnavailable", 1);
+    }
+}
+
+pub(super) fn set_daemon_set_defaults(set: &mut Value) {
+    let Some(spec) = set.get_mut("spec").filter(|spec| spec.is_object()) else {
+        return;
+    };
+    set_template_defaults(spec);
+    set_default(spec, "revisionHistoryLimit", 10);
+    let strategy = set_update_strategy(spec);
+    if let Some(rolling) = strategy {
+        set_default(rolling, "maxUnavailable", 1);
+        set_default(rolling, "maxSurge", 0);
+    }
+}
+
+/// Choose the update strategy. Returns the options of rolling updates if they are used.
+fn set_update_strategy(spec: &mut Value) -> Option<&mut Value> {
+    object_mut(spec, "updateStrategy")?;
+    let strategy = &mut spec["updateStrategy"];
+    set_default(strategy, "type", "RollingUpdate");
+    if strategy["type"] != "RollingUpdate" {
+        return None;
+    }
+    object_mut(strategy, "rollingUpdate")?;
+    strategy.get_mut("rollingUpdate")
 }
 
 pub(super) fn set_deployment_defaults(deployment: &mut Value) {
@@ -38,7 +81,12 @@ pub(super) fn set_deployment_defaults(deployment: &mut Value) {
 
 pub(super) fn validate(workload: &Value, causes: &mut Vec<Cause>) {
     let spec = at(workload, &["spec"]);
-    for key in ["replicas", "minReadySeconds"] {
+    validate_spec(spec, at(spec, &["template", "spec"]), causes);
+}
+
+/// Check what all workloads have in common.
+fn validate_spec(spec: &Value, pod_spec: &Value, causes: &mut Vec<Cause>) {
+    for key in ["replicas", "minReadySeconds", "revisionHistoryLimit"] {
         not_negative(spec, key, "spec", causes);
     }
 
@@ -63,11 +111,7 @@ pub(super) fn validate(workload: &Value, causes: &mut Vec<Cause>) {
         }
     }
 
-    pod::validate_spec(
-        at(spec, &["template", "spec"]),
-        &format!("{TEMPLATE}.spec"),
-        causes,
-    );
+    pod::validate_spec(pod_spec, &format!("{TEMPLATE}.spec"), causes);
     let policy = text(spec, &["template", "spec", "restartPolicy"]);
     // Other values were already reported.
     if ["OnFailure", "Never"].contains(&policy) {
@@ -79,9 +123,7 @@ pub(super) fn validate(workload: &Value, causes: &mut Vec<Cause>) {
 pub(super) fn validate_deployment(deployment: &Value, causes: &mut Vec<Cause>) {
     validate(deployment, causes);
     let spec = at(deployment, &["spec"]);
-    for key in ["revisionHistoryLimit", "progressDeadlineSeconds"] {
-        not_negative(spec, key, "spec", causes);
-    }
+    not_negative(spec, "progressDeadlineSeconds", "spec", causes);
     let strategy = at(spec, &["strategy"]);
     one_of(
         strategy,
@@ -120,6 +162,127 @@ pub(super) fn validate_deployment(deployment: &Value, causes: &mut Vec<Cause>) {
             &rolling["maxUnavailable"],
             "may not be 0 when `maxSurge` is 0",
         ));
+    }
+}
+
+pub(super) fn validate_stateful_set(set: &Value, causes: &mut Vec<Cause>) {
+    let spec = at(set, &["spec"]);
+    let pod_spec = with_claims(spec, at(spec, &["template", "spec"]), "0");
+    validate_spec(spec, &pod_spec, causes);
+    one_of(
+        spec,
+        &["podManagementPolicy"],
+        "spec.podManagementPolicy",
+        &["OrderedReady", "Parallel"],
+        causes,
+    );
+    not_negative(at(spec, &["ordinals"]), "start", "spec.ordinals", causes);
+    let rolling = validate_update_strategy(spec, causes);
+    let field = "spec.updateStrategy.rollingUpdate";
+    not_negative(rolling, "partition", field, causes);
+    let limit = at(rolling, &["maxUnavailable"]);
+    if !limit.is_null() && share(limit, 100, false).is_none_or(|limit| limit == 0) {
+        let detail = "must be a positive number, or a percentage such as '25%'";
+        causes.push(Cause::invalid(
+            format!("{field}.maxUnavailable"),
+            limit,
+            detail,
+        ));
+    }
+}
+
+/// Add the volumes that a StatefulSet defines with `volumeClaimTemplates`. They replace volumes with
+/// the same name.
+pub(crate) fn with_claims(spec: &Value, pod_spec: &Value, pod_name: &str) -> Value {
+    let mut pod_spec = pod_spec.clone();
+    let claims = items(at(spec, &["volumeClaimTemplates"]));
+    if claims.is_empty() || !pod_spec.is_object() {
+        return pod_spec;
+    }
+    let names: Vec<_> = claims
+        .iter()
+        .map(|claim| text(claim, &["metadata", "name"]))
+        .collect();
+    let volumes = items(at(&pod_spec, &["volumes"])).iter();
+    let mut volumes: Vec<_> = volumes
+        .filter(|volume| !names.contains(&text(volume, &["name"])))
+        .cloned()
+        .collect();
+    for name in names {
+        let claim = format!("{name}-{pod_name}");
+        volumes.push(json!({"name": name, "persistentVolumeClaim": {"claimName": claim}}));
+    }
+    pod_spec["volumes"] = volumes.into();
+    pod_spec
+}
+
+pub(super) fn validate_daemon_set(set: &Value, causes: &mut Vec<Cause>) {
+    validate(set, causes);
+    let rolling = validate_update_strategy(at(set, &["spec"]), causes);
+    if rolling.is_null() {
+        return;
+    }
+    let limits = ["maxUnavailable", "maxSurge"].map(|key| {
+        let value = at(rolling, &[key]);
+        let limit = share(value, 100, true);
+        if limit.is_none() {
+            let detail = "must be a number that is not negative, or a percentage such as '25%'";
+            let field = format!("spec.updateStrategy.rollingUpdate.{key}");
+            causes.push(Cause::invalid(field, value, detail));
+        }
+        limit
+    });
+    let [Some(max_unavailable), Some(max_surge)] = limits else {
+        return;
+    };
+    if (max_unavailable == 0) == (max_surge == 0) {
+        causes.push(Cause::invalid(
+            "spec.updateStrategy.rollingUpdate.maxSurge",
+            at(rolling, &["maxSurge"]),
+            "exactly one of `maxUnavailable` and `maxSurge` must be 0",
+        ));
+    }
+}
+
+/// Check the type of the strategy, and return the options of rolling updates.
+fn validate_update_strategy<'a>(spec: &'a Value, causes: &mut Vec<Cause>) -> &'a Value {
+    let strategy = at(spec, &["updateStrategy"]);
+    one_of(
+        strategy,
+        &["type"],
+        "spec.updateStrategy.type",
+        &["OnDelete", "RollingUpdate"],
+        causes,
+    );
+    let rolling = at(strategy, &["rollingUpdate"]);
+    if strategy["type"] == "OnDelete" && !rolling.is_null() {
+        causes.push(Cause::forbidden(
+            "spec.updateStrategy.rollingUpdate",
+            "may not be specified when strategy `type` is 'OnDelete'",
+        ));
+        return &Value::Null;
+    }
+    rolling
+}
+
+/// The identity of the Pods and their volumes cannot change.
+pub(super) fn validate_stateful_set_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    validate_update(new, old, causes);
+    for key in ["podManagementPolicy", "serviceName", "volumeClaimTemplates"] {
+        let path = ["spec", key];
+        if at(new, &path) != at(old, &path) {
+            causes.push(Cause::forbidden(
+                format!("spec.{key}"),
+                "updates to this field of a StatefulSet are not possible",
+            ));
+        }
+    }
+}
+
+/// Revisions are history, which does not change. Only their number can.
+pub(super) fn validate_revision_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    if new["data"] != old["data"] {
+        causes.push(Cause::invalid("data", &json!(""), "field is immutable"));
     }
 }
 
