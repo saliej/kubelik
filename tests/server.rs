@@ -286,7 +286,8 @@ fn access_depends_on_the_client_certificate() {
         (Some("admin"), "/apis/apps/v1/pods", 404),
         (Some("admin"), "/apis//v1/pods", 404),
         (Some("admin"), "/api", 200),
-        (Some("admin"), "/api/v1/secrets", 404),
+        (Some("admin"), "/api/v1/secrets", 200),
+        (Some("admin"), "/api/v1/others", 404),
     ] {
         let response = server.get(client, path);
         assert_eq!(response.status, status, "{client:?} {path}");
@@ -338,7 +339,17 @@ fn discovery_lists_the_resources() {
         .filter_map(|resource| resource["name"].as_str())
         .filter(|name| !name.contains('/'))
         .collect();
-    assert_eq!(names, ["events", "namespaces", "nodes", "pods"]);
+    assert_eq!(
+        names,
+        [
+            "configmaps",
+            "events",
+            "namespaces",
+            "nodes",
+            "pods",
+            "secrets"
+        ]
+    );
 
     // kubectl does not create objects without this.
     let index = get("/openapi/v3");
@@ -598,7 +609,8 @@ fn kubectl_gets_tables() {
     assert_eq!(list["kind"], "Table");
     assert_eq!(list["rows"][0]["cells"][0], "web");
     let one = server.send(Some("admin"), "GET", &format!("{PODS}/web"), accept, "");
-    assert_eq!(one.json()["rows"], list["rows"]);
+    // The age can differ.
+    assert_eq!(one.json()["rows"][0]["object"], list["rows"][0]["object"]);
 }
 
 #[test]

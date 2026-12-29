@@ -37,8 +37,8 @@ large program with many features that a personal machine does not need. Konex su
 - Pods need a binary that contains the runtime. Development builds only provide the API.
 - Probes, lifecycle hooks, image pull secrets, and `activeDeadlineSeconds` are ignored. The Pod gets
   a warning event with the reason `Unsupported`.
-- Containers do not start if they use ConfigMaps, Secrets, `subPath`, or volumes other than
-  `emptyDir` and `hostPath`.
+- Containers do not start if they use volumes other than `emptyDir`, `hostPath`, and those in
+  [ADR 0014](0014-configmaps-and-secrets.md), which also describes the limits of `subPath`.
 - Pods use the DNS servers of the host. There is no cluster DNS.
 - `kubectl logs`, `exec`, `attach`, and `port-forward` do not work. Logs are in
   `$dataDir/agent/pods/<uid>/logs/`. They are not rotated, and unused images are not removed.

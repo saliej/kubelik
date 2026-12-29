@@ -8,6 +8,7 @@ pub mod payload;
 mod reset;
 mod spec;
 mod state;
+mod volumes;
 mod worker;
 
 use std::collections::HashMap;
@@ -23,8 +24,9 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use crate::api::document::text;
-use crate::api::{ApiError, Filter, PODS, Registry, Scope};
+use crate::api::{ApiError, CONFIG_MAPS, Filter, PODS, Registry, SECRETS, Scope};
 use crate::controllers::changed_since;
+use crate::datastore::StoreError;
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
 use namespace::Namespace;
@@ -246,14 +248,27 @@ async fn manage(
             changed = revisions.changed() => {
                 changed?;
                 let (registry, after) = (node.registry.clone(), position);
-                let check = move || changed_since(&registry, &[&PODS], after);
+                let check = move || {
+                    let (pods, position) = changed_since(&registry, &[&PODS], after)?;
+                    // Changes after the first check can be seen twice, which does no harm.
+                    let resources = [&CONFIG_MAPS, &SECRETS];
+                    let (configuration, _) = changed_since(&registry, &resources, after)?;
+                    Ok::<_, StoreError>((pods, configuration, position))
+                };
                 match tokio::task::spawn_blocking(check).await? {
-                    Ok((is_relevant, current)) => {
-                        has_changes = is_relevant;
+                    Ok((pods, configuration, current)) => {
+                        has_changes = pods;
                         position = current;
+                        if configuration {
+                            // Workers know whether their Pod uses the changed objects.
+                            workers.values().for_each(|changes| changes.notify_one());
+                        }
                     }
                     // The history was compacted. A list has the current state.
-                    Err(_) => has_changes = true,
+                    Err(_) => {
+                        has_changes = true;
+                        workers.values().for_each(|changes| changes.notify_one());
+                    }
                 }
             }
             Some(uid) = containers.recv() => {

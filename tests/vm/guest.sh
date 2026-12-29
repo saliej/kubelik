@@ -185,6 +185,86 @@ MANIFEST
     admin delete pod "$1" --timeout 30s
 }
 
+# configuration_works: start a pod before the objects that it needs, and change one while it runs.
+configuration_works() {
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: configured
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 1000
+    fsGroup: 2000
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command:
+        - sh
+        - -c
+        - |
+          {
+            [ "$MODE $PASSWORD $(cat /login/password)" = "fast hunter2 hunter2" ] || exit 1
+            ! touch /app/new || exit 1
+            until [ "$(cat /app/app.conf)" = new ]; do sleep 0.1; done
+            cat /one/app.conf
+          } >/dev/termination-log 2>&1
+      envFrom:
+        - configMapRef:
+            name: app
+      env:
+        - name: PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: login
+              key: password
+      volumeMounts:
+        - name: app
+          mountPath: /app
+        - name: app
+          mountPath: /one/app.conf
+          subPath: app.conf
+        - name: login
+          mountPath: /login
+  volumes:
+    - name: app
+      configMap:
+        name: app
+    - name: login
+      secret:
+        secretName: login
+        defaultMode: 0400
+MANIFEST
+    local state='jsonpath={.status.containerStatuses[0].state'
+    admin wait --for="$state.waiting.reason}=CreateContainerConfigError" pod/configured \
+        --timeout 20s &&
+        admin apply -f - <<'MANIFEST' &&
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app
+data:
+  MODE: fast
+  app.conf: old
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: login
+stringData:
+  password: hunter2
+MANIFEST
+        admin wait --for=condition=Ready pod/configured --timeout 20s &&
+        admin patch configmap app --type merge --patch '{"data": {"app.conf": "new"}}' &&
+        admin wait --for='jsonpath={.status.phase}=Succeeded' pod/configured --timeout 20s &&
+        # Files with a subPath keep their contents.
+        [ "$(admin get pod configured --output "$state.terminated.message}")" = old ] &&
+        admin delete pod/configured configmap/app secret/login --timeout 30s && return
+    admin get pod configured --output 'jsonpath={.status}'
+    return 1
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -305,6 +385,7 @@ check "the host has no nftables" bash -c '! command -v nft'
 check "a pod answers at its host port" host_port_answers
 check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
+check "pods use ConfigMaps and Secrets" configuration_works
 running=$(containers)
 check "system unit restarts" systemctl restart konex.service
 check "kubectl can use the restarted server" api_works /var/lib/konex env
@@ -377,6 +458,7 @@ check "memory limits work in rootless pods" \
     pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a rootless pod can connect to the host" \
     pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
+check "rootless pods use ConfigMaps and Secrets" configuration_works
 running=$(containers)
 check "user unit restarts with pods" as_tester systemctl --user restart konex.service
 check "rootless containers continue after a restart" same_containers "$running"

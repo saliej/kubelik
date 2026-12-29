@@ -761,3 +761,137 @@ fn events_expire_after_an_hour() {
         .expect("expire");
     assert!(!fixture.exists(&scope, "web.1"));
 }
+
+#[test]
+fn secrets_hide_plain_text_and_check_their_type() {
+    let fixture = Fixture::new();
+    let secrets = scope("secrets", Some("default"));
+    let created = fixture.create(
+        &secrets,
+        json!({
+            "metadata": {"name": "login"},
+            "data": {"user": "cm9vdA==", "password": "b2xk"},
+            "stringData": {"password": "hunter2"},
+        }),
+    );
+    assert_eq!(created["type"], "Opaque");
+    assert_eq!(created["stringData"], Value::Null);
+    assert_eq!(
+        created["data"],
+        json!({"user": "cm9vdA==", "password": "aHVudGVyMg=="})
+    );
+    let patched = fixture
+        .merge(&secrets, "login", &json!({"stringData": {"user": "me"}}))
+        .expect("patch");
+    assert_eq!(patched["data"]["user"], "bWU=");
+    let error = fixture
+        .merge(&secrets, "login", &json!({"type": "other"}))
+        .expect_err("type is fixed");
+    assert_eq!(fields(&error), ["type"]);
+    assert_eq!(fixture.names(&secrets, "", "type=Opaque"), ["login"]);
+
+    let error = fixture
+        .try_create(
+            &secrets,
+            json!({"metadata": {"name": "a"}, "data": {"b": "no base64!"}}),
+        )
+        .expect_err("not base64");
+    assert_eq!(error.code, 400);
+    for (kind, data, expected) in [
+        (
+            "kubernetes.io/tls",
+            json!({}),
+            &["data[tls.crt]", "data[tls.key]"][..],
+        ),
+        (
+            "kubernetes.io/dockerconfigjson",
+            json!({".dockerconfigjson": "not-json-hunter2"}),
+            &["data[.dockerconfigjson]"],
+        ),
+        ("Opaque", json!({"a/b": "c"}), &["data[a/b]"]),
+    ] {
+        let secret = json!({"metadata": {"name": "a"}, "type": kind, "stringData": data});
+        let error = fixture.try_create(&secrets, secret).expect_err("invalid");
+        assert_eq!(fields(&error), expected);
+        assert!(!error.message.contains("hunter2"), "{}", error.message);
+    }
+}
+
+#[test]
+fn immutable_config_maps_cannot_change() {
+    let fixture = Fixture::new();
+    let maps = scope("configmaps", Some("default"));
+    fixture.create(
+        &maps,
+        json!({"metadata": {"name": "app"}, "data": {"a": "1"}, "binaryData": {"b": "AAE="}}),
+    );
+    fixture
+        .merge(
+            &maps,
+            "app",
+            &json!({"data": {"a": "2"}, "immutable": true}),
+        )
+        .expect("still mutable");
+    for (patch, field) in [
+        (json!({"data": {"a": "3"}}), "data"),
+        (json!({"binaryData": null}), "binaryData"),
+        (json!({"immutable": null}), "immutable"),
+    ] {
+        let error = fixture.merge(&maps, "app", &patch).expect_err("immutable");
+        assert_eq!(fields(&error), [field]);
+    }
+    fixture
+        .merge(&maps, "app", &json!({"metadata": {"labels": {"a": "b"}}}))
+        .expect("labels can change");
+
+    let large = json!({"metadata": {"name": "large"}, "data": {"a": "x".repeat(1024 * 1024 + 1)}});
+    let error = fixture.try_create(&maps, large).expect_err("too large");
+    assert_eq!(fields(&error), ["data"]);
+    let twice = json!({
+        "metadata": {"name": "b"}, "data": {"a": ""}, "binaryData": {"a": ""},
+    });
+    let error = fixture.try_create(&maps, twice).expect_err("duplicate");
+    assert_eq!(fields(&error), ["binaryData[a]"]);
+}
+
+#[test]
+fn references_to_configuration_are_checked() {
+    let fixture = Fixture::new();
+    let mut document = pod("web");
+    document["spec"]["volumes"] = json!([
+        {"name": "a", "secret": {}},
+        {"name": "b", "configMap": {"name": "app", "defaultMode": 1000, "items": [
+            {"key": "a", "path": "../../etc/passwd"},
+            {"key": "a", "path": "b/../../c"},
+            {"key": "a", "path": "/c"},
+        ]}},
+        {"name": "c", "projected": {"sources": [{"secret": {"items": []}}]}},
+    ]);
+    document["spec"]["containers"][0]["env"] = json!([
+        {"name": "A", "valueFrom": {"secretKeyRef": {"name": "b"}}},
+        {"name": "B", "valueFrom": {}},
+    ]);
+    document["spec"]["containers"][0]["envFrom"] = json!([
+        {"prefix": "A=", "configMapRef": {"name": "app"}},
+        {"secretRef": {}},
+    ]);
+    let error = fixture
+        .registry
+        .create(&pods("default"), document, FieldValidation::Ignore)
+        .expect_err("invalid");
+    assert_eq!(
+        fields(&error),
+        [
+            "spec.volumes[0].secret.secretName",
+            "spec.volumes[1].configMap.defaultMode",
+            "spec.volumes[1].configMap.items[0].path",
+            "spec.volumes[1].configMap.items[1].path",
+            "spec.volumes[1].configMap.items[2].path",
+            "spec.volumes[2].projected.sources[0].secret.name",
+            "spec.containers[0].env[0].valueFrom.secretKeyRef.key",
+            "spec.containers[0].env[1].valueFrom",
+            "spec.containers[0].envFrom[0].prefix",
+            "spec.containers[0].envFrom[1].secretRef.name",
+        ]
+    );
+}

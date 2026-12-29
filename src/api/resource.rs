@@ -2,13 +2,13 @@
 
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
+use k8s_openapi::api::core::v1::{ConfigMap, Event, Namespace, Node, Pod, Secret};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::error::Cause;
-use super::{event, lease, namespace, node, pod, workload};
+use super::{configuration, event, lease, namespace, node, pod, workload};
 
 /// The only version of all groups so far.
 pub const API_VERSION: &str = "v1";
@@ -105,6 +105,31 @@ pub static PODS: Resource = Resource {
     ..BASE
 };
 
+pub static CONFIG_MAPS: Resource = Resource {
+    kind: "ConfigMap",
+    plural: "configmaps",
+    singular: "configmap",
+    short_names: &["cm"],
+    has_status: false,
+    decode: decode::<ConfigMap>,
+    validate: configuration::validate,
+    validate_update: configuration::validate_update,
+    ..BASE
+};
+
+pub static SECRETS: Resource = Resource {
+    kind: "Secret",
+    plural: "secrets",
+    singular: "secret",
+    has_status: false,
+    decode: decode::<Secret>,
+    set_defaults: configuration::set_secret_defaults,
+    validate: configuration::validate_secret,
+    validate_update: configuration::validate_update,
+    selectable_fields: &["type"],
+    ..BASE
+};
+
 pub static EVENTS: Resource = Resource {
     kind: "Event",
     plural: "events",
@@ -173,11 +198,13 @@ pub static LEASES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 7] = [
+pub static RESOURCES: [&Resource; 9] = [
+    &CONFIG_MAPS,
     &EVENTS,
     &NAMESPACES,
     &NODES,
     &PODS,
+    &SECRETS,
     &DEPLOYMENTS,
     &REPLICA_SETS,
     &LEASES,

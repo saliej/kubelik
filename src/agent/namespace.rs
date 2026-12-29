@@ -10,7 +10,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -72,6 +72,12 @@ pub enum Internal {
         directory: PathBuf,
         cgroups: Vec<PathBuf>,
     },
+    /// Change the group of a directory and its contents in the namespaces of a process
+    Give {
+        process: i32,
+        directory: PathBuf,
+        group: u32,
+    },
     /// Give a group access to a directory in the namespaces of a process
     Share {
         process: i32,
@@ -108,6 +114,14 @@ pub fn run(step: Internal) -> io::Result<()> {
             }
             files::remove_tree(&directory)
         }
+        Internal::Give {
+            process,
+            directory,
+            group,
+        } => {
+            enter(process)?;
+            give(&directory, group)
+        }
         Internal::Share {
             process,
             directory,
@@ -131,6 +145,20 @@ pub(super) fn share(directory: &Path, group: Option<u32>) -> io::Result<()> {
     chown(directory, None, group)?;
     let mode = if group.is_some() { 0o2777 } else { 0o777 };
     fs::set_permissions(directory, fs::Permissions::from_mode(mode))
+}
+
+/// Change the group of a directory and everything in it, without following links.
+pub(super) fn give(directory: &Path, group: u32) -> io::Result<()> {
+    lchown(directory, None, Some(group))?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            give(&entry.path(), group)?;
+        } else {
+            lchown(entry.path(), None, Some(group))?;
+        }
+    }
+    Ok(())
 }
 
 /// Move this process into the namespaces of another one.
@@ -252,6 +280,16 @@ impl Namespace {
         self.step(|command, process| {
             command
                 .args(["share", process])
+                .arg(directory)
+                .arg(group.to_string());
+        })
+    }
+
+    /// Like [`give`], but with a group of the containers.
+    pub(super) fn give(&self, directory: &Path, group: u32) -> io::Result<()> {
+        self.step(|command, process| {
+            command
+                .args(["give", process])
                 .arg(directory)
                 .arg(group.to_string());
         })

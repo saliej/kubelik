@@ -2,6 +2,7 @@
 //!
 //! All calls block, like those of the datastore.
 
+pub(crate) mod configuration;
 pub(crate) mod document;
 mod error;
 mod event;
@@ -24,8 +25,8 @@ use time::{Duration, OffsetDateTime};
 
 pub use error::{ApiError, Cause};
 pub use resource::{
-    API_VERSION, DEPLOYMENTS, EVENTS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS, RESOURCES,
-    Resource,
+    API_VERSION, CONFIG_MAPS, DEPLOYMENTS, EVENTS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS,
+    RESOURCES, Resource, SECRETS,
 };
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;

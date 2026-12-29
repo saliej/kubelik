@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use super::configuration::count;
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
 use super::resource::Resource;
 use super::selector::format_selector;
@@ -82,6 +83,17 @@ pub fn table(
             ("Status", "string", 0),
             ("Age", "string", 0),
         ],
+        "ConfigMap" => &[
+            ("Name", "string", 0),
+            ("Data", "integer", 0),
+            ("Age", "string", 0),
+        ],
+        "Secret" => &[
+            ("Name", "string", 0),
+            ("Type", "string", 0),
+            ("Data", "integer", 0),
+            ("Age", "string", 0),
+        ],
         _ => &[("Name", "string", 0), ("Age", "string", 0)],
     };
     let now = OffsetDateTime::now_utc();
@@ -100,6 +112,8 @@ pub fn table(
                 "Namespace" => {
                     json!([name(object), text(object, &["status", "phase"]), age])
                 }
+                "ConfigMap" => json!([name(object), count(object), age]),
+                "Secret" => json!([name(object), object["type"], count(object), age]),
                 _ => json!([name(object), age]),
             };
             let object = match row_object {

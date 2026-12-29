@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 37 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 21 API, 14 controller,
+- 43 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 24 API, 14 controller,
   and 16 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -27,6 +27,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Garbage collection, ReplicaSet and Deployment controllers, and a scheduler (ADR 0010).
 - Bundled container runtime (ADR 0011), and an agent that runs Pods as root (ADR 0012) and
   as a regular user (ADR 0013).
+- ConfigMaps and Secrets, as environment variables and volumes (ADR 0014).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
@@ -183,7 +184,7 @@ bare Pod and a 2-replica Deployment → Running → delete → uninstall. Baseli
 
 Units, in this order:
 
-1. ConfigMaps and Secrets as API objects, environment variables, and volumes.
+1. Done: ConfigMaps and Secrets as API objects, environment variables, and volumes (ADR 0014).
 2. `kubectl logs`, `exec`, and `attach`, and log rotation.
 3. Probes, lifecycle hooks, and active deadlines.
 4. Image pull secrets.

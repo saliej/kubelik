@@ -17,6 +17,7 @@ use super::cri::v1::{self, ContainerState};
 use super::cri::{Container, Observed};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
+use super::volumes::{self, Objects};
 use super::{Error, Node, blocking, containerd, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Scope};
@@ -24,6 +25,9 @@ use crate::controllers::{EventKind, record};
 
 const COMPONENT: &str = "kubelet";
 const RETRY: StdDuration = StdDuration::from_secs(5);
+/// The delay after an error that somebody has to fix, for example a missing ConfigMap.
+const CONFIGURATION_RETRY: Duration = Duration::seconds(10);
+const CONFIGURATION_ERROR: &str = "CreateContainerConfigError";
 /// Workers check their Pod this often even if no change was reported.
 const RESYNC: StdDuration = StdDuration::from_secs(60);
 /// The largest part of a termination message that is kept, as in upstream Kubernetes.
@@ -146,7 +150,7 @@ impl Worker {
         self.node.pods.join(&self.identity.uid)
     }
 
-    fn context<'a>(&'a self, pod: &'a Value, address: &str) -> Context<'a> {
+    fn context<'a>(&'a self, pod: &'a Value, address: &str, objects: Objects) -> Context<'a> {
         Context {
             pod,
             directory: self.directory(),
@@ -158,7 +162,49 @@ impl Worker {
                 None => spec::host_resolver(),
             },
             namespace: self.node.namespace.as_ref(),
+            objects,
         }
+    }
+
+    /// Get the ConfigMaps and Secrets that the Pod uses.
+    async fn objects(&self, pod: &Value) -> Result<Objects, Error> {
+        let (registry, pod) = (self.node.registry.clone(), pod.clone());
+        blocking(move || Objects::load(&registry, &pod)).await
+    }
+
+    /// Create the files of the Pod, and check the variables of a container.
+    async fn configure<'a>(
+        &'a self,
+        pod: &'a Value,
+        container: &Value,
+        observed: &Observed,
+    ) -> Result<Context<'a>, String> {
+        let address = self.address(pod, observed).await;
+        let address = address.map_err(|error| error.to_string())?;
+        let objects = self.objects(pod).await.map_err(|error| error.to_string())?;
+        let context = self.context(pod, &address, objects);
+        spec::prepare(&context).map_err(|error| error.to_string())?;
+        spec::environment(&context, container)?;
+        Ok(context)
+    }
+
+    /// Update the files that come from ConfigMaps, Secrets, and the Pod itself.
+    async fn refresh(&self, pod: &Value, observed: &Observed) -> Result<(), Error> {
+        let mut containers = observed.containers.iter();
+        let is_running = containers
+            .any(|container| container.status.state() == ContainerState::ContainerRunning);
+        if !is_running || volumes::generated(pod).next().is_none() {
+            return Ok(());
+        }
+        let address = self.address(pod, observed).await?;
+        let context = self.context(pod, &address, self.objects(pod).await?);
+        for volume in volumes::generated(pod) {
+            // Running containers keep the files of objects that were deleted.
+            if let Err(error) = volumes::write(&context, volume) {
+                debug!("cannot update volume {}: {error}", volume["name"]);
+            }
+        }
+        Ok(())
     }
 
     async fn sync(&mut self) -> Result<Next, Error> {
@@ -223,6 +269,7 @@ impl Worker {
                 }
             }
         }
+        self.refresh(&pod, &observed).await?;
         self.report(&pod).await?;
         Ok(Next::Wait(wake))
     }
@@ -265,7 +312,7 @@ impl Worker {
             .map(|metadata| metadata.attempt + 1)
             .max()
             .unwrap_or(0);
-        let context = self.context(pod, "");
+        let context = self.context(pod, "", Objects::default());
         fs::create_dir_all(context.directory.join("logs"))?;
         let mut config = spec::sandbox(&context, attempt);
         if let Some(namespace) = &self.node.namespace {
@@ -344,11 +391,21 @@ impl Worker {
             return Ok(Some(time));
         }
 
+        // Without its configuration, the container does not need the image yet.
+        let problem = self.configure(pod, container, observed).await.err();
+        if let Some(message) = problem {
+            return Ok(Some(
+                self.misconfigured(pod, &container_name, message).await,
+            ));
+        }
         let image = match self.image(pod, container).await? {
             Ok(image) => image,
             Err(time) => return Ok(time),
         };
         match self.launch(pod, container, observed, &image).await {
+            Err((CONFIGURATION_ERROR, message)) => Ok(Some(
+                self.misconfigured(pod, &container_name, message).await,
+            )),
             Ok(()) => {
                 self.waiting.remove(&container_name);
                 Ok(None)
@@ -362,6 +419,23 @@ impl Worker {
                 Ok(backoff.waits_until(now))
             }
         }
+    }
+
+    /// Report a problem that repeating does not solve. Returns the time of the next attempt, which
+    /// comes earlier if a ConfigMap or Secret changes.
+    async fn misconfigured(
+        &mut self,
+        pod: &Value,
+        container: &str,
+        message: String,
+    ) -> OffsetDateTime {
+        let entry = (CONFIGURATION_ERROR.to_owned(), message);
+        if self.waiting.get(container) != Some(&entry) {
+            let message = format!("Error: {}", entry.1);
+            self.event(pod, EventKind::Warning, "Failed", message).await;
+            self.waiting.insert(container.to_owned(), entry);
+        }
+        OffsetDateTime::now_utc() + CONFIGURATION_RETRY
     }
 
     fn wait(&mut self, container: &str, reason: &str, message: &str) {
@@ -474,18 +548,16 @@ impl Worker {
         let sandbox = observed
             .active()
             .ok_or(("CreateContainerError", "the sandbox stopped".to_owned()))?;
-        let address = self
-            .address(pod, observed)
+        // The configuration can have changed during the download of the image.
+        let context = self
+            .configure(pod, container, observed)
             .await
-            .map_err(|error| ("CreateContainerError", error.to_string()))?;
-        let context = self.context(pod, &address);
-        spec::prepare(&context)
-            .map_err(|error| ("CreateContainerConfigError", error.to_string()))?;
+            .map_err(|error| (CONFIGURATION_ERROR, error))?;
         let attempt = observed
             .latest(container)
             .map_or(0, |latest| state::attempt(&latest.status) + 1);
         let config = spec::container(&context, container, attempt, image)
-            .map_err(|error| ("CreateContainerConfigError", error))?;
+            .map_err(|error| (CONFIGURATION_ERROR, error))?;
         let message = spec::message_file(&context.directory, container_name);
         fs::write(message, "").map_err(|error| ("CreateContainerError", error.to_string()))?;
         let attempt = sandbox

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+use super::configuration::check_key;
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
 use super::validation::{not_negative, one_of, quantity, unique_names};
@@ -167,6 +168,7 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
                 "may not specify more than 1 volume type",
             ));
         }
+        validate_volume(volume, &format!("{field}.volumes[{index}]"), causes);
     }
 
     // Names must differ across both lists.
@@ -178,6 +180,102 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
             validate_container(container, &format!("{field}[{index}]"), &volumes, causes);
         }
     }
+}
+
+/// Check volumes whose files come from API objects.
+fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
+    for (kind, name) in [
+        ("configMap", "name"),
+        ("secret", "secretName"),
+        ("downwardAPI", ""),
+    ] {
+        validate_file_source(&volume[kind], &format!("{field}.{kind}"), name, causes);
+    }
+    let projected = &volume["projected"];
+    let field = format!("{field}.projected");
+    validate_mode(projected, "defaultMode", &field, causes);
+    for (index, source) in items(&projected["sources"]).iter().enumerate() {
+        for (kind, name) in [
+            ("configMap", "name"),
+            ("secret", "name"),
+            ("downwardAPI", ""),
+        ] {
+            let field = format!("{field}.sources[{index}].{kind}");
+            validate_file_source(&source[kind], &field, name, causes);
+        }
+    }
+}
+
+/// Check a list of files. `name` is the field that names the object, empty if there is none.
+fn validate_file_source(source: &Value, field: &str, name: &str, causes: &mut Vec<Cause>) {
+    if source.is_null() {
+        return;
+    }
+    if !name.is_empty() && text(source, &[name]).is_empty() {
+        causes.push(Cause::required(format!("{field}.{name}"), ""));
+    }
+    validate_mode(source, "defaultMode", field, causes);
+    for (index, item) in items(&source["items"]).iter().enumerate() {
+        let field = format!("{field}.items[{index}]");
+        if !name.is_empty() {
+            check_key(&item["key"], format!("{field}.key"), causes);
+        }
+        let path = text(item, &["path"]);
+        if path.is_empty() {
+            causes.push(Cause::required(format!("{field}.path"), ""));
+        } else if !is_inner_path(path) {
+            let detail = "must be a relative path without '..'";
+            causes.push(Cause::invalid(
+                format!("{field}.path"),
+                &item["path"],
+                detail,
+            ));
+        }
+        validate_mode(item, "mode", &field, causes);
+    }
+}
+
+fn validate_mode(source: &Value, key: &str, field: &str, causes: &mut Vec<Cause>) {
+    let mode = &source[key];
+    if mode
+        .as_i64()
+        .is_some_and(|mode| !(0..=0o777).contains(&mode))
+    {
+        let detail = "must be a number between 0 and 0777 (octal), both inclusive";
+        causes.push(Cause::invalid(format!("{field}.{key}"), mode, detail));
+    }
+}
+
+/// Whether a path stays below its directory. Names with two leading dots are used internally.
+fn is_inner_path(path: &str) -> bool {
+    !path.starts_with('/') && !path.starts_with("..") && path.split('/').all(|part| part != "..")
+}
+
+/// Check that a variable or a group of variables has one source, and the reference to an object.
+fn validate_source(source: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let kinds = || {
+        let fields = source.as_object().into_iter().flatten();
+        fields.filter(|(key, value)| *key != "prefix" && !value.is_null())
+    };
+    if kinds().count() != 1 {
+        let detail = "must specify exactly one source";
+        causes.push(Cause::invalid(field, &json!(""), detail));
+    }
+    for (kind, reference) in kinds() {
+        let field = format!("{field}.{kind}");
+        let has_key = ["configMapKeyRef", "secretKeyRef"].contains(&kind.as_str());
+        let has_name = has_key || ["configMapRef", "secretRef"].contains(&kind.as_str());
+        if has_name && text(reference, &["name"]).is_empty() {
+            causes.push(Cause::required(format!("{field}.name"), ""));
+        }
+        if has_key {
+            check_key(&reference["key"], format!("{field}.key"), causes);
+        }
+    }
+}
+
+fn is_variable_name(name: &str) -> bool {
+    !name.contains('=') && name.bytes().all(|byte| (b' '..=b'~').contains(&byte))
 }
 
 fn validate_container(
@@ -239,7 +337,7 @@ fn validate_container(
         let name = text(variable, &["name"]);
         if name.is_empty() {
             causes.push(Cause::required(format!("{field}.name"), ""));
-        } else if name.contains('=') || !name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        } else if !is_variable_name(name) {
             causes.push(Cause::invalid(
                 format!("{field}.name"),
                 &variable["name"],
@@ -253,6 +351,24 @@ fn validate_container(
                 "may not be specified when `value` is not empty",
             ));
         }
+        if !variable["valueFrom"].is_null() {
+            validate_source(
+                &variable["valueFrom"],
+                &format!("{field}.valueFrom"),
+                causes,
+            );
+        }
+    }
+    for (index, source) in items(&container["envFrom"]).iter().enumerate() {
+        let field = format!("{field}.envFrom[{index}]");
+        if !is_variable_name(text(source, &["prefix"])) {
+            causes.push(Cause::invalid(
+                format!("{field}.prefix"),
+                &source["prefix"],
+                "must consist only of printable ASCII characters other than '='",
+            ));
+        }
+        validate_source(source, &field, causes);
     }
 
     let mut paths = HashSet::new();

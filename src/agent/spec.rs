@@ -10,8 +10,10 @@ use serde_json::Value;
 use super::cri::v1::{self, NamespaceMode, Protocol};
 use super::cri::{CONTAINER_NAME, POD_NAME, POD_NAMESPACE, POD_UID};
 use super::namespace::{self, Namespace, Port};
+use super::volumes::{self, Objects};
+use crate::api::configuration::entries;
 use crate::api::document::{at, items, name, text};
-use crate::api::quantity;
+use crate::api::{CONFIG_MAPS, SECRETS, quantity};
 
 /// Paths that show information about the host.
 const MASKED_PATHS: [&str; 11] = [
@@ -48,6 +50,17 @@ pub(super) struct Context<'a> {
     /// The contents of `resolv.conf` on the host.
     pub(super) resolver: String,
     pub(super) namespace: Option<&'a Namespace>,
+    pub(super) objects: Objects,
+}
+
+impl Context<'_> {
+    /// Change the group of a directory and everything in it.
+    pub(super) fn give(&self, directory: &Path, group: u32) -> io::Result<()> {
+        match self.namespace {
+            Some(namespace) => namespace.give(directory, group),
+            None => namespace::give(directory, group),
+        }
+    }
 }
 
 pub(super) fn uid(pod: &Value) -> &str {
@@ -340,7 +353,9 @@ pub(super) fn container(
     let variables = environment(context, container)?;
     let expand = |key: &str| -> Vec<String> {
         let values = items(&container[key]).iter().filter_map(Value::as_str);
-        values.map(|value| expand(value, &variables)).collect()
+        values
+            .map(|value| String::from_utf8_lossy(&expand(value, &variables)).into_owned())
+            .collect()
     };
     Ok(v1::ContainerConfig {
         metadata: Some(v1::ContainerMetadata {
@@ -359,7 +374,7 @@ pub(super) fn container(
             .iter()
             .map(|(key, value)| v1::KeyValue {
                 key: key.clone(),
-                value: value.clone().into(),
+                value: value.clone(),
             })
             .collect(),
         mounts: mounts(context, container)?,
@@ -479,15 +494,33 @@ fn total_memory() -> f64 {
     (info.totalram as f64 * f64::from(info.mem_unit)).max(1.0)
 }
 
+/// Names and values of environment variables. Values from Secrets are not always text.
+type Variables = Vec<(String, Vec<u8>)>;
+
 /// Evaluate the environment variables. Later ones can refer to earlier ones.
-fn environment(context: &Context, container: &Value) -> Result<Vec<(String, String)>, String> {
-    let mut variables: Vec<(String, String)> = Vec::new();
+pub(super) fn environment(context: &Context, container: &Value) -> Result<Variables, String> {
+    let mut variables = Variables::new();
+    let set = |variables: &mut Variables, name: String, value: Vec<u8>| {
+        variables.retain(|(existing, _)| *existing != name);
+        variables.push((name, value));
+    };
     for source in items(&container["envFrom"]) {
-        let is_optional = ["configMapRef", "secretRef"]
-            .iter()
-            .any(|kind| at(source, &[kind, "optional"]) == true);
-        if !is_optional {
-            return Err("envFrom needs ConfigMaps or Secrets, which are not supported yet".into());
+        let prefix = text(source, &["prefix"]);
+        for (kind, resource) in [("configMapRef", &CONFIG_MAPS), ("secretRef", &SECRETS)] {
+            let reference = &source[kind];
+            if reference.is_null() {
+                continue;
+            }
+            let name = text(reference, &["name"]);
+            let Some(object) = context.objects.find(resource, name, reference)? else {
+                continue;
+            };
+            for (key, value) in entries(object) {
+                // Like upstream, ignore binary data, which is meant for files.
+                if !object["data"][key].is_null() {
+                    set(&mut variables, format!("{prefix}{key}"), value);
+                }
+            }
         }
     }
     for entry in items(&container["env"]) {
@@ -498,27 +531,33 @@ fn environment(context: &Context, container: &Value) -> Result<Vec<(String, Stri
         } else if !source["fieldRef"].is_null() {
             field(context, text(source, &["fieldRef", "fieldPath"]))
                 .ok_or_else(|| format!("environment variable {name}: unsupported fieldRef"))?
+                .into_bytes()
         } else if !source["resourceFieldRef"].is_null() {
-            resource_field(context.pod, container, &source["resourceFieldRef"]).ok_or_else(
-                || format!("environment variable {name}: unsupported resourceFieldRef"),
-            )?
-        } else if ["configMapKeyRef", "secretKeyRef"]
-            .iter()
-            .any(|kind| at(source, &[kind, "optional"]) == true)
-        {
-            continue;
+            resource_field(context.pod, container, &source["resourceFieldRef"])
+                .ok_or_else(|| {
+                    format!("environment variable {name}: unsupported resourceFieldRef")
+                })?
+                .into_bytes()
         } else {
-            return Err(format!(
-                "environment variable {name} needs a ConfigMap or Secret, which are not supported yet"
-            ));
+            let (resource, reference) = if source["secretKeyRef"].is_null() {
+                (&CONFIG_MAPS, &source["configMapKeyRef"])
+            } else {
+                (&SECRETS, &source["secretKeyRef"])
+            };
+            if reference.is_null() {
+                return Err(format!("environment variable {name}: unsupported source"));
+            }
+            match context.objects.value(resource, reference)? {
+                Some(value) => value,
+                None => continue,
+            }
         };
-        variables.retain(|(existing, _)| existing != name);
-        variables.push((name.to_owned(), value));
+        set(&mut variables, name.to_owned(), value);
     }
     Ok(variables)
 }
 
-fn field(context: &Context, path: &str) -> Option<String> {
+pub(super) fn field(context: &Context, path: &str) -> Option<String> {
     let pod = context.pod;
     if let Some((parent, rest)) = path.split_once("['") {
         let key = rest.strip_suffix("']")?;
@@ -543,7 +582,7 @@ fn field(context: &Context, path: &str) -> Option<String> {
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "the values are limited")]
-fn resource_field(pod: &Value, container: &Value, reference: &Value) -> Option<String> {
+pub(super) fn resource_field(pod: &Value, container: &Value, reference: &Value) -> Option<String> {
     let container = match text(reference, &["containerName"]) {
         "" => container,
         name => items(at(pod, &["spec", "containers"]))
@@ -558,31 +597,32 @@ fn resource_field(pod: &Value, container: &Value, reference: &Value) -> Option<S
 
 /// Replace `$(NAME)` with the value of a variable. `$$` stands for a dollar sign, and unknown names
 /// stay as they are.
-fn expand(input: &str, variables: &[(String, String)]) -> String {
-    let mut output = String::new();
+fn expand(input: &str, variables: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut output = Vec::new();
     let mut rest = input;
     while let Some(position) = rest.find('$') {
-        output.push_str(&rest[..position]);
+        output.extend_from_slice(&rest.as_bytes()[..position]);
         rest = &rest[position + 1..];
         if let Some(after) = rest.strip_prefix('$') {
-            output.push('$');
+            output.push(b'$');
             rest = after;
         } else if let Some((name, after)) =
             rest.strip_prefix('(').and_then(|rest| rest.split_once(')'))
         {
             match variables.iter().find(|(key, _)| key == name) {
-                Some((_, value)) => output.push_str(value),
-                None => output.push_str(&format!("$({name})")),
+                Some((_, value)) => output.extend_from_slice(value),
+                None => output.extend_from_slice(format!("$({name})").as_bytes()),
             }
             rest = after;
         } else {
-            output.push('$');
+            output.push(b'$');
         }
     }
-    output + rest
+    output.extend_from_slice(rest.as_bytes());
+    output
 }
 
-fn volume_directory(context: &Context, name: &str) -> PathBuf {
+pub(super) fn volume_directory(context: &Context, name: &str) -> PathBuf {
     context.directory.join("volumes").join(name)
 }
 
@@ -604,15 +644,23 @@ fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String
             None => volume_directory(context, text(entry, &["name"])),
         };
         let sub_path = text(entry, &["subPath"]);
-        if !sub_path.is_empty() || !text(entry, &["subPathExpr"]).is_empty() {
-            // A container could replace a part of the path with a link to files of the host.
-            return Err("volume mounts with subPath are not supported yet".into());
+        let is_generated = volumes::is_generated(volume);
+        if !text(entry, &["subPathExpr"]).is_empty() {
+            return Err("volume mounts with subPathExpr are not supported yet".into());
+        }
+        if !sub_path.is_empty() {
+            if !is_generated {
+                // A container could replace a part of the path with a link to files of the host.
+                return Err("subPath is only supported for ConfigMaps and similar volumes".into());
+            }
+            path = inside(&path, sub_path)?;
         }
         if path.as_os_str().is_empty() {
             path = PathBuf::from("/");
         }
         mounts.push(v1::Mount {
-            readonly: entry["readOnly"] == true,
+            // The next update would remove changes in generated volumes.
+            readonly: entry["readOnly"] == true || is_generated,
             propagation: match text(entry, &["mountPropagation"]) {
                 "HostToContainer" => v1::MountPropagation::PropagationHostToContainer,
                 "Bidirectional" => v1::MountPropagation::PropagationBidirectional,
@@ -636,6 +684,19 @@ fn mounts(context: &Context, container: &Value) -> Result<Vec<v1::Mount>, String
     Ok(mounts)
 }
 
+/// Find a file or directory in a volume. The result does not change when the volume is updated.
+fn inside(volume: &Path, sub_path: &str) -> Result<PathBuf, String> {
+    let resolve = |path: &Path| {
+        fs::canonicalize(path).map_err(|error| format!("subPath {sub_path:?}: {error}"))
+    };
+    let path = resolve(&volume.join(sub_path))?;
+    if path.starts_with(resolve(volume)?) {
+        Ok(path)
+    } else {
+        Err(format!("subPath {sub_path:?} leaves the volume"))
+    }
+}
+
 /// The file where a container can explain its end.
 pub(super) fn message_file(directory: &Path, container: &str) -> PathBuf {
     directory.join("messages").join(container)
@@ -657,6 +718,9 @@ pub(super) fn prepare(context: &Context) -> io::Result<()> {
 fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
     if let Some(path) = volume["hostPath"]["path"].as_str() {
         return prepare_host_path(Path::new(path), text(volume, &["hostPath", "type"]));
+    }
+    if volumes::is_generated(volume) {
+        return volumes::write(context, volume);
     }
     let empty = &volume["emptyDir"];
     if empty.is_null() {
@@ -758,6 +822,7 @@ mod tests {
             systemd: true,
             resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
             namespace: None,
+            objects: Objects::default(),
         }
     }
 
@@ -790,7 +855,9 @@ mod tests {
                     {"name": "LIMIT", "valueFrom": {"resourceFieldRef": {
                         "resource": "limits.memory", "divisor": "1Ki",
                     }}},
-                    {"name": "OPTIONAL", "valueFrom": {"secretKeyRef": {"optional": true}}},
+                    {"name": "OPTIONAL", "valueFrom": {"secretKeyRef": {
+                        "name": "a", "key": "b", "optional": true,
+                    }}},
                 ],
             }),
         )
@@ -814,6 +881,36 @@ mod tests {
                 "LIMIT=2048"
             ]
         );
+        // Values do not have to be text, but arguments do.
+        let map = json!({"kind": "ConfigMap", "data": {"PORT": "81", "MODE": "a"}});
+        let secret = json!({"kind": "Secret", "data": {"KEY": "/wA="}});
+        let document = pod();
+        let mut context = context(&document, Path::new("/pods/1"));
+        context.objects = Objects::from([("ConfigMap", "app", map), ("Secret", "key", secret)]);
+        let container = json!({
+            "envFrom": [
+                {"configMapRef": {"name": "app"}},
+                {"prefix": "APP_", "secretRef": {"name": "key"}},
+                {"secretRef": {"name": "missing", "optional": true}},
+            ],
+            "env": [
+                {"name": "PORT", "value": "$(PORT)0"},
+                {"name": "RAW", "valueFrom": {"secretKeyRef": {"name": "key", "key": "KEY"}}},
+            ],
+        });
+        let mut variables = environment(&context, &container).expect("variables");
+        variables.sort();
+        let expected = [
+            ("APP_KEY", &b"\xff\0"[..]),
+            ("MODE", b"a"),
+            ("PORT", b"810"),
+            ("RAW", b"\xff\0"),
+        ];
+        assert_eq!(
+            variables,
+            expected.map(|(name, value)| (name.to_owned(), value.to_vec()))
+        );
+
         let needs_secret = json!({"name": "main", "env": [
             {"name": "A", "valueFrom": {"secretKeyRef": {"name": "b", "key": "c"}}},
         ]});
@@ -933,6 +1030,7 @@ mod tests {
 
         for volume in [
             json!({"name": "a", "configMap": {"name": "b"}}),
+            json!({"name": "a", "nfs": {"path": "/"}}),
             json!({"name": "a", "emptyDir": {"medium": "Memory"}}),
             json!({"name": "a", "hostPath": {"path": "/etc", "type": "File"}}),
             json!({"name": "a", "hostPath": {"path": "/missing", "type": "Directory"}}),
