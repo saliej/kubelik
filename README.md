@@ -19,7 +19,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --check
 ```
 
-The release binary is `target/release/knx`.
+The release binary is `target/release/knx`. For static release archives, see [building a release](docs/releasing.md).
 
 ## Quick start
 
