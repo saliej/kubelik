@@ -504,6 +504,77 @@ MANIFEST
         admin wait --for=delete pod --selector 'app in (numbered, everywhere)' --timeout 30s
 }
 
+# keeper_runs: start a StatefulSet with a claim for the default class, and wait for it.
+keeper_runs() {
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: keeper}
+spec:
+  serviceName: keeper
+  selector: {matchLabels: {app: keeper}}
+  template:
+    metadata: {labels: {app: keeper}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      securityContext: {runAsUser: 1000, fsGroup: 2000}
+      containers:
+        - name: main
+          image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+          command: [sleep, "1000"]
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}
+MANIFEST
+    admin rollout status statefulset/keeper --timeout 30s
+}
+
+# keep_file: write a file to the volume that only the user of the container can read.
+keep_file() {
+    admin exec keeper-0 -- sh -c 'umask 077; mkdir /data/private; echo kept >/data/private/file;
+        dd if=/dev/zero of=/data/big bs=1M count=2 2>/dev/null; stat -c %g /data/private' |
+        grep 2000
+}
+
+file_is_kept() { [ "$(admin exec keeper-0 -- cat /data/private/file)" = kept ]; }
+
+# volumes_work: check that files survive their Pod, and that the claim shows their size.
+volumes_work() {
+    keeper_runs && keep_file && admin delete pod keeper-0 --timeout 30s && keeper_runs &&
+        file_is_kept || return 1
+    for _ in $(seq 60); do
+        # The two megabytes of the file, and a few directories.
+        admin get pvc data-keeper-0 -o jsonpath='{.metadata.annotations}' |
+            grep '"konex.dev/used":"20[0-9][0-9]Ki"' &&
+            admin get events | grep VolumeOverCapacity && return
+        sleep 0.5
+    done
+    admin get pvc,events
+    return 1
+}
+
+# volume_can_be_copied: follow the steps for a backup in the documentation.
+volume_can_be_copied() {
+    admin exec keeper-0 -- tar -C /data -cf - private >/tmp/backup.tar &&
+        admin exec keeper-0 -- rm -r /data/private &&
+        admin exec -i keeper-0 -- tar -C /data -xf - </tmp/backup.tar &&
+        file_is_kept && rm /tmp/backup.tar
+}
+
+# volumes_disappear: check the volume from before a restart, and delete its claim.
+volumes_disappear() {
+    file_is_kept && [ -n "$(ls "$data_dir/storage")" ] &&
+        admin delete statefulset/keeper pvc/data-keeper-0 --timeout 30s || return 1
+    for _ in $(seq 50); do
+        [ -z "$(ls "$data_dir/storage")" ] && [ -z "$(admin get pv -o name)" ] && return
+        sleep 0.2
+    done
+    admin get pv
+    ls -l "$data_dir/storage"
+    return 1
+}
+
 # debugging_works: attach a container for debugging to a Pod whose image lacks the tools, and use a
 # RuntimeClass, a dry run, and commands of kubectl that send Protobuf.
 debugging_works() {
@@ -1094,6 +1165,8 @@ check "pods use image pull secrets" private_images_work localhost:5000
 kill $!
 check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
+check "files survive their Pod" volumes_work
+check "volumes can be copied" volume_can_be_copied
 check "Services list their Pods" services_work
 check "removed firewall rules return" rules_return "$nft"
 check "Services lead to their Pods" services_lead_to_pods
@@ -1113,6 +1186,7 @@ check "kubectl can use the restarted server" api_works /var/lib/konex env
 check "containers continue after a restart" same_containers "$running"
 check "a pod still answers at its address" pod_answers
 check "Services continue after a restart" services_continue
+check "volumes disappear with their claim" volumes_disappear
 check "pods can be deleted" pods_are_deleted
 check "add-ons can be disabled" addons_can_be_disabled /etc/konex/config.json \
     systemctl restart konex.service
@@ -1134,13 +1208,16 @@ echo '{}' >/etc/konex/config.json
 systemctl reset-failed konex.service
 systemctl start konex.service || journalctl -u konex.service -o cat -n 20
 check "pods run again" pods_run
+check "a volume is in use" eval "keeper_runs && keep_file"
 check "uninstalling needs a confirmation" bash -c '! /tmp/knx/uninstall.sh'
 check "reset refuses while the server runs" bash -c '! knx reset --yes --mode rootful'
 # The host has no program of its own to inspect its firewall.
 nft=/tmp/nft
 cp /var/lib/konex/runtime/*/bin/nft "$nft"
 check "uninstallation as root" /tmp/knx/uninstall.sh --yes
-rm -r /var/lib/konex/images && rmdir /var/lib/konex
+check "volumes stay after uninstalling" \
+    grep -r kept /var/lib/konex/storage --include file
+rm -r /var/lib/konex/images /var/lib/konex/storage && rmdir /var/lib/konex
 check "nothing remains after uninstalling" host_is_clean
 
 echo "# rootless"
@@ -1187,6 +1264,8 @@ check "a rootless pod can connect to the host" \
     pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "rootless pods use ConfigMaps and Secrets" configuration_works
 check "probes work in rootless pods" probes_work
+check "files survive their rootless Pod" volumes_work
+check "volumes of rootless Pods can be copied" volume_can_be_copied
 check "Services lead to rootless pods" services_lead_to_pods
 check "rootless Pods find Services by name" names_resolve
 check "Services of rootless pods follow the address of the host" address_changes
@@ -1198,6 +1277,7 @@ check "user unit restarts with pods" restarts_quickly as_tester systemctl --user
 check "rootless containers continue after a restart" same_containers "$running"
 check "a rootless pod still answers at its host port" host_port_answers
 check "Services of rootless pods continue after a restart" services_continue
+check "volumes of rootless Pods disappear with their claim" volumes_disappear
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
 as_tester mkdir -p /home/tester/.config/konex
@@ -1212,7 +1292,9 @@ check "the user session ends and starts" systemctl restart "user@$(id -u tester)
 check "rootless pods end in order with the session, and return" \
     recorded_pods_return /home/tester/out
 rm -r /home/tester/out
-check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes
+check "a rootless volume is in use" eval "keeper_runs && keep_file"
+check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes --delete-volumes
+check "volumes are gone if this is wanted" test ! -e "$data_dir/storage"
 as_tester rm -r "$data_dir"
 as_tester rmdir /home/tester/.local/share /home/tester/.local/bin /home/tester/.local
 check "nothing remains after uninstalling as a user" host_is_clean

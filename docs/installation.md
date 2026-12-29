@@ -46,6 +46,8 @@ restart the service.
 Ingresses are available at the ports 80 and 443 of the machine, or 10080 and 10443 in rootless mode.
 If other programs need these ports, disable the add-on with the setting `addons.ingress`.
 
+PersistentVolumeClaims get volumes in the state directory, see [storage](storage.md), also for backups.
+
 ## Update
 
 Run `install.sh` of the new version. Containers continue while the service restarts.
@@ -56,8 +58,10 @@ Run `install.sh` of the new version. Containers continue while the service resta
 ./uninstall.sh --yes
 ```
 
-This deletes all containers, their data, images, certificates, and API objects. Files that are not
-from Konex, for example in `images`, and the configuration stay. The setting
+This deletes all containers, images, certificates, and API objects. The files of PersistentVolumes stay
+in the directory `storage`, unless you add `--delete-volumes`. Files that are not from Konex, for
+example in `images`, and the configuration stay as well. The setting
 `net.ipv4.ip_forward`, which a system installation enables, stays until the next reboot.
 
-To delete only the state and keep the installation, stop the service and run `knx reset --yes`.
+To delete only the state and keep the installation, stop the service and run `knx reset --yes`. It has
+the same option.
