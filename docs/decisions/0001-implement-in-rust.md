@@ -38,7 +38,7 @@ child processes; no Go Kubernetes control-plane binaries are embedded.
   surface, and compatibility gaps must be published.
 - Kubernetes API behavior must be earned through compatibility tests; pinning the upstream
   API baseline and tracking N-1 becomes mandatory.
-- The schedule must be re-baselined after Phase 1.
+- The schedule was re-baselined after Phase 1, see the implementation plan.
 
 ## Alternatives reconsidered
 

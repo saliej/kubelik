@@ -1,6 +1,6 @@
 # Konex Implementation Plan
 
-**Status:** Phase 1 in progress · **Version:** 0.2 · **Date:** 2026-12-29
+**Status:** Phase 2 in progress · **Version:** 0.3 · **Date:** 2026-12-29
 
 Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
@@ -31,7 +31,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 
 **Not yet implemented:** the other API resources and controllers, Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
 
-> **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden. The schedule must be re-baselined after Phase 1.
+> **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden.
 
 ## 1. Goals and non-goals
 
@@ -145,10 +145,14 @@ justify it.
 
 ## 5. Phased roadmap
 
-Durations are indicative targets for one full-time engineer and must be re-baselined after
-Phase 1, when the real cost of the Rust-native API server and agent is known.
+The first version of this plan estimated weeks of work for one engineer per phase, for example 6 to
+10 weeks for Phase 1. A coding agent does the implementation instead: the commits of Phases 0 and 1
+span about three hours on 2026-12-29. The estimates are therefore removed. Phases are divided into
+units that are merged one at a time, and their order matters more than dates. What does not get
+faster in the same way is the work around the code: reviews and decisions by the maintainer, soak
+tests, and tests on real hardware and other distributions.
 
-### Phase 0 — Foundations (in progress)
+### Phase 0 — Foundations (done, except for CI on GitHub)
 
 - Done: Rust package, `knx` binary, JSON configuration with profiles/precedence/validation/source
   tracking, test suites, CI workflow, configuration reference, ADRs, example config.
@@ -159,7 +163,7 @@ Phase 1, when the real cost of the Rust-native API server and agent is known.
 **Exit criteria:** CI runs format/clippy/tests; VM harness boots; API baseline is pinned; a static
 release binary reports its version from a clean VM.
 
-### Phase 1 — Vertical slice: run a Pod (6–10 weeks)
+### Phase 1 — Vertical slice: run a Pod (done)
 
 - Bootstrap: CA, component certs, and kubeconfig (done, ADR 0007). State directories:
   rootless `$XDG_DATA_HOME/konex` (or `$HOME/.local/share/konex`), rootful `/var/lib/konex`.
@@ -175,7 +179,21 @@ release binary reports its version from a clean VM.
 **Exit criteria:** From a clean VM: install → `knx config validate` → start → `kubectl apply` a
 bare Pod and a 2-replica Deployment → Running → delete → uninstall. Baselines recorded.
 
-### Phase 2 — Core workloads (4–7 weeks)
+### Phase 2 — Core workloads (in progress)
+
+Units, in this order:
+
+1. ConfigMaps and Secrets as API objects, environment variables, and volumes.
+2. `kubectl logs`, `exec`, and `attach`, and log rotation.
+3. Probes, lifecycle hooks, and active deadlines.
+4. Image pull secrets.
+5. Jobs and CronJobs.
+6. StatefulSets and DaemonSets.
+7. Services, Endpoints, and EndpointSlices as objects. The data plane is part of Phase 3.
+8. ServiceAccounts, tokens, and basic RBAC.
+9. Priority classes, preferred affinity, and graceful shutdown of the node.
+
+Scope:
 
 - Services/Endpoints/EndpointSlices objects (dataplane in Phase 3), ConfigMaps and Secrets (env and
   volumes), probes, resource requests/limits, restart policies, Jobs/CronJobs, StatefulSets,
@@ -187,7 +205,7 @@ bare Pod and a 2-replica Deployment → Running → delete → uninstall. Baseli
 **Exit criteria:** A web Deployment, a Postgres StatefulSet, and a CronJob run; conformance subset
 results are tracked.
 
-### Phase 3 — Networking (4–6 weeks)
+### Phase 3 — Networking
 
 - CNI integration; pod-to-pod and pod-to-service connectivity.
 - CoreDNS as a managed add-on with ready gating; nftables service proxy; ServiceLB; Traefik ingress.
@@ -197,7 +215,7 @@ results are tracked.
 **Exit criteria:** A workload is reachable from the host and LAN via NodePort, LoadBalancer, and
 Ingress; DNS resolution works; network e2e suite passes in CI.
 
-### Phase 4 — Storage (2–3 weeks)
+### Phase 4 — Storage
 
 - Local-path provisioner and default StorageClass; PV/PVC binding and reclaim policies;
   StatefulSet persistence across pod restarts.
@@ -206,7 +224,7 @@ Ingress; DNS resolution works; network e2e suite passes in CI.
 **Exit criteria:** Postgres data survives pod deletion and recreation; volume lifecycle tests pass;
 disk-usage accounting is visible in status.
 
-### Phase 5 — Add-ons, Helm, metrics (4–6 weeks)
+### Phase 5 — Add-ons, Helm, metrics
 
 - Embedded add-on charts; Helm controller; managed labels, ownership visibility, drift reporting.
 - metrics-server and `kubectl top`; basic HPA.
@@ -216,7 +234,7 @@ disk-usage accounting is visible in status.
 **Exit criteria:** A fresh install provides DNS, ingress, metrics, and storage with no manual steps;
 `knx status` reports health and add-on drift.
 
-### Phase 6 — Operational safety (4–6 weeks)
+### Phase 6 — Operational safety
 
 - Self-healing datastore: verified rolling snapshots (using the configured interval/retention),
   integrity check on boot, automatic restore with quarantine, `knx backup` and `knx restore`.
@@ -233,7 +251,7 @@ disk-usage accounting is visible in status.
 auto-restore, disk full triggers eviction, certificate renewal does not disrupt workloads,
 uninstall verify reports zero residue.
 
-### Phase 7 — Upgrades and releases (3–5 weeks)
+### Phase 7 — Upgrades and releases
 
 - Release channels (`edge`, `stable`, `LTS`), version-skew checks, pre-upgrade snapshot, A/B slots,
   health gate, automatic rollback, resumable interrupted upgrades.
@@ -243,7 +261,7 @@ uninstall verify reports zero residue.
 **Exit criteria:** N-1 → N and N → N-1 upgrade/rollback pass on VMs; interrupted upgrades recover;
 failed health checks trigger automatic rollback.
 
-### Phase 8 — Extensibility and compatibility (4–6 weeks)
+### Phase 8 — Extensibility and compatibility
 
 - CRDs; admission and conversion webhooks; secrets encryption at rest by default; Pod Security
   admission; seccomp/AppArmor pass-through; optional audit logging.
@@ -254,7 +272,7 @@ failed health checks trigger automatic rollback.
 **Exit criteria:** An operator with CRDs runs; chart suite passes; conformance results with known
 gaps are published.
 
-### Phase 9 — Hardening, performance, release (4–6 weeks)
+### Phase 9 — Hardening, performance, release
 
 - Performance benchmarks against budgets; soak/chaos; fuzzing of config and datastore edge cases;
   security review.
@@ -331,7 +349,7 @@ host-dependent discovery) are disallowed.
 
 | Risk | Mitigation |
 | --- | --- |
-| Rust-native Kubernetes API/control-plane scope | Narrow v1 subset; reuse `k8s-openapi` types; conformance-first; re-baseline schedule after Phase 1. |
+| Rust-native Kubernetes API/control-plane scope | Narrow v1 subset; reuse `k8s-openapi` types; conformance-first; small units that are merged one at a time. |
 | API compatibility drift | Pin baseline, track N-1, automated conformance runs, document gaps. |
 | SQLite write contention/scale | Benchmark early in Phase 1; WAL; resource layer; keep etcd adapter path open. |
 | Helm rendering without the Go SDK | Bundle Helm CLI as an external payload or write an ADR-approved renderer in Phase 5. |
@@ -393,7 +411,6 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Push to a remote repository and confirm that all CI workflows pass.
-2. Add install and uninstall scripts and cover them in the VM harness (Phase 1).
-3. Build the Phase 1 vertical slice: API server
-   subset, agent with CRI, `knx server`, and `knx agent`.
+1. Continue with the units of Phase 2 in section 5.
+2. Push to a remote repository and confirm that all CI workflows pass.
+3. Choose a license and create the signing key before the first public release.
