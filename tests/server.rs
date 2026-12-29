@@ -363,6 +363,7 @@ fn discovery_lists_the_resources() {
             "namespaces",
             "nodes",
             "pods",
+            "podtemplates",
             "replicationcontrollers",
             "resourcequotas",
             "secrets",
@@ -386,9 +387,10 @@ fn discovery_lists_the_resources() {
     assert_eq!(groups[3]["name"], "batch");
     assert_eq!(groups[4]["name"], "coordination.k8s.io");
     assert_eq!(groups[5]["name"], "discovery.k8s.io");
-    assert_eq!(groups[6]["name"], "policy");
-    assert_eq!(groups[7]["name"], "rbac.authorization.k8s.io");
-    assert_eq!(groups[8]["name"], "scheduling.k8s.io");
+    assert_eq!(groups[6]["name"], "node.k8s.io");
+    assert_eq!(groups[7]["name"], "policy");
+    assert_eq!(groups[8]["name"], "rbac.authorization.k8s.io");
+    assert_eq!(groups[9]["name"], "scheduling.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],

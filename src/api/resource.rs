@@ -6,10 +6,11 @@ use k8s_openapi::api::apps::v1::{
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, Pod, ReplicationController,
-    ResourceQuota, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, Pod, PodTemplate,
+    ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::node::v1::RuntimeClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::api::scheduling::v1::PriorityClass;
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use super::error::Cause;
 use super::{
     batch, configuration, disruption, event, lease, limits, namespace, node, pod, priority, quota,
-    rbac, service, workload,
+    rbac, runtime_class, service, workload,
 };
 
 /// The only version of all groups so far.
@@ -115,6 +116,17 @@ pub static PODS: Resource = Resource {
         "status.podIP",
     ],
     has_generation: true,
+    ..BASE
+};
+
+pub static POD_TEMPLATES: Resource = Resource {
+    kind: "PodTemplate",
+    plural: "podtemplates",
+    singular: "podtemplate",
+    has_status: false,
+    decode: decode::<PodTemplate>,
+    set_defaults: workload::set_template_defaults,
+    validate: workload::validate_pod_template,
     ..BASE
 };
 
@@ -378,6 +390,19 @@ pub static ENDPOINT_SLICES: Resource = Resource {
     ..BASE
 };
 
+pub static RUNTIME_CLASSES: Resource = Resource {
+    group: "node.k8s.io",
+    kind: "RuntimeClass",
+    plural: "runtimeclasses",
+    singular: "runtimeclass",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<RuntimeClass>,
+    validate: runtime_class::validate,
+    validate_update: runtime_class::validate_update,
+    ..BASE
+};
+
 pub static CLUSTER_ROLE_BINDINGS: Resource = Resource {
     group: rbac::GROUP,
     kind: "ClusterRoleBinding",
@@ -459,7 +484,7 @@ pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 27] = [
+pub static RESOURCES: [&Resource; 29] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -467,6 +492,7 @@ pub static RESOURCES: [&Resource; 27] = [
     &NAMESPACES,
     &NODES,
     &PODS,
+    &POD_TEMPLATES,
     &REPLICATION_CONTROLLERS,
     &RESOURCE_QUOTAS,
     &SECRETS,
@@ -481,6 +507,7 @@ pub static RESOURCES: [&Resource; 27] = [
     &JOBS,
     &LEASES,
     &ENDPOINT_SLICES,
+    &RUNTIME_CLASSES,
     &POD_DISRUPTION_BUDGETS,
     &CLUSTER_ROLE_BINDINGS,
     &CLUSTER_ROLES,

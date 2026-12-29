@@ -32,7 +32,8 @@ pub(super) fn set_replication_controller_defaults(controller: &mut Value) {
     }
 }
 
-fn set_template_defaults(spec: &mut Value) {
+/// Set the defaults of the `template` in a workload or a PodTemplate.
+pub(super) fn set_template_defaults(spec: &mut Value) {
     if let Some(template) = spec.get_mut("template") {
         pod::set_defaults(template);
     }
@@ -91,6 +92,13 @@ pub(super) fn set_deployment_defaults(deployment: &mut Value) {
         set_default(&mut strategy["rollingUpdate"], "maxUnavailable", "25%");
         set_default(&mut strategy["rollingUpdate"], "maxSurge", "25%");
     }
+}
+
+pub(super) fn validate_pod_template(object: &Value, causes: &mut Vec<Cause>) {
+    let template = at(object, &["template"]);
+    let template_labels = at(template, &["metadata", "labels"]);
+    labels(template_labels, "template.metadata.labels", causes);
+    pod::validate_spec(at(template, &["spec"]), "template.spec", causes);
 }
 
 pub(super) fn validate(workload: &Value, causes: &mut Vec<Cause>) {

@@ -177,6 +177,17 @@ pub fn table(
             ("Age", "string", 0),
             ("PreemptionPolicy", "string", 0),
         ],
+        "PodTemplate" => &[
+            ("Name", "string", 0),
+            ("Containers", "string", 0),
+            ("Images", "string", 0),
+            ("Pod Labels", "string", 0),
+        ],
+        "RuntimeClass" => &[
+            ("Name", "string", 0),
+            ("Handler", "string", 0),
+            ("Age", "string", 0),
+        ],
         "ClusterRole" | "Role" | "LimitRange" => {
             &[("Name", "string", 0), ("Created At", "string", 0)]
         }
@@ -253,6 +264,8 @@ pub fn table(
                     let policy = &object["preemptionPolicy"];
                     json!([name(object), object["value"], is_default, age, policy])
                 }
+                "PodTemplate" => pod_template_cells(object),
+                "RuntimeClass" => json!([name(object), object["handler"], age]),
                 "ClusterRole" | "Role" | "LimitRange" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
                 }
@@ -433,6 +446,14 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
         let current = status("replicas");
         json!([name, desired, current, ready, age, names, images, selector])
     }
+}
+
+fn pod_template_cells(object: &Value) -> Value {
+    let template = &object["template"];
+    // Looks like a workload for this purpose.
+    let [names, images] = containers(&json!({"spec": {"template": template}}));
+    let labels = json!({"matchLabels": template["metadata"]["labels"]});
+    json!([name(object), names, images, format_selector(&labels)])
 }
 
 /// Join the first values, and say how many others there are.

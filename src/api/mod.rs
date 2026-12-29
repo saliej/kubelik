@@ -19,6 +19,7 @@ mod priority;
 mod quota;
 pub(crate) mod rbac;
 mod resource;
+mod runtime_class;
 mod scale;
 mod selector;
 mod service;
@@ -40,9 +41,9 @@ pub(crate) use quota::describe as describe_usage;
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
     CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
-    LIMIT_RANGES, NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES, Resource,
-    Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
+    LIMIT_RANGES, NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES,
+    REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS,
+    ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
 pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;
@@ -318,6 +319,7 @@ impl Registry {
             let (classes, _) = self.list(&classes, &Filter::default())?;
             priority::apply(&mut document, &classes)
                 .map_err(|error| ApiError::forbidden(&PODS, name(&document), &error))?;
+            self.apply_runtime_class(&mut document)?;
             let ranges = Scope {
                 resource: &LIMIT_RANGES,
                 namespace: scope.namespace.clone(),
@@ -805,6 +807,29 @@ impl Registry {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn apply_runtime_class(&self, pod: &mut Value) -> Result<(), ApiError> {
+        let forbidden = |detail: &str| ApiError::forbidden(&PODS, name(pod), detail);
+        let class_name = text(pod, &["spec", "runtimeClassName"]);
+        let class = if class_name.is_empty() {
+            None
+        } else {
+            let classes = Scope {
+                resource: &RUNTIME_CLASSES,
+                namespace: None,
+            };
+            match self.get(&classes, class_name) {
+                Err(error) if error.code == 404 => {
+                    let detail = format!("pod rejected: RuntimeClass {class_name:?} not found");
+                    return Err(forbidden(&detail));
+                }
+                result => Some(result?),
+            }
+        };
+        let name = name(pod).to_owned();
+        runtime_class::apply(pod, class.as_ref())
+            .map_err(|error| ApiError::forbidden(&PODS, &name, &error))
     }
 
     /// Quotas only work if nothing is created between the check and the creation. `None` if the

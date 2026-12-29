@@ -21,7 +21,9 @@ use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
 use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
-use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Registry, Scope};
+use crate::api::{
+    DeleteOptions, FieldValidation, PODS, Part, PatchType, RUNTIME_CLASSES, Registry, Scope,
+};
 use crate::controllers::{EventKind, host_ports, record};
 use crate::files;
 
@@ -550,6 +552,7 @@ impl Worker {
             .map(|metadata| metadata.attempt + 1)
             .max()
             .unwrap_or(0);
+        let handler = self.runtime_handler(pod).await?;
         let context = self.context(pod, "", Objects::default());
         fs::create_dir_all(context.directory.join("logs"))?;
         let mut config = spec::sandbox(&context, attempt);
@@ -561,10 +564,28 @@ impl Worker {
             }
         }
         client
-            .run_sandbox(config)
+            .run_sandbox(config, handler)
             .await
             .map_err(|status| status.message().to_owned())?;
         Ok(())
+    }
+
+    /// The name of the runtime that the Pod asks for. Empty for the default one.
+    async fn runtime_handler(&self, pod: &Value) -> Result<String, Error> {
+        let class_name = text(pod, &["spec", "runtimeClassName"]).to_owned();
+        if class_name.is_empty() {
+            return Ok(String::new());
+        }
+        let registry = self.node.registry.clone();
+        let class = blocking(move || {
+            let scope = Scope {
+                resource: &RUNTIME_CLASSES,
+                namespace: None,
+            };
+            registry.get(&scope, &class_name)
+        })
+        .await?;
+        Ok(text(&class, &["handler"]).to_owned())
     }
 
     /// The ports of the host that were opened for the Pod.

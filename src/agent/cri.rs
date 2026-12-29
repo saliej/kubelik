@@ -233,10 +233,15 @@ impl Client {
         Ok(response.into_inner().url)
     }
 
-    pub(super) async fn run_sandbox(&self, config: v1::PodSandboxConfig) -> Result<String, Status> {
+    /// Create the sandbox of a Pod with a runtime. An empty `handler` stands for the default one.
+    pub(super) async fn run_sandbox(
+        &self,
+        config: v1::PodSandboxConfig,
+        handler: String,
+    ) -> Result<String, Status> {
         let request = with_timeout(v1::RunPodSandboxRequest {
             config: Some(config),
-            runtime_handler: String::new(),
+            runtime_handler: handler,
         });
         let response = self.runtime.clone().run_pod_sandbox(request).await?;
         Ok(response.into_inner().pod_sandbox_id)

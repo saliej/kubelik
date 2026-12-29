@@ -1709,6 +1709,92 @@ fn roles_and_bindings_are_checked() {
 }
 
 #[test]
+fn runtime_classes_are_checked_and_applied() {
+    let fixture = Fixture::new();
+    let classes = Scope {
+        resource: Resource::find("node.k8s.io", "runtimeclasses").expect("resource"),
+        namespace: None,
+    };
+    let class = |name: &str, handler: &str| json!({"metadata": {"name": name}, "handler": handler});
+    for handler in ["", "Not Valid"] {
+        let error = fixture
+            .try_create(&classes, class("bad", handler))
+            .expect_err("invalid");
+        assert_eq!(fields(&error), ["handler"]);
+    }
+    let mut special = class("special", "runc");
+    let toleration = json!({"key": "special", "operator": "Exists"});
+    special["overhead"] = json!({"podFixed": {"cpu": "10m", "memory": "1Mi"}});
+    special["scheduling"] =
+        json!({"nodeSelector": {"runtime": "special"}, "tolerations": [toleration]});
+    fixture.create(&classes, special);
+    fixture.create(&classes, class("plain", "runc"));
+    let error = fixture
+        .merge(&classes, "special", &json!({"handler": "other"}))
+        .expect_err("immutable");
+    assert_eq!(fields(&error), ["handler"]);
+
+    let create = |name: &str, spec: Value| {
+        let mut pod = pod(name);
+        for (key, value) in spec.as_object().expect("object") {
+            pod["spec"][key] = value.clone();
+        }
+        fixture.try_create(&pods("default"), pod)
+    };
+    let pod = create(
+        "a",
+        json!({
+            "runtimeClassName": "special",
+            "nodeSelector": {"disk": "fast"},
+            "overhead": {"cpu": "0.01", "memory": "1Mi"},
+            "tolerations": [toleration],
+        }),
+    )
+    .expect("pod");
+    let spec = &pod["spec"];
+    assert_eq!(spec["overhead"], json!({"cpu": "10m", "memory": "1Mi"}));
+    assert_eq!(
+        spec["nodeSelector"],
+        json!({"disk": "fast", "runtime": "special"})
+    );
+    assert_eq!(spec["tolerations"], json!([toleration]));
+    let pod = create("b", json!({"runtimeClassName": "plain"})).expect("pod");
+    assert!(pod["spec"]["overhead"].is_null() && pod["spec"]["nodeSelector"].is_null());
+    for spec in [
+        json!({"runtimeClassName": "missing"}),
+        json!({"overhead": {"cpu": "1"}}),
+        json!({"runtimeClassName": "plain", "overhead": {"cpu": "1"}}),
+        json!({"runtimeClassName": "special", "overhead": {"cpu": "10m"}}),
+        json!({"runtimeClassName": "special", "nodeSelector": {"runtime": "other"}}),
+    ] {
+        assert_eq!(create("c", spec).expect_err("refused").code, 403);
+    }
+}
+
+#[test]
+fn pod_templates_get_defaults_and_are_checked() {
+    let fixture = Fixture::new();
+    let templates = Scope {
+        resource: Resource::find("", "podtemplates").expect("resource"),
+        namespace: Some("default".to_owned()),
+    };
+    let spec = pod("a")["spec"].clone();
+    let template = json!({"metadata": {"labels": {"app": "web"}}, "spec": spec});
+    let created = fixture.create(
+        &templates,
+        json!({"metadata": {"name": "web"}, "template": template}),
+    );
+    assert_eq!(created["template"]["spec"]["restartPolicy"], "Always");
+    let error = fixture
+        .try_create(
+            &templates,
+            json!({"metadata": {"name": "empty"}, "template": {"spec": {"containers": []}}}),
+        )
+        .expect_err("invalid");
+    assert_eq!(fields(&error), ["template.spec.containers"]);
+}
+
+#[test]
 fn priority_classes_are_checked_and_applied() {
     let fixture = Fixture::new();
     let classes = Scope {
