@@ -4,8 +4,8 @@ use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
     DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES,
     POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES,
-    STATEFUL_SETS, Scope,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
+    SERVICES, STATEFUL_SETS, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::controllers::reconcile;
@@ -538,6 +538,48 @@ fn budgets_count_the_wanted_pods() {
     cluster.run(|_| {});
     assert_eq!(status("percent"), [4, 2, 4, 2]);
     assert_eq!(status("number"), [4, 3, 4, 1]);
+}
+
+#[test]
+fn quotas_show_their_use_and_stop_controllers() {
+    let cluster = Cluster::new();
+    let hard = json!({"pods": "1", "count/deployments.apps": "5", "requests.memory": "1Gi"});
+    let quota = json!({"metadata": {"name": "small"}, "spec": {"hard": hard}});
+    cluster.create(&RESOURCE_QUOTAS, quota);
+    let mut web = deployment(3, "nginx:1");
+    web["spec"]["template"]["spec"]["containers"][0]["resources"] =
+        json!({"requests": {"memory": "64Mi"}});
+    cluster.create(&DEPLOYMENTS, web);
+    // Every pass tries again and reports an event, but nothing else changes.
+    let pass = || {
+        reconcile(&cluster.registry, &cluster.authority, cluster.now).expect("reconcile");
+        let sets = cluster.list(&REPLICA_SETS);
+        sets.first()
+            .map(|set| set["metadata"]["resourceVersion"].clone())
+    };
+    let mut versions: Vec<_> = (0..10).map(|_| pass()).collect();
+    versions.drain(..5);
+    versions.dedup();
+    assert_eq!(versions.len(), 1, "{versions:?}");
+    let status = cluster.get(&RESOURCE_QUOTAS, "small")["status"].clone();
+    let used = json!({"pods": "1", "count/deployments.apps": "1", "requests.memory": "64Mi"});
+    assert_eq!(status, json!({"hard": hard, "used": used}));
+    let failure = |set: &Value| set["status"]["conditions"][0]["type"] == "ReplicaFailure";
+    assert!(cluster.list(&REPLICA_SETS).iter().all(failure));
+
+    // More room helps immediately.
+    let hard = json!({"pods": "4", "requests.memory": null});
+    cluster.patch(
+        &RESOURCE_QUOTAS,
+        "small",
+        Part::Main,
+        json!({"spec": {"hard": hard}}),
+    );
+    cluster.run(|_| {});
+    assert_eq!(cluster.list(&PODS).len(), 3);
+    assert!(!cluster.list(&REPLICA_SETS).iter().any(failure));
+    let used = &cluster.get(&RESOURCE_QUOTAS, "small")["status"]["used"];
+    assert_eq!(used, &json!({"pods": "3", "count/deployments.apps": "1"}));
 }
 
 #[test]

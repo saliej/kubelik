@@ -6,8 +6,8 @@ use k8s_openapi::api::apps::v1::{
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Endpoints, Event, Namespace, Node, Pod, ReplicationController, Secret, Service,
-    ServiceAccount,
+    ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, Pod, ReplicationController,
+    ResourceQuota, Secret, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::error::Cause;
 use super::{
-    batch, configuration, disruption, event, lease, namespace, node, pod, priority, rbac, service,
-    workload,
+    batch, configuration, disruption, event, lease, limits, namespace, node, pod, priority, quota,
+    rbac, service, workload,
 };
 
 /// The only version of all groups so far.
@@ -127,6 +127,29 @@ pub static CONFIG_MAPS: Resource = Resource {
     decode: decode::<ConfigMap>,
     validate: configuration::validate,
     validate_update: configuration::validate_update,
+    ..BASE
+};
+
+pub static LIMIT_RANGES: Resource = Resource {
+    kind: "LimitRange",
+    plural: "limitranges",
+    singular: "limitrange",
+    short_names: &["limits"],
+    has_status: false,
+    decode: decode::<LimitRange>,
+    set_defaults: limits::set_defaults,
+    validate: limits::validate,
+    ..BASE
+};
+
+pub static RESOURCE_QUOTAS: Resource = Resource {
+    kind: "ResourceQuota",
+    plural: "resourcequotas",
+    singular: "resourcequota",
+    short_names: &["quota"],
+    decode: decode::<ResourceQuota>,
+    validate: quota::validate,
+    validate_update: quota::validate_update,
     ..BASE
 };
 
@@ -436,14 +459,16 @@ pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 25] = [
+pub static RESOURCES: [&Resource; 27] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
+    &LIMIT_RANGES,
     &NAMESPACES,
     &NODES,
     &PODS,
     &REPLICATION_CONTROLLERS,
+    &RESOURCE_QUOTAS,
     &SECRETS,
     &SERVICE_ACCOUNTS,
     &SERVICES,

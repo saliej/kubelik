@@ -1,6 +1,6 @@
 //! Defaults and rules for Pods.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -45,6 +45,19 @@ fn list_mut<'a>(document: &'a mut Value, key: &str) -> impl Iterator<Item = &'a 
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
+}
+
+/// All containers, and whether they are init containers.
+pub(super) fn containers_mut(pod: &mut Value) -> impl Iterator<Item = (bool, &mut Value)> {
+    let spec = pod.get_mut("spec").and_then(Value::as_object_mut);
+    let lists = spec.into_iter().flatten();
+    lists
+        .filter(|(key, _)| CONTAINER_LISTS.contains(&key.as_str()))
+        .flat_map(|(key, list)| {
+            let is_init = key == "initContainers";
+            let containers = list.as_array_mut().into_iter().flatten();
+            containers.map(move |container| (is_init, container))
+        })
 }
 
 fn set_container_defaults(container: &mut Value, host_network: bool) {
@@ -642,8 +655,55 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
     }
 }
 
+/// The `requests` or `limits` of a Pod: the sum of its containers, or the largest init container.
+pub(crate) fn totals(pod: &Value, kind: &str) -> HashMap<String, f64> {
+    let amounts = |container: &Value| -> Vec<(String, f64)> {
+        let amounts = at(container, &["resources", kind]).as_object();
+        let amounts = amounts.into_iter().flatten();
+        amounts
+            .filter_map(|(resource, amount)| Some((resource.clone(), quantity(amount)?)))
+            .collect()
+    };
+    let mut total: HashMap<String, f64> = HashMap::new();
+    for container in items(at(pod, &["spec", "containers"])) {
+        for (resource, amount) in amounts(container) {
+            *total.entry(resource).or_default() += amount;
+        }
+    }
+    // Sidecars are init containers that keep running, before and next to the others.
+    let mut sidecars: HashMap<String, f64> = HashMap::new();
+    let mut peak: HashMap<String, f64> = HashMap::new();
+    for container in items(at(pod, &["spec", "initContainers"])) {
+        let is_sidecar = container["restartPolicy"] == "Always";
+        for (resource, amount) in amounts(container) {
+            let running = sidecars.entry(resource.clone()).or_default();
+            let needed = *running + amount;
+            if is_sidecar {
+                *running = needed;
+            }
+            let peak = peak.entry(resource).or_default();
+            *peak = peak.max(needed);
+        }
+    }
+    for (resource, amount) in sidecars {
+        *total.entry(resource).or_default() += amount;
+    }
+    for (resource, amount) in peak {
+        let total = total.entry(resource).or_default();
+        *total = total.max(amount);
+    }
+    for (resource, amount) in at(pod, &["spec", "overhead"])
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        *total.entry(resource.clone()).or_default() += quantity(amount).unwrap_or(0.0);
+    }
+    total
+}
+
 /// The quality of service class, which decides which Pods are evicted first.
-fn qos_class(pod: &Value) -> &'static str {
+pub(super) fn qos_class(pod: &Value) -> &'static str {
     let spec = at(pod, &["spec"]);
     let mut any = false;
     let mut guaranteed = true;

@@ -164,6 +164,12 @@ pub fn table(
             ("Allowed Disruptions", "integer", 0),
             ("Age", "string", 0),
         ],
+        "ResourceQuota" => &[
+            ("Name", "string", 0),
+            ("Request", "string", 0),
+            ("Limit", "string", 0),
+            ("Age", "string", 0),
+        ],
         "PriorityClass" => &[
             ("Name", "string", 0),
             ("Value", "integer", 0),
@@ -171,7 +177,9 @@ pub fn table(
             ("Age", "string", 0),
             ("PreemptionPolicy", "string", 0),
         ],
-        "ClusterRole" | "Role" => &[("Name", "string", 0), ("Created At", "string", 0)],
+        "ClusterRole" | "Role" | "LimitRange" => {
+            &[("Name", "string", 0), ("Created At", "string", 0)]
+        }
         "ClusterRoleBinding" | "RoleBinding" => &[
             ("Name", "string", 0),
             ("Role", "string", 0),
@@ -236,12 +244,16 @@ pub fn table(
                     let allowed = &object["status"]["disruptionsAllowed"];
                     json!([name(object), least, most, allowed, age])
                 }
+                "ResourceQuota" => {
+                    let [requests, limits] = quota_cells(object);
+                    json!([name(object), requests, limits, age])
+                }
                 "PriorityClass" => {
                     let is_default = object["globalDefault"] == true;
                     let policy = &object["preemptionPolicy"];
                     json!([name(object), object["value"], is_default, age, policy])
                 }
-                "ClusterRole" | "Role" => {
+                "ClusterRole" | "Role" | "LimitRange" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
                 }
                 "ClusterRoleBinding" | "RoleBinding" => binding_cells(object, age),
@@ -490,6 +502,19 @@ fn endpoints_cell(endpoints: &Value) -> String {
         }
     }
     shorten(&all)
+}
+
+/// The used and allowed amounts of requests and other things, and of limits.
+fn quota_cells(quota: &Value) -> [String; 2] {
+    let hard = at(quota, &["status", "hard"]).as_object();
+    let mut cells = [Vec::new(), Vec::new()];
+    for (resource, amount) in hard.into_iter().flatten() {
+        let used = text(quota, &["status", "used", resource]);
+        let amount = amount.as_str().unwrap_or_default();
+        cells[usize::from(resource.starts_with("limits."))]
+            .push(format!("{resource}: {used}/{amount}"));
+    }
+    cells.map(|cells| cells.join(", "))
 }
 
 fn slice_cells(slice: &Value, age: String) -> Value {

@@ -9,7 +9,7 @@ use super::pods::is_active;
 use super::{EventKind, Pass, condition, name, namespace, number, record, scope_of, uid};
 use crate::api::document::{at, is_deleting, items, now_timestamp, text};
 use crate::api::{
-    ApiError, DeleteOptions, FieldValidation, NODES, PODS, Part, PatchType, quantity,
+    ApiError, DeleteOptions, FieldValidation, NODES, PODS, Part, PatchType, quantity, totals,
 };
 
 const COMPONENT: &str = "default-scheduler";
@@ -35,7 +35,7 @@ impl<'a> Node<'a> {
     }
 
     fn add(&mut self, pod: &'a Value) {
-        for (resource, amount) in requests(pod) {
+        for (resource, amount) in totals(pod, "requests") {
             *self.requested.entry(resource).or_default() += amount;
         }
         self.host_ports.extend(host_ports(pod));
@@ -317,7 +317,7 @@ fn obstacle(pod: &Value, node: &Node) -> Option<String> {
     if capacity("pods").is_some_and(|limit| (node.pods.len() + 1) as f64 > limit) {
         return Some("Too many pods".to_owned());
     }
-    let mut requests: Vec<_> = requests(pod).into_iter().collect();
+    let mut requests: Vec<_> = totals(pod, "requests").into_iter().collect();
     requests.sort_by(|a, b| a.0.cmp(&b.0));
     requests.into_iter().find_map(|(resource, amount)| {
         let used = node.requested.get(&resource).copied().unwrap_or(0.0);
@@ -399,53 +399,6 @@ fn is_fulfilled(expression: &Value, value: Option<&str>) -> bool {
         "Lt" => compare(i64::lt),
         _ => false,
     }
-}
-
-/// The resources that a Pod needs: the sum of its containers, or the largest init container.
-fn requests(pod: &Value) -> HashMap<String, f64> {
-    let amounts = |container: &Value| -> Vec<(String, f64)> {
-        let requests = at(container, &["resources", "requests"]).as_object();
-        let requests = requests.into_iter().flatten();
-        requests
-            .filter_map(|(resource, amount)| Some((resource.clone(), quantity(amount)?)))
-            .collect()
-    };
-    let mut total: HashMap<String, f64> = HashMap::new();
-    for container in items(at(pod, &["spec", "containers"])) {
-        for (resource, amount) in amounts(container) {
-            *total.entry(resource).or_default() += amount;
-        }
-    }
-    // Sidecars are init containers that keep running, before and next to the others.
-    let mut sidecars: HashMap<String, f64> = HashMap::new();
-    let mut peak: HashMap<String, f64> = HashMap::new();
-    for container in items(at(pod, &["spec", "initContainers"])) {
-        let is_sidecar = container["restartPolicy"] == "Always";
-        for (resource, amount) in amounts(container) {
-            let running = sidecars.entry(resource.clone()).or_default();
-            let needed = *running + amount;
-            if is_sidecar {
-                *running = needed;
-            }
-            let peak = peak.entry(resource).or_default();
-            *peak = peak.max(needed);
-        }
-    }
-    for (resource, amount) in sidecars {
-        *total.entry(resource).or_default() += amount;
-    }
-    for (resource, amount) in peak {
-        let total = total.entry(resource).or_default();
-        *total = total.max(amount);
-    }
-    for (resource, amount) in at(pod, &["spec", "overhead"])
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        *total.entry(resource.clone()).or_default() += quantity(amount).unwrap_or(0.0);
-    }
-    total
 }
 
 /// The protocols and numbers of the ports of the host that a Pod uses.

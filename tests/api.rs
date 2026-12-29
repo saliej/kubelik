@@ -1766,3 +1766,154 @@ fn priority_classes_are_checked_and_applied() {
     let created = fixture.create(&deployments, deployment("web"));
     assert!(created["spec"]["template"]["spec"]["priority"].is_null());
 }
+
+#[test]
+fn limit_ranges_complete_and_check_pods() {
+    let fixture = Fixture::new();
+    let ranges = scope("limitranges", Some("default"));
+    let range = |limit: Value| json!({"metadata": {"name": "small"}, "spec": {"limits": [limit]}});
+    let error = fixture
+        .try_create(
+            &ranges,
+            range(
+                json!({"type": "Pod", "min": {"cpu": "2"}, "max": {"cpu": "1"},
+                "default": {"cpu": "1"}}),
+            ),
+        )
+        .expect_err("invalid");
+    assert_eq!(
+        fields(&error),
+        [
+            "spec.limits[0].default[cpu]",
+            "spec.limits[0].min[cpu]",
+            "spec.limits[0].min[cpu]"
+        ]
+    );
+    let range = fixture.create(
+        &ranges,
+        range(json!({
+            "type": "Container",
+            "min": {"cpu": "100m"},
+            "max": {"cpu": "1", "memory": "1Gi"},
+            "defaultRequest": {"cpu": "200m"},
+            "maxLimitRequestRatio": {"cpu": 5},
+        })),
+    );
+    // The maximum is also the default.
+    assert_eq!(range["spec"]["limits"][0]["default"]["memory"], "1Gi");
+
+    let created = fixture.create(&pods("default"), pod("defaults"));
+    let resources = &created["spec"]["containers"][0]["resources"];
+    let expected = json!({
+        "limits": {"cpu": "1", "memory": "1Gi"},
+        "requests": {"cpu": "200m", "memory": "1Gi"},
+    });
+    assert_eq!(resources, &expected);
+
+    let create = |resources: Value| {
+        let mut pod = pod("web");
+        pod["spec"]["containers"][0]["resources"] = resources;
+        fixture.try_create(&pods("default"), pod)
+    };
+    // A limit is also a request, and takes precedence over defaults.
+    let created = create(json!({"limits": {"cpu": "500m"}})).expect("create");
+    let resources = &created["spec"]["containers"][0]["resources"];
+    assert_eq!(resources["requests"]["cpu"], "500m");
+    for (resources, message) in [
+        (
+            json!({"requests": {"cpu": "50m"}, "limits": {"cpu": "200m"}}),
+            "minimum cpu usage per Container is 100m, but request is 50m",
+        ),
+        (
+            json!({"limits": {"memory": "2Gi"}}),
+            "maximum memory usage per Container is 1Gi, but request is 2Gi",
+        ),
+        (
+            json!({"requests": {"cpu": "100m"}}),
+            "cpu max limit to request ratio per Container is 5, but provided ratio is 10.000000",
+        ),
+    ] {
+        let error = create(resources).expect_err("not allowed");
+        assert_eq!(error.code, 403);
+        assert!(error.message.ends_with(message), "{}", error.message);
+    }
+}
+
+#[test]
+fn quotas_limit_what_a_namespace_uses() {
+    let fixture = Fixture::new();
+    let quotas = scope("resourcequotas", Some("default"));
+    let quota = |name: &str, spec: Value| json!({"metadata": {"name": name}, "spec": spec});
+    let hard = json!({"requests.cpu": "1", "pods": "2", "count/configmaps": "1",
+        "services.nodeports": 1});
+    fixture.create(&quotas, quota("all", json!({"hard": hard})));
+    // This one is only about other Pods.
+    let hard = json!({"hard": {"pods": "0"}, "scopes": ["Terminating"]});
+    fixture.create(&quotas, quota("jobs", hard));
+
+    let create = |name: &str, cpu: Value| {
+        let mut pod = pod(name);
+        pod["spec"]["containers"][0]["resources"] = json!({"requests": cpu});
+        fixture.try_create(&pods("default"), pod)
+    };
+    let refused = |result: Result<Value, ApiError>, message: &str| {
+        let error = result.expect_err("refused");
+        assert_eq!(error.code, 403);
+        assert!(error.message.ends_with(message), "{}", error.message);
+    };
+    refused(
+        create("web", json!({})),
+        "failed quota: all: must specify requests.cpu for: main",
+    );
+    create("first", json!({"cpu": "600m"})).expect("create");
+    refused(
+        create("web", json!({"cpu": "500m"})),
+        "exceeded quota: all, requested: requests.cpu=500m, used: requests.cpu=600m, limited: \
+         requests.cpu=1",
+    );
+    create("second", json!({"cpu": "400m"})).expect("create");
+    refused(
+        create("third", json!({"cpu": "0"})),
+        "requested: pods=1, used: pods=2, limited: pods=2",
+    );
+    // Finished Pods do not count.
+    let done = json!({"status": {"phase": "Succeeded"}});
+    let (part, kind) = (Part::Status, PatchType::Merge);
+    fixture
+        .registry
+        .patch(
+            &pods("default"),
+            "second",
+            part,
+            kind,
+            &done,
+            FieldValidation::Ignore,
+        )
+        .expect("patch");
+    create("third", json!({"cpu": "400m"})).expect("create");
+
+    let maps = scope("configmaps", Some("default"));
+    let map = |name: &str| json!({"metadata": {"name": name}});
+    fixture.create(&maps, map("one"));
+    assert_eq!(
+        fixture
+            .try_create(&maps, map("two"))
+            .expect_err("quota")
+            .code,
+        403
+    );
+    let other = scope("configmaps", Some("kube-system"));
+    fixture.create(&other, map("two"));
+
+    // Changing the type of a Service needs ports.
+    let services = scope("services", Some("default"));
+    fixture.create(&services, service("one", json!({"type": "NodePort"})));
+    fixture.create(&services, service("two", json!({})));
+    let change = json!({"spec": {"type": "NodePort"}});
+    let error = fixture.merge(&services, "two", &change).expect_err("quota");
+    assert_eq!(error.code, 403);
+    let change = json!({"metadata": {"labels": {"a": "b"}}});
+    fixture
+        .merge(&services, "one", &change)
+        .expect("unrelated change");
+}

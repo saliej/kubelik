@@ -10,11 +10,13 @@ pub(crate) mod document;
 mod error;
 mod event;
 mod lease;
+mod limits;
 mod namespace;
 mod node;
 mod patch;
 pub(crate) mod pod;
 mod priority;
+mod quota;
 pub(crate) mod rbac;
 mod resource;
 mod scale;
@@ -33,12 +35,14 @@ use time::{Duration, OffsetDateTime};
 
 pub(crate) use disruption::protects;
 pub use error::{ApiError, Cause};
+pub(crate) use pod::totals;
+pub(crate) use quota::describe as describe_usage;
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
     CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
-    NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES, Resource, Review, SECRETS,
-    SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
+    LIMIT_RANGES, NAMESPACES, NODES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES, Resource,
+    Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
 pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;
@@ -155,6 +159,8 @@ pub struct Registry {
     namespaces: RwLock<()>,
     /// Held while a Service is written, so that no two of them get the same address or port.
     services: Mutex<()>,
+    /// Held while an object is compared with the quotas of its namespace.
+    quotas: Mutex<()>,
 }
 
 impl Registry {
@@ -164,6 +170,7 @@ impl Registry {
             store,
             namespaces: RwLock::new(()),
             services: Mutex::new(()),
+            quotas: Mutex::new(()),
         };
         let scope = Scope {
             resource: &NAMESPACES,
@@ -311,6 +318,18 @@ impl Registry {
             let (classes, _) = self.list(&classes, &Filter::default())?;
             priority::apply(&mut document, &classes)
                 .map_err(|error| ApiError::forbidden(&PODS, name(&document), &error))?;
+            let ranges = Scope {
+                resource: &LIMIT_RANGES,
+                namespace: scope.namespace.clone(),
+            };
+            let (ranges, _) = self.list(&ranges, &Filter::default())?;
+            if !ranges.is_empty() {
+                // What the Pod says itself takes precedence, including what follows from it.
+                (resource.set_defaults)(&mut document);
+                limits::apply(&mut document, &ranges);
+                limits::check(&document, &ranges)
+                    .map_err(|error| ApiError::forbidden(&PODS, name(&document), &error))?;
+            }
         }
 
         // Held until the object is stored, so that the namespace cannot disappear in between.
@@ -334,10 +353,16 @@ impl Registry {
             (resource.validate)(&document, &mut causes);
             let name = name(&document).to_owned();
             if !causes.is_empty() {
-                return Err(ApiError::invalid(resource, &name, causes));
+                // The message should be the same in every attempt of a controller.
+                let shown = if generated { &prefix } else { &name };
+                return Err(ApiError::invalid(resource, shown, causes));
             }
             self.check_namespace(scope, &name)?;
             guard(&document, None)?;
+            let quotas = self.lock_quotas(scope)?;
+            if quotas.is_some() {
+                self.check_quotas(scope, &document, None)?;
+            }
             match self.store.create(&scope.key(&name), document.clone()) {
                 Ok(object) => {
                     return Ok(Written {
@@ -708,6 +733,13 @@ impl Registry {
                 });
             }
             guard(&new, Some(&old))?;
+            // Other objects cannot need more later.
+            let is_service = resource.kind == SERVICES.kind && part == Part::Main;
+            let quotas = is_service.then(|| self.lock_quotas(scope)).transpose()?;
+            let quotas = quotas.flatten();
+            if quotas.is_some() {
+                self.check_quotas(scope, &new, Some(&old))?;
+            }
 
             remove_metadata(&mut new, "resourceVersion");
             // Removing the last finalizer completes a deletion.
@@ -773,6 +805,21 @@ impl Registry {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Quotas only work if nothing is created between the check and the creation. `None` if the
+    /// namespace has no quotas.
+    fn lock_quotas(&self, scope: &Scope) -> Result<Option<MutexGuard<'_, ()>>, ApiError> {
+        if !scope.resource.namespaced || scope.resource.kind == EVENTS.kind {
+            return Ok(None);
+        }
+        let guard = self.quotas.lock().unwrap_or_else(PoisonError::into_inner);
+        let quotas = Scope {
+            resource: &RESOURCE_QUOTAS,
+            namespace: scope.namespace.clone(),
+        };
+        let (quotas, _) = self.list(&quotas, &Filter::default())?;
+        Ok((!quotas.is_empty()).then_some(guard))
     }
 
     fn lock_services(&self, resource: &Resource) -> Option<MutexGuard<'_, ()>> {

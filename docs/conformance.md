@@ -5,21 +5,23 @@ tests of areas that Konex already covers are listed. The other areas follow with
 
 | Area | Date | Passed |
 | --- | --- | --- |
-| Workloads (`sig-apps`), without StatefulSets | 2026-12-29 | 41 of 42 |
+| Workloads (`sig-apps`), without StatefulSets | 2026-12-29 | 42 of 42 |
 | Nodes and Pods (`sig-node`) | 2026-12-29 | 80 of 101 |
 | Authentication (`sig-auth`) | 2026-12-29 | 8 of 27 |
 | Volumes and storage (`sig-storage`) | 2026-12-29 | 81 of 90 |
-| Scheduling, events, and architecture | 2026-12-29 | 2 of 7 |
+| Quotas (part of `sig-api-machinery`) | 2026-12-29 | 12 of 12 |
+| Scheduling (`sig-scheduling`) | 2026-12-29 | 2 of 2 |
+| Events and architecture | 2026-12-29 | 2 of 5 |
 | Proxy to Pods and Services, status of Services (part of `sig-network`) | 2026-12-29 | 4 of 4 |
 
-Tests that must run alone (`Serial`, `Disruptive`) are not included. The areas `sig-api-machinery`,
-`sig-cli`, and the rest of `sig-network` have not been examined yet.
+Tests that must run alone (`Serial`, `Disruptive`) are not included. The area
+`sig-cli` and the rest of `sig-api-machinery` and `sig-network` have not been examined yet.
 
 ## Known gaps
 
 All failures come from features that do not exist yet:
 
-- API objects: ResourceQuota, LimitRange, RuntimeClass, PodTemplates, `events.k8s.io`, certificate
+- API objects: RuntimeClass, PodTemplates, `events.k8s.io`, certificate
   requests and trust bundles (`certificates.k8s.io`), and devices (`resource.k8s.io`).
 - Pods: ephemeral containers, changing resources in place, and images as volumes.
 - Networking (Phase 3): environment variables for Services, programs that find the API from inside of

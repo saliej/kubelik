@@ -359,10 +359,12 @@ fn discovery_lists_the_resources() {
             "configmaps",
             "endpoints",
             "events",
+            "limitranges",
             "namespaces",
             "nodes",
             "pods",
             "replicationcontrollers",
+            "resourcequotas",
             "secrets",
             "serviceaccounts",
             "services"

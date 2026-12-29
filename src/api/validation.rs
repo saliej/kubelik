@@ -239,11 +239,36 @@ pub(crate) fn quantity(value: &Value) -> Option<f64> {
     number.is_finite().then_some(number * factor)
 }
 
+/// Write an amount of a resource in the usual form, such as `100m` or `1Gi`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub(super) fn quantity_text(resource: &str, amount: f64) -> String {
+    let whole = amount.round();
+    if (amount - whole).abs() > 1e-6 {
+        // Like upstream, never less than the real amount.
+        return format!("{}m", (amount * 1000.0 - 1e-3).ceil() as i64);
+    }
+    let whole = whole as i64;
+    let is_size = ["memory", "storage", "hugepages"]
+        .iter()
+        .any(|kind| resource.contains(kind))
+        && !resource.starts_with("count/");
+    let units = [("Ti", 40), ("Gi", 30), ("Mi", 20), ("Ki", 10)];
+    units
+        .iter()
+        .find(|(_, bits)| is_size && whole > 0 && whole % (1 << bits) == 0)
+        .map_or_else(
+            || whole.to_string(),
+            |(unit, bits)| format!("{}{unit}", whole >> bits),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{check_sub_path, is_dns_label, is_dns_subdomain, is_qualified_name, quantity};
+    use super::{
+        check_sub_path, is_dns_label, is_dns_subdomain, is_qualified_name, quantity, quantity_text,
+    };
 
     #[test]
     fn names_follow_the_dns_rules() {
@@ -291,6 +316,22 @@ mod tests {
             (json!("Gi"), None),
         ] {
             assert_eq!(quantity(&value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn amounts_are_written_with_units() {
+        for (resource, amount, expected) in [
+            ("cpu", 1.0, "1"),
+            ("cpu", 0.1 + 0.2, "300m"),
+            ("limits.cpu", 1.5, "1500m"),
+            ("requests.memory", 1_073_741_824.0, "1Gi"),
+            ("memory", 1536.0 * 1024.0, "1536Ki"),
+            ("memory", 1000.0, "1000"),
+            ("memory", 0.0, "0"),
+            ("pods", 1024.0, "1024"),
+        ] {
+            assert_eq!(quantity_text(resource, amount), expected);
         }
     }
 

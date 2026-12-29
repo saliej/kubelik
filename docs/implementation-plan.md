@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 89 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 37 API, 53 controller,
+- 90 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 39 API, 54 controller,
   and 21 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -37,6 +37,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Graceful shutdown of the node (ADR 0023).
 - ReplicationControllers, the `scale` subresource, and PodDisruptionBudgets with evictions
   (ADR 0024).
+- ResourceQuotas and LimitRanges (ADR 0025).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, connections to Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
@@ -208,7 +209,8 @@ Units, in this order:
     deleting collections, the `scale` subresource, ReplicationControllers, PodDisruptionBudgets and
     evictions (ADR 0024), limits per index and success policies of Jobs, and the `proxy`
     subresource (ADR 0015).
-12. Open: ResourceQuota and LimitRange, RuntimeClass, PodTemplates, `events.k8s.io`, ephemeral
+12. Done: ResourceQuotas and LimitRanges (ADR 0025).
+13. Open: RuntimeClass, PodTemplates, `events.k8s.io`, ephemeral
     containers, dry run, and Protobuf in request bodies.
 
 Scope:
