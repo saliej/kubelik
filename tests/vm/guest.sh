@@ -664,6 +664,32 @@ MANIFEST
     return 1
 }
 
+# policies_work: isolate the test pod except from itself, and then allow all clients of its namespace.
+policies_work() {
+    local request='wget -T 2 -O - http://page.default.svc.cluster.local:8090'
+    admin apply -f - <<'MANIFEST' &&
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: page
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+MANIFEST
+        pod_succeeds stranger "! $request" &&
+        admin exec web -- sh -c "$request" >/dev/null &&
+        admin patch networkpolicy page --type merge \
+            --patch '{"spec": {"ingress": [{"from": [{"podSelector": {}}]}]}}' &&
+        pod_succeeds friend "$request" &&
+        admin delete networkpolicy page
+}
+
 # addons_can_be_disabled CONFIG COMMAND...: disable all add-ons with a new configuration file, and
 # restart the server with the command.
 addons_can_be_disabled() {
@@ -986,6 +1012,7 @@ check "Services list their Pods" services_work
 check "Services lead to their Pods" services_lead_to_pods
 check "Pods find Services by name" names_resolve
 check "Ingresses lead to Services" ingress_works 80
+check "NetworkPolicies protect Pods" policies_work
 check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
 check "containers for debugging work" debugging_works
@@ -1073,6 +1100,7 @@ check "probes work in rootless pods" probes_work
 check "Services lead to rootless pods" services_lead_to_pods
 check "rootless Pods find Services by name" names_resolve
 check "Ingresses lead to Services of rootless pods" ingress_works 10080
+check "NetworkPolicies protect rootless Pods" policies_work
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
 check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service

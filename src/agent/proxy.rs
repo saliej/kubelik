@@ -23,12 +23,12 @@ use tracing::{info, warn};
 use super::containerd::{POD_NETWORK, Runtime};
 use super::namespace::Port;
 use super::netlink::{Flow, add_loopback_address, forget_flows};
-use super::{Error, RETRY, Settings, blocking, node};
+use super::{Error, RETRY, Settings, blocking, node, policy};
 use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::service::{API_ADDRESS, NETWORK as SERVICE_NETWORK, NETWORK_PREFIX};
 use crate::api::{
-    ApiError, ENDPOINT_SLICES, FieldValidation, Filter, PODS, Part, PatchType, Registry, Resource,
-    SERVICES, Scope,
+    ApiError, ENDPOINT_SLICES, FieldValidation, Filter, NAMESPACES, NETWORK_POLICIES, PODS, Part,
+    PatchType, Registry, Resource, SERVICES, Scope,
 };
 use crate::controllers::{EventKind, changed_since, host_ports, record};
 use crate::files;
@@ -129,7 +129,7 @@ fn is_service_address(address: Ipv4Addr) -> bool {
     u32::from(address) >> (32 - NETWORK_PREFIX) == SERVICE_NETWORK >> (32 - NETWORK_PREFIX)
 }
 
-fn is_pod_address(address: Ipv4Addr) -> bool {
+pub(super) fn is_pod_address(address: Ipv4Addr) -> bool {
     POD_NETWORK
         .strip_suffix("0/24")
         .is_some_and(|prefix| address.to_string().starts_with(prefix))
@@ -232,8 +232,15 @@ fn endpoints(service: &Value, port: &Value, slices: &[&Value]) -> BTreeSet<Socke
     if ready.is_empty() { stopping } else { ready }
 }
 
-/// Translate Services to rules. `balanced` has the UIDs of those with a load balancer on this node.
-fn rules(services: &[Value], slices: &[Value], balanced: &HashSet<String>, view: &View) -> Rules {
+/// Translate Services to rules. `balanced` has the UIDs of those with a load balancer on this node, and
+/// `policies` the rules for connections of Pods.
+fn rules(
+    services: &[Value],
+    slices: &[Value],
+    balanced: &HashSet<String>,
+    policies: &str,
+    view: &View,
+) -> Rules {
     let mut by_service: HashMap<&str, Vec<&Value>> = HashMap::new();
     for slice in slices.iter().filter(|slice| !is_deleting(slice)) {
         let service = text(slice, &["metadata", "labels", SERVICE_LABEL]);
@@ -386,7 +393,7 @@ fn rules(services: &[Value], slices: &[Value], balanced: &HashSet<String>, view:
     ]
     .concat();
     Rules {
-        table: table(&sets, &chains, view),
+        table: table(&(sets + policies), &chains, view),
         localhost: !view.rootless,
         datagrams: datagrams.into_iter().collect(),
         datagram_ports: datagram_ports.into_iter().collect(),
@@ -394,7 +401,7 @@ fn rules(services: &[Value], slices: &[Value], balanced: &HashSet<String>, view:
 }
 
 /// Check a range of addresses, and write it in the usual form.
-fn network(range: &str) -> Option<String> {
+pub(super) fn network(range: &str) -> Option<String> {
     let (address, prefix) = range.trim().split_once('/')?;
     let address: Ipv4Addr = address.parse().ok()?;
     let prefix: u8 = prefix.parse().ok().filter(|prefix| *prefix <= 32)?;
@@ -402,7 +409,7 @@ fn network(range: &str) -> Option<String> {
 }
 
 /// Declare a set or a map. An empty list of elements would be a syntax error.
-fn set(name: &str, kind: &str, elements: impl Iterator<Item = String>) -> String {
+pub(super) fn set(name: &str, kind: &str, elements: impl Iterator<Item = String>) -> String {
     let elements: Vec<_> = elements.collect();
     let mut result = format!("    {name} {{\n        type {kind}\n");
     if !elements.is_empty() {
@@ -476,6 +483,8 @@ struct Snapshot {
     slices: Vec<Value>,
     /// Ports that Pods use at the address of the host.
     pod_ports: HashSet<PortKey>,
+    /// Empty without NetworkPolicies.
+    connections: policy::Objects,
 }
 
 impl Snapshot {
@@ -489,6 +498,7 @@ impl Snapshot {
             Ok::<_, ApiError>(registry.list(&scope, &filter)?.0)
         };
         let pods = list(&PODS, &format!("spec.nodeName={node_name}"))?;
+        let policies = list(&NETWORK_POLICIES, "")?;
         let is_finished =
             |pod: &&Value| ["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"]));
         let pod_ports = pods
@@ -512,6 +522,15 @@ impl Snapshot {
             services,
             slices: list(&ENDPOINT_SLICES, "")?,
             pod_ports,
+            connections: if policies.is_empty() {
+                policy::Objects::default()
+            } else {
+                policy::Objects {
+                    policies,
+                    pods,
+                    namespaces: list(&NAMESPACES, "")?,
+                }
+            },
         })
     }
 }
@@ -567,6 +586,8 @@ pub(super) struct Proxy {
     problems: HashMap<String, String>,
     /// Whether the status of all Services was compared with the ports of this node.
     is_reported: bool,
+    /// Whether changes of Pods matter.
+    has_policies: bool,
 }
 
 impl Proxy {
@@ -599,6 +620,7 @@ impl Proxy {
             opened: None,
             problems: HashMap::new(),
             is_reported: false,
+            has_policies: false,
         }
     }
 
@@ -610,7 +632,10 @@ impl Proxy {
             let mut position = *revisions.borrow_and_update();
             let mut wake = Instant::now() + REFRESH;
             match self.update().await {
-                Ok(()) => last_error.clear(),
+                Ok(()) => {
+                    last_error.clear();
+                    self.runtime.protected.send_replace(position);
+                }
                 Err(error) => {
                     let error = error.to_string();
                     if error != last_error {
@@ -627,11 +652,18 @@ impl Proxy {
                             return;
                         }
                         let registry = self.registry.clone();
-                        let resources = [&SERVICES, &ENDPOINT_SLICES];
-                        let check = move || changed_since(&registry, &resources, position);
+                        let resources = [
+                            &NETWORK_POLICIES, &SERVICES, &ENDPOINT_SLICES, &NAMESPACES, &PODS,
+                        ];
+                        let count = if self.has_policies { 5 } else { 3 };
+                        let check =
+                            move || changed_since(&registry, &resources[..count], position);
                         match tokio::task::spawn_blocking(check).await {
                             Ok(Ok((is_relevant, current))) => {
                                 position = current;
+                                if !is_relevant && last_error.is_empty() {
+                                    self.runtime.protected.send_replace(position);
+                                }
                                 is_relevant
                             }
                             // The history was compacted.
@@ -661,6 +693,7 @@ impl Proxy {
     pub(super) async fn update(&mut self) -> Result<(), Error> {
         let (registry, name) = (self.registry.clone(), self.node_name.clone());
         let snapshot = blocking(move || Snapshot::load(&registry, &name)).await?;
+        self.has_policies = !snapshot.connections.policies.is_empty();
         let mut problems = self.find_conflicts(&snapshot);
         // Rules come first, because the port of the API must not depend on ports of the host.
         self.apply(&snapshot, &problems).await?;
@@ -741,7 +774,13 @@ impl Proxy {
             .filter(|service| self.is_wanted(service) && !problems.contains_key(uid(service)))
             .map(|service| uid(service).to_owned())
             .collect();
-        let rules = rules(&snapshot.services, &snapshot.slices, &balanced, &self.view);
+        let rules = rules(
+            &snapshot.services,
+            &snapshot.slices,
+            &balanced,
+            &policy::rules(&snapshot.connections),
+            &self.view,
+        );
         if self.applied.as_ref() == Some(&rules) {
             return Ok(());
         }
@@ -972,6 +1011,41 @@ pub(super) fn read(file: &Path) -> io::Result<Rules> {
     Ok(serde_json::from_slice(&fs::read(file)?)?)
 }
 
+/// Ask nft whether it understands a table. Skipped if the payload is not part of the build.
+#[cfg(test)]
+fn check(table: &str) {
+    let Some(payload) = crate::agent::payload::embedded() else {
+        return;
+    };
+    // The other programs would only take time.
+    let directory = tempfile::tempdir().expect("create temp directory");
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(payload.archive));
+    let mut entries = archive
+        .entries()
+        .expect("read")
+        .map(|entry| entry.expect("entry"));
+    let is_nft = |entry: &tar::Entry<_>| entry.path().is_ok_and(|path| path.ends_with("nft"));
+    let mut nft = entries.find(is_nft).expect("nft");
+    nft.unpack(directory.path().join("nft")).expect("unpack");
+    let file = directory.path().join("rules.nft");
+    fs::write(&file, table).expect("write");
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net"])
+        .arg(directory.path().join("nft"))
+        .args(["--check", "--file"])
+        .arg(&file)
+        .output()
+        .expect("run nft");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{message}\n{}", table);
+}
+
+/// Like [`check`], for the parts that the rules for connections consist of.
+#[cfg(test)]
+pub(super) fn check_table(parts: &str) {
+    check(&format!("table ip konex {{\n{parts}}}\n"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,34 +1079,6 @@ mod tests {
 
     fn address(text: &str) -> SocketAddrV4 {
         text.parse().expect("address")
-    }
-
-    /// Ask nft whether it understands a table. Skipped if the payload is not part of the build.
-    fn check(rules: &Rules) {
-        let Some(payload) = crate::agent::payload::embedded() else {
-            return;
-        };
-        // The other programs would only take time.
-        let directory = tempfile::tempdir().expect("create temp directory");
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(payload.archive));
-        let mut entries = archive
-            .entries()
-            .expect("read")
-            .map(|entry| entry.expect("entry"));
-        let is_nft = |entry: &tar::Entry<_>| entry.path().is_ok_and(|path| path.ends_with("nft"));
-        let mut nft = entries.find(is_nft).expect("nft");
-        nft.unpack(directory.path().join("nft")).expect("unpack");
-        let file = directory.path().join("rules.nft");
-        fs::write(&file, &rules.table).expect("write");
-        let output = Command::new("unshare")
-            .args(["--user", "--map-root-user", "--net"])
-            .arg(directory.path().join("nft"))
-            .args(["--check", "--file"])
-            .arg(&file)
-            .output()
-            .expect("run nft");
-        let message = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{message}\n{}", rules.table);
     }
 
     #[test]
@@ -1077,7 +1123,7 @@ mod tests {
             ),
         ];
         let balanced = HashSet::from(["web".to_owned()]);
-        let rules = rules(&[web, dns, empty], &slices, &balanced, &VIEW);
+        let rules = rules(&[web, dns, empty], &slices, &balanced, "", &VIEW);
         for part in [
             "10.43.1.1 . tcp . 80 : goto service_0",
             "192.0.2.1 . tcp . 80 : goto service_0",
@@ -1094,7 +1140,7 @@ mod tests {
         }
         assert!(!rules.table.contains("10.43.1.2"));
         assert!(rules.localhost);
-        check(&rules);
+        check(&rules.table);
 
         let flow = |target: &str, server: &str| Flow {
             target: address(target),
@@ -1118,10 +1164,10 @@ mod tests {
     fn a_cluster_without_services_has_valid_rules() {
         for rootless in [false, true] {
             let view = View { rootless, ..VIEW };
-            let rules = rules(&[], &[], &HashSet::new(), &view);
+            let rules = rules(&[], &[], &HashSet::new(), "", &view);
             assert_eq!(rules.table.contains("chain guard"), !rootless);
             assert_eq!(rules.table.contains("192.168.1.5"), rootless);
-            check(&rules);
+            check(&rules.table);
         }
     }
 
@@ -1137,11 +1183,11 @@ mod tests {
         let endpoints = json!([endpoint("10.42.0.5"), endpoint("10.42.0.5"), endpoint("x")]);
         let slices = [slice("a", &port, &endpoints), slice("b", &port, &endpoints)];
         let services = [service("a", spec.clone()), service("b", spec)];
-        let rules = rules(&services, &slices, &HashSet::new(), &VIEW);
+        let rules = rules(&services, &slices, &HashSet::new(), "", &VIEW);
         assert_eq!(rules.table.matches("192.0.2.1 . tcp").count(), 1);
         assert!(!rules.table.contains("127.0.0.1 . tcp"));
         assert!(rules.table.contains("mod 1 map"));
-        check(&rules);
+        check(&rules.table);
     }
 
     #[test]

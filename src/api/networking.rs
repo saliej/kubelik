@@ -1,11 +1,12 @@
-//! Ingresses, their classes, and the addresses of Services.
+//! Ingresses, their classes, NetworkPolicies, and the addresses of Services.
 
 use std::net::IpAddr;
 
 use serde_json::{Value, json};
 
-use super::document::{at, is_deleting, items, name, parse_timestamp, text};
+use super::document::{at, is_deleting, items, name, parse_timestamp, set_default, text};
 use super::error::Cause;
+use super::selector::matches_labels;
 use super::service::{NETWORK, NETWORK_PREFIX};
 use super::validation::{SUBDOMAIN_RULE, is_dns_label, is_dns_subdomain, one_of};
 
@@ -262,7 +263,7 @@ pub(super) fn set_class_defaults(class: &mut Value) {
     if let Some(parameters) = class["spec"].get_mut("parameters")
         && parameters.is_object()
     {
-        super::document::set_default(parameters, "scope", "Cluster");
+        set_default(parameters, "scope", "Cluster");
     }
 }
 
@@ -295,6 +296,164 @@ pub(super) fn apply_class(ingress: &mut Value, classes: &[Value]) {
     if let Some(class) = defaults.max_by_key(created) {
         ingress["spec"]["ingressClassName"] = name(class).into();
     }
+}
+
+pub(super) fn set_policy_defaults(policy: &mut Value) {
+    let spec = &mut policy["spec"];
+    if !spec.is_object() {
+        return;
+    }
+    for rules in ["ingress", "egress"] {
+        let rules = spec.get_mut(rules).and_then(Value::as_array_mut);
+        for rule in rules.into_iter().flatten() {
+            let ports = rule.get_mut("ports").and_then(Value::as_array_mut);
+            for port in ports.into_iter().flatten() {
+                set_default(port, "protocol", "TCP");
+            }
+        }
+    }
+    let mut kinds = vec!["Ingress"];
+    if !items(at(spec, &["egress"])).is_empty() {
+        kinds.push("Egress");
+    }
+    if items(at(spec, &["policyTypes"])).is_empty() {
+        spec["policyTypes"] = json!(kinds);
+    }
+}
+
+pub(super) fn validate_policy(policy: &Value, causes: &mut Vec<Cause>) {
+    let spec = at(policy, &["spec"]);
+    validate_selector(at(spec, &["podSelector"]), "spec.podSelector", causes);
+    for (rules, peers) in [("ingress", "from"), ("egress", "to")] {
+        for (index, rule) in items(at(spec, &[rules])).iter().enumerate() {
+            let field = format!("spec.{rules}[{index}]");
+            for (index, port) in items(at(rule, &["ports"])).iter().enumerate() {
+                validate_policy_port(port, &format!("{field}.ports[{index}]"), causes);
+            }
+            for (index, peer) in items(at(rule, &[peers])).iter().enumerate() {
+                validate_peer(peer, &format!("{field}.{peers}[{index}]"), causes);
+            }
+        }
+    }
+    let kinds = at(spec, &["policyTypes"]);
+    if items(kinds).len() > 2 {
+        let detail = "may not specify more than two policyTypes";
+        causes.push(Cause::invalid("spec.policyTypes", kinds, detail));
+        return;
+    }
+    for (index, kind) in items(kinds).iter().enumerate() {
+        let field = format!("spec.policyTypes[{index}]");
+        let kind = json!({"kind": kind});
+        one_of(&kind, &["kind"], &field, &["Egress", "Ingress"], causes);
+    }
+}
+
+fn validate_selector(selector: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let labels = at(selector, &["matchLabels"]);
+    super::validation::labels(labels, &format!("{field}.matchLabels"), causes);
+    if let Err(error) = matches_labels(selector, &Value::Null) {
+        causes.push(Cause::invalid(field, selector, &error));
+    }
+}
+
+fn validate_policy_port(port: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let protocols = ["SCTP", "TCP", "UDP"];
+    let protocol = format!("{field}.protocol");
+    one_of(port, &["protocol"], &protocol, &protocols, causes);
+    let (first, last) = (at(port, &["port"]), at(port, &["endPort"]));
+    let is_valid = |number: i64| (1..=65535).contains(&number);
+    let range = "must be between 1 and 65535, inclusive";
+    let mut refuse = |key: &str, value: &Value, detail: &str| {
+        causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
+    };
+    if let Some(number) = first.as_i64() {
+        if !is_valid(number) {
+            refuse("port", first, range);
+        }
+        if let Some(last_number) = last.as_i64() {
+            if last_number < number {
+                refuse("endPort", last, "must be greater than or equal to `port`");
+            }
+            if !is_valid(last_number) {
+                refuse("endPort", last, range);
+            }
+        }
+        return;
+    }
+    if !last.is_null() {
+        let detail = "may not be specified when `port` is not a number";
+        refuse("endPort", last, detail);
+    }
+    if first.as_str().is_some_and(|name| !is_port_name(name)) {
+        let detail = "must have at most 15 lower case letters, digits, and '-', with at least \
+                      one letter";
+        refuse("port", first, detail);
+    }
+}
+
+fn validate_peer(peer: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let block = at(peer, &["ipBlock"]);
+    let mut has_selector = false;
+    for key in ["podSelector", "namespaceSelector"] {
+        let selector = at(peer, &[key]);
+        if !selector.is_null() {
+            has_selector = true;
+            validate_selector(selector, &format!("{field}.{key}"), causes);
+        }
+    }
+    if block.is_null() {
+        if !has_selector {
+            causes.push(Cause::required(field, "must specify a peer"));
+        }
+        return;
+    }
+    if has_selector {
+        let detail = "may not specify both ipBlock and another peer";
+        causes.push(Cause::forbidden(field, detail));
+    }
+    let field = format!("{field}.ipBlock");
+    let detail = "must be a range of addresses, for example 10.9.8.0/24 or 2001:db8::/64";
+    let cidr = at(block, &["cidr"]);
+    let Some((network, prefix)) = cidr.as_str().and_then(parse_range) else {
+        let field = format!("{field}.cidr");
+        causes.push(match cidr.as_str() {
+            None | Some("") => Cause::required(field, ""),
+            _ => Cause::invalid(field, cidr, detail),
+        });
+        return;
+    };
+    for (index, except) in items(at(block, &["except"])).iter().enumerate() {
+        let field = format!("{field}.except[{index}]");
+        match except.as_str().and_then(parse_range) {
+            None => causes.push(Cause::invalid(field, except, detail)),
+            Some((address, length)) => {
+                let is_inside = length > prefix && mask(address, prefix) == mask(network, prefix);
+                if !is_inside {
+                    let detail = "must be a strict subset of `cidr`";
+                    causes.push(Cause::invalid(field, except, detail));
+                }
+            }
+        }
+    }
+}
+
+fn parse_range(range: &str) -> Option<(IpAddr, u32)> {
+    let (address, prefix) = range.split_once('/')?;
+    let address: IpAddr = address.parse().ok()?;
+    let limit = if address.is_ipv4() { 32 } else { 128 };
+    let prefix = prefix.parse().ok().filter(|prefix| *prefix <= limit)?;
+    Some((address, prefix))
+}
+
+/// Keep only the first bits of an address. The result also tells the two families apart.
+fn mask(address: IpAddr, prefix: u32) -> (bool, u128) {
+    let (bits, length) = match address {
+        IpAddr::V4(address) => (u128::from(u32::from(address)), 32),
+        IpAddr::V6(address) => (u128::from(address), 128),
+    };
+    // Shifting by all bits of the type is not possible.
+    let rest = length - prefix.min(length);
+    (address.is_ipv4(), bits.checked_shr(rest).unwrap_or(0))
 }
 
 /// The network of Services, which cannot be changed yet.
@@ -356,6 +515,70 @@ pub(super) fn validate_address_update(new: &Value, old: &Value, causes: &mut Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policies_are_checked() {
+        let policy = |spec: Value| json!({"spec": spec});
+        let rule = |peer: Value, port: Value| {
+            policy(json!({"ingress": [{"from": [peer], "ports": [port]}]}))
+        };
+        let selector = json!({"podSelector": {}});
+        let good = json!({"port": 80, "endPort": 90, "protocol": "TCP"});
+        let mut object = rule(selector.clone(), good.clone());
+        assert!(fields(validate_policy, &object).is_empty());
+        object["spec"]["egress"] = json!([{"ports": [{"port": 1}]}]);
+        set_policy_defaults(&mut object);
+        assert_eq!(object["spec"]["policyTypes"], json!(["Ingress", "Egress"]));
+        assert_eq!(object["spec"]["egress"][0]["ports"][0]["protocol"], "TCP");
+
+        let block =
+            |range: &str, except: Value| json!({"ipBlock": {"cidr": range, "except": except}});
+        let good_block = block("10.0.0.0/8", json!(["10.1.0.0/16"]));
+        assert!(fields(validate_policy, &rule(good_block, good.clone())).is_empty());
+        let both = json!({"podSelector": {}, "ipBlock": {"cidr": "10.0.0.0/8"}});
+        for (peer, port, field) in [
+            (json!({}), &good, "from[0]"),
+            (both, &good, "from[0]"),
+            (block("10.0.0.0", json!([])), &good, "from[0].ipBlock.cidr"),
+            (
+                block("10.0.0.0/33", json!([])),
+                &good,
+                "from[0].ipBlock.cidr",
+            ),
+            (
+                block("10.0.0.0/8", json!(["11.0.0.0/16"])),
+                &good,
+                "from[0].ipBlock.except[0]",
+            ),
+            (
+                block("10.0.0.0/8", json!(["10.0.0.0/8"])),
+                &good,
+                "from[0].ipBlock.except[0]",
+            ),
+            (selector.clone(), &json!({"port": 0}), "ports[0].port"),
+            (selector.clone(), &json!({"port": "a_b"}), "ports[0].port"),
+            (
+                selector.clone(),
+                &json!({"port": "a", "endPort": 1}),
+                "ports[0].endPort",
+            ),
+            (
+                selector.clone(),
+                &json!({"port": 9, "endPort": 8}),
+                "ports[0].endPort",
+            ),
+            (
+                selector.clone(),
+                &json!({"protocol": "ICMP"}),
+                "ports[0].protocol",
+            ),
+        ] {
+            let found = fields(validate_policy, &rule(peer, port.clone()));
+            assert_eq!(found, [format!("spec.ingress[0].{field}")]);
+        }
+        let types = policy(json!({"policyTypes": ["Other"]}));
+        assert_eq!(fields(validate_policy, &types), ["spec.policyTypes[0]"]);
+    }
 
     fn fields(validate: fn(&Value, &mut Vec<Cause>), object: &Value) -> Vec<String> {
         let mut causes = Vec::new();

@@ -9,6 +9,7 @@ pub mod namespace;
 mod netlink;
 mod node;
 pub mod payload;
+mod policy;
 mod probes;
 mod proxy;
 mod reset;
@@ -37,7 +38,7 @@ use crate::api::document::{self, at, text};
 use crate::api::{ApiError, CONFIG_MAPS, Filter, PODS, Registry, SECRETS, Scope};
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
-use crate::datastore::StoreError;
+use crate::datastore::{Revision, StoreError};
 pub use access::{Access, Session, Streams};
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
@@ -89,6 +90,8 @@ struct Node {
     capacity: Value,
     systemd: bool,
     namespace: Option<Namespace>,
+    /// See [`Runtime::protected`].
+    protected: watch::Receiver<Revision>,
 }
 
 impl Node {
@@ -107,6 +110,7 @@ impl Node {
             capacity: node::capacity(&settings.data_dir),
             systemd: runtime.uses_systemd(),
             namespace: runtime.namespace.clone(),
+            protected: runtime.protected.subscribe(),
         }
     }
 }

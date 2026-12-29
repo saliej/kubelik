@@ -198,6 +198,11 @@ pub fn table(
             ("Parameters", "string", 0),
             ("Age", "string", 0),
         ],
+        "NetworkPolicy" => &[
+            ("Name", "string", 0),
+            ("Pod-Selector", "string", 0),
+            ("Age", "string", 0),
+        ],
         "ServiceCIDR" => &[
             ("Name", "string", 0),
             ("CIDRs", "string", 0),
@@ -292,6 +297,15 @@ pub fn table(
                 "PodTemplate" => pod_template_cells(object),
                 "Ingress" => ingress_cells(object, age),
                 "IngressClass" => ingress_class_cells(object, age),
+                "NetworkPolicy" => {
+                    let selector = format_selector(at(object, &["spec", "podSelector"]));
+                    let selector = if selector.is_empty() {
+                        "<none>"
+                    } else {
+                        &selector
+                    };
+                    json!([name(object), selector, age])
+                }
                 "ServiceCIDR" => {
                     json!([name(object), join(at(object, &["spec", "cidrs"])), age])
                 }

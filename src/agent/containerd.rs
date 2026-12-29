@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 use super::cri::Client;
 use super::namespace::Namespace;
 use super::{Error, Settings, stopped};
+use crate::datastore::Revision;
 use crate::files;
 
 /// The image that holds the namespaces of a Pod, see `scripts/build-payload.sh`.
@@ -42,6 +43,8 @@ pub(super) struct Runtime {
     pub(super) namespace: Option<Namespace>,
     /// Tells the proxy that the namespaces are new and have no rules.
     pub(super) replaced: Arc<Notify>,
+    /// The latest change of the datastore that the rules for connections contain.
+    pub(super) protected: Arc<watch::Sender<Revision>>,
 }
 
 impl Runtime {
@@ -61,6 +64,7 @@ impl Runtime {
             state: settings.state_dir.clone(),
             namespace,
             replaced: Arc::default(),
+            protected: Arc::default(),
         };
         runtime.configure()?;
         if let Some(namespace) = &runtime.namespace {

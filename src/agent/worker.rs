@@ -23,8 +23,8 @@ use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::pod::containers;
 use crate::api::{
-    DeleteOptions, FieldValidation, Filter, PODS, Part, PatchType, RUNTIME_CLASSES, Registry,
-    SERVICES, Scope,
+    DeleteOptions, FieldValidation, Filter, NETWORK_POLICIES, PODS, Part, PatchType,
+    RUNTIME_CLASSES, Registry, SERVICES, Scope,
 };
 use crate::controllers::{EventKind, host_ports, record};
 use crate::files;
@@ -33,6 +33,8 @@ const COMPONENT: &str = "kubelet";
 const RETRY: StdDuration = StdDuration::from_secs(5);
 /// The delay after an error that somebody has to fix, for example a missing ConfigMap.
 const CONFIGURATION_RETRY: Duration = Duration::seconds(10);
+/// How long the rules for the connections of a Pod can take before the attempt starts again.
+const RULES_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// Hooks that run after the start have no limit upstream, but nothing should block forever.
 const HOOK_LIMIT: StdDuration = StdDuration::from_secs(3600);
 const CONFIGURATION_ERROR: &str = "CreateContainerConfigError";
@@ -101,6 +103,8 @@ pub(super) struct Worker {
     waiting: HashMap<String, (String, String)>,
     /// The probes of running containers, by container ID.
     monitors: HashMap<String, Monitor>,
+    /// The sandbox whose address the firewall knows.
+    protected: Option<String>,
     /// Containers whose hook for their end was already run.
     ending: Mutex<HashSet<String>>,
 }
@@ -141,6 +145,7 @@ impl Worker {
             node,
             identity,
             changes,
+            protected: None,
             sandboxes: Backoff::default(),
             restarts: HashMap::new(),
             pulls: HashMap::new(),
@@ -351,6 +356,11 @@ impl Worker {
                     self.changes.notify_one();
                 }
                 Step::Start(container) => {
+                    if !self.wait_for_rules(&pod, &observed).await? {
+                        let time = OffsetDateTime::now_utc() + Duration::seconds(1);
+                        wake = earliest(wake, Some(time));
+                        break;
+                    }
                     let time = self.start(&pod, container, &observed).await?;
                     wake = earliest(wake, time);
                 }
@@ -578,6 +588,37 @@ impl Worker {
             .await
             .map_err(|status| status.message().to_owned())?;
         Ok(())
+    }
+
+    /// Wait until the firewall knows the address of the Pod, so that NetworkPolicies protect it from
+    /// the start. Returns whether its containers can start.
+    async fn wait_for_rules(&mut self, pod: &Value, observed: &Observed) -> Result<bool, Error> {
+        let sandbox = observed.active().map(|sandbox| sandbox.id.clone());
+        if spec::uses_host_network(pod) || self.protected == sandbox {
+            return Ok(true);
+        }
+        let registry = self.node.registry.clone();
+        let has_policies = blocking(move || {
+            let scope = Scope {
+                resource: &NETWORK_POLICIES,
+                namespace: None,
+            };
+            Ok(!registry.list(&scope, &Filter::default())?.0.is_empty())
+        });
+        if has_policies.await? {
+            if self.address(pod, observed).await? != text(pod, &["status", "podIP"]) {
+                self.report(pod).await?;
+            }
+            let revision = self.node.registry.store().revision();
+            let mut protected = self.node.protected.clone();
+            let rules = protected.wait_for(|protected| *protected >= revision);
+            if !matches!(timeout(RULES_TIMEOUT, rules).await, Ok(Ok(_))) {
+                warn!("{}: the rules for its connections are missing", name(pod));
+                return Ok(false);
+            }
+        }
+        self.protected = sandbox;
+        Ok(true)
     }
 
     /// The name of the runtime that the Pod asks for. Empty for the default one.

@@ -10,7 +10,9 @@ use k8s_openapi::api::core::v1::{
     ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use k8s_openapi::api::networking::v1::{IPAddress, Ingress, IngressClass, ServiceCIDR};
+use k8s_openapi::api::networking::v1::{
+    IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR,
+};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
@@ -431,6 +433,20 @@ pub static INGRESS_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static NETWORK_POLICIES: Resource = Resource {
+    group: networking::GROUP,
+    kind: "NetworkPolicy",
+    plural: "networkpolicies",
+    singular: "networkpolicy",
+    short_names: &["netpol"],
+    has_status: false,
+    decode: decode::<NetworkPolicy>,
+    set_defaults: networking::set_policy_defaults,
+    validate: networking::validate_policy,
+    has_generation: true,
+    ..BASE
+};
+
 pub static SERVICE_CIDRS: Resource = Resource {
     group: networking::GROUP,
     kind: "ServiceCIDR",
@@ -551,7 +567,7 @@ pub static POD_DISRUPTION_BUDGETS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 33] = [
+pub static RESOURCES: [&Resource; 34] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -576,6 +592,7 @@ pub static RESOURCES: [&Resource; 33] = [
     &ENDPOINT_SLICES,
     &INGRESSES,
     &INGRESS_CLASSES,
+    &NETWORK_POLICIES,
     &SERVICE_CIDRS,
     &IP_ADDRESSES,
     &RUNTIME_CLASSES,
