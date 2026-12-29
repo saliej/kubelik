@@ -12,6 +12,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
 - 19 configuration resolution tests and 18 CLI tests; CI workflow (format, clippy, tests).
+- Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
+- systemd unit skeletons, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
 
 **Not yet implemented:** API server, datastore, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
@@ -72,16 +74,22 @@ konex/
 │   └── lib.rs
 ├── tests/
 │   ├── cli_config.rs           # compiled-binary CLI behavior
-│   └── config_resolution.rs    # resolution contract tests
+│   ├── config_resolution.rs    # resolution contract tests
+│   └── vm/                     # VM harness for release archives
+├── scripts/build-release.sh    # static release archives and checksums
+├── packaging/systemd/          # system and user unit skeletons
 ├── docs/
 │   ├── implementation-plan.md
 │   ├── configuration.md
+│   ├── releasing.md
+│   ├── systemd.md
 │   └── decisions/
 │       ├── 0001-implement-in-rust.md
 │       ├── 0002-cli-name-knx.md
 │       ├── 0003-json-configuration.md
-│       └── 0004-kubernetes-api-baseline.md
-└── .github/workflows/ci.yml
+│       ├── 0004-kubernetes-api-baseline.md
+│       └── 0005-release-artifacts-and-signing.md
+└── .github/workflows/          # ci, release-build, vm
 ```
 
 Planned modules under `src/` as phases land: `api/`, `datastore/`, `scheduler/`,
@@ -121,8 +129,9 @@ Phase 1, when the real cost of the Rust-native API server and agent is known.
 
 - Done: Rust package, `knx` binary, JSON configuration with profiles/precedence/validation/source
   tracking, test suites, CI workflow, configuration reference, ADRs, example config.
-- Remaining: Linux VM harness (rootless and rootful), Kubernetes API/`k8s-openapi` baseline ADR,
-  packaging and signed-release spike, systemd unit skeleton.
+- Done: Kubernetes API baseline (ADR 0004), reproducible static release builds and signing approach
+  (ADR 0005), systemd unit skeletons, and an amd64 VM harness covering rootful and rootless use.
+- Remaining: a first run of the CI workflows on GitHub, which needs a remote repository.
 
 **Exit criteria:** CI runs format/clippy/tests; VM harness boots; API baseline is pinned; a static
 release binary reports its version from a clean VM.
@@ -349,7 +358,7 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Write the Kubernetes API baseline / `k8s-openapi` pin ADR (Phase 1 start).
-2. Stand up the VM harness and add install/uninstall/systemd skeletons.
+1. Push to a remote repository and confirm that all CI workflows pass.
+2. Add install and uninstall scripts and cover them in the VM harness (Phase 1).
 3. Build the Phase 1 vertical slice: CA/cert/kubeconfig bootstrap, SQLite resource store, API server
    subset, agent with CRI, `knx server`, and `knx agent`.
