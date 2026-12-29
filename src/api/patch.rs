@@ -21,6 +21,10 @@ pub(super) fn apply(target: &mut Value, kind: PatchType, patch: &Value) -> Resul
         PatchType::Json => {
             json(target, patch).map_err(|error| ApiError::new(422, "Invalid", error))?;
         }
+        PatchType::Apply { .. } => {
+            let message = "server-side apply is not supported for this type or subresource";
+            return Err(ApiError::new(415, "UnsupportedMediaType", message));
+        }
         PatchType::Strategic => strategic(target, patch)
             .map_err(|error| ApiError::bad_request(format!("invalid patch: {error}")))?,
     }

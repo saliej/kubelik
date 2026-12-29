@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Describe the Protobuf form of the Kubernetes types for the API server.
+"""Describe the Protobuf form of the Kubernetes types, and how to merge them, for the API server.
 
 Usage: python3 -I scripts/build-protobuf-schema.py API_DIR APIMACHINERY_DIR > proto/kubernetes.txt
 
 The arguments are the unpacked Go modules k8s.io/api and k8s.io/apimachinery. The tags of the Go
 types contain everything that the conversion to JSON needs. The .proto files do not say which fields
-are pointers, and therefore not whether a zero has a meaning.
+are pointers, and therefore not whether a zero has a meaning. Markers in the comments say how
+several users can manage parts of a field.
 """
 
 import pathlib
@@ -56,7 +57,9 @@ SPECIAL = {
 IMPORT = re.compile(r'^\s*(?:import\s+)?(\w+)?\s*"([^"]+)"$', re.M)
 STRUCT = re.compile(r"^type (\w+) struct \{\n(.*?)^\}", re.M | re.S)
 ALIAS = re.compile(r"^(?:type |\t)(\w+)\s+((?:\[\]|map\[[\w.]+\])?[\w.]+)$", re.M)
-FIELD = re.compile(r'^\t(?:\w+\s+)?(\S+)\s+`json:"([^"]*)"[^`]*protobuf:"([^"]*)"[^`]*`', re.M)
+FIELD = re.compile(r'^\t(?:\w+\s+)?(\S+)\s+`(json:"[^"]*"[^`]*protobuf:"[^`]*)`', re.M)
+TAG = re.compile(r'(\w+):"([^"]*)"')
+MARKER = re.compile(r"//\s*\+(\w+)=(.*)")
 COMMENT = re.compile(r"^\s*//.*\n|\s+//[^`\n]*$", re.M)
 
 
@@ -68,6 +71,26 @@ def package_of(path):
     return parts[-2] if parts[-1] == "v1" else parts[-1]
 
 
+def markers_of(package, source):
+    """The markers of all types and fields, which are in the comments before them."""
+    found, pending, current = {}, {}, None
+    for line in source.splitlines():
+        text = line.strip()
+        if text.startswith("//"):
+            if marker := MARKER.match(text):
+                pending.setdefault(marker[1], []).append(marker[2].strip())
+            continue
+        if start := re.match(r"type (\w+) struct \{", line):
+            current = f"{package}.{start[1]}"
+            found[current] = pending
+        elif field := re.search(r'`json:"([^",]*)', line):
+            found[current, field[1]] = pending
+        elif not text:
+            continue
+        pending = {}
+    return found
+
+
 def main():
     api, machinery = map(pathlib.Path, sys.argv[1:])
     files = {}
@@ -76,9 +99,11 @@ def main():
         # Only packages with several versions need the version in their name.
         files[name + version] = api / name / (version or "v1") / "types.go"
     files["meta"] = machinery / "pkg/apis/meta/v1/types.go"
-    structs, aliases = {}, {}
+    structs, aliases, markers = {}, {}, {}
     for package, path in files.items():
-        source = COMMENT.sub("", path.read_text())
+        source = path.read_text()
+        markers |= markers_of(package, source)
+        source = COMMENT.sub("", source)
         imports = {}
         for alias, target in IMPORT.findall(source):
             imports[alias or target.split("/")[-1]] = package_of(target)
@@ -116,15 +141,36 @@ def main():
         # Protobuf has no lists in maps, so that these are messages.
         return ("items" if inner == "list" else inner), kind
 
+    def merging(name, json_name, tags, container, kind):
+        """How to merge a field, if it is not the usual way for its container."""
+        own = markers.get((name, json_name), {})
+        if container == "list":
+            merges = "merge" in tags.get("patchStrategy", "").split(",")
+            key = tags.get("patchMergeKey")
+            default = "atomic" if not merges else "map" if key else "set"
+            how = own.get("listType", [default])[0]
+            if how != "map":
+                return "set" if how == "set" else None
+            keys = []
+            for key in own.get("listMapKey", [key]):
+                # Objects without a value for the key have the default one.
+                defaults = markers.get((kind, key), {}).get("default", [])
+                keys.append("=".join([key, *(value.strip('"') for value in defaults)]))
+            return "by=" + ",".join(keys)
+        whole = own if container == "map" else own | markers.get(kind, {})
+        types = whole.get("structType", []) + whole.get("mapType", [])
+        return "atomic" if "atomic" in types else None
+
     wanted = sorted(name for name, (fields, _) in structs.items() if is_root(name, fields))
     lines, seen = {}, set(wanted)
     while wanted:
         name = wanted.pop()
         fields, qualify = structs[name]
         parts = []
-        for go_type, json, protobuf in fields:
-            json_name, _, options = json.partition(",")
-            number = protobuf.split(",")[1]
+        for go_type, tags in fields:
+            tags = dict(TAG.findall(tags))
+            json_name, _, options = tags["json"].partition(",")
+            number = tags["protobuf"].split(",")[1]
             inline = not json_name
             try:
                 container, kind = resolve(go_type.lstrip("*"), qualify)
@@ -140,8 +186,9 @@ def main():
                 flag = "omitempty"
             else:
                 flag = "always"
-            assert container != "items", (name, json)
-            parts.append(":".join([number, json_name, flag, container, kind]))
+            assert container != "items", (name, json_name)
+            merge = merging(name, json_name, tags, container, kind)
+            parts.append(":".join([number, json_name, flag, container, kind] + [merge] * bool(merge)))
             if "." in kind and kind not in seen:
                 seen.add(kind)
                 wanted.append(kind)
@@ -150,7 +197,7 @@ def main():
 
 
 def is_root(name, fields):
-    is_object = any(json.startswith("metadata") for _, json, _ in fields)
+    is_object = any(tags.startswith('json:"metadata') for _, tags in fields)
     return name == "meta.DeleteOptions" or (is_object and not name.endswith("List"))
 
 

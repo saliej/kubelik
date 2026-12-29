@@ -1,9 +1,6 @@
 //! Converts bodies in Protobuf to JSON. kubectl uses this format for objects that it builds itself,
 //! and many other clients use it for everything.
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Map, Value, json};
@@ -11,6 +8,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::api::document::precise_timestamp;
+use crate::api::schema::{self, Container, Presence};
 use crate::api::{ApiError, Resource};
 
 pub(super) const MEDIA_TYPE: &str = "application/vnd.kubernetes.protobuf";
@@ -18,70 +16,6 @@ pub(super) const MEDIA_TYPE: &str = "application/vnd.kubernetes.protobuf";
 const MAGIC: &[u8] = b"k8s\0";
 /// How deep messages can contain each other.
 const MAX_DEPTH: usize = 64;
-
-/// The fields of all messages by name. `proto/README.md` describes the format of the file.
-static SCHEMA: LazyLock<HashMap<&str, Vec<Field>>> = LazyLock::new(|| {
-    let lines = include_str!("../../proto/kubernetes.txt").lines();
-    lines
-        .filter_map(|line| {
-            let mut words = line.split(' ');
-            Some((words.next()?, words.filter_map(Field::parse).collect()))
-        })
-        .collect()
-});
-
-struct Field {
-    number: u64,
-    name: &'static str,
-    presence: Presence,
-    container: Container,
-    kind: &'static str,
-}
-
-/// What a zero or an empty text means.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Presence {
-    Always,
-    /// Clients also send fields that have no value.
-    OmitEmpty,
-    Pointer,
-    /// The fields of the message belong to the message around it.
-    Inline,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Container {
-    One,
-    List,
-    Map,
-    /// A map whose values are lists.
-    MapOfLists,
-}
-
-impl Field {
-    fn parse(text: &'static str) -> Option<Self> {
-        let mut parts = text.split(':');
-        Some(Self {
-            number: parts.next()?.parse().ok()?,
-            name: parts.next()?,
-            presence: match parts.next()? {
-                "always" => Presence::Always,
-                "omitempty" => Presence::OmitEmpty,
-                "pointer" => Presence::Pointer,
-                "inline" => Presence::Inline,
-                _ => return None,
-            },
-            container: match parts.next()? {
-                "one" => Container::One,
-                "list" => Container::List,
-                "map" => Container::Map,
-                "mapitems" => Container::MapOfLists,
-                _ => return None,
-            },
-            kind: parts.next()?,
-        })
-    }
-}
 
 /// The value of a field on the wire.
 #[derive(Clone, Copy)]
@@ -194,18 +128,13 @@ fn message_name(api_version: &str, kind: &str) -> Result<String, String> {
         return Ok("meta.DeleteOptions".to_owned());
     }
     let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
-    let package = match group.split('.').next().unwrap_or_default() {
-        "" => "core",
-        package => package,
-    };
     let is_known = version == Resource::version(group);
     let name = match (api_version, kind) {
         // The only type of the older version that is still in use.
         ("autoscaling/v1", "Scale") => "autoscaling.Scale".to_owned(),
-        _ if version == "v1" => format!("{package}.{kind}"),
-        _ => format!("{package}{version}.{kind}"),
+        _ => schema::message_name(group, version, kind),
     };
-    if !(is_known || name == "autoscaling.Scale") || !SCHEMA.contains_key(name.as_str()) {
+    if !(is_known || name == "autoscaling.Scale") || schema::fields(&name).is_none() {
         return Err(format!("the type {kind:?} in {api_version:?} is unknown"));
     }
     Ok(name)
@@ -221,9 +150,8 @@ fn read(
     if depth > MAX_DEPTH {
         return Err("it is nested too deeply".to_owned());
     }
-    let fields = SCHEMA
-        .get(message)
-        .ok_or_else(|| format!("the message {message:?} is unknown"))?;
+    let fields =
+        schema::fields(message).ok_or_else(|| format!("the message {message:?} is unknown"))?;
     let mut reader = Reader(bytes);
     while let Some((number, wire)) = reader.next()? {
         let Some(field) = fields.iter().find(|field| field.number == number) else {
@@ -359,32 +287,6 @@ mod tests {
     fn body(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
         let meta = [bytes(1, api_version), bytes(2, kind)].concat();
         [MAGIC, &bytes(1, meta), &bytes(2, raw)].concat()
-    }
-
-    #[test]
-    fn all_types_in_the_schema_are_known() {
-        let scalars = [
-            "string",
-            "int",
-            "bool",
-            "bytes",
-            "quantity",
-            "intorstring",
-            "raw",
-            "duration",
-            "time",
-            "microtime",
-        ];
-        for line in include_str!("../../proto/kubernetes.txt").lines() {
-            let (name, fields) = line.split_once(' ').unwrap_or((line, ""));
-            assert_eq!(SCHEMA[name].len(), fields.split_whitespace().count());
-        }
-        for (name, fields) in SCHEMA.iter() {
-            for field in fields {
-                let is_known = scalars.contains(&field.kind) || SCHEMA.contains_key(field.kind);
-                assert!(is_known, "{name}.{}", field.name);
-            }
-        }
     }
 
     #[test]

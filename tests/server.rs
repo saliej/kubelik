@@ -616,7 +616,14 @@ fn unsupported_requests_are_refused_clearly() {
     let protobuf = "Content-Type: application/vnd.kubernetes.protobuf\r\n";
     for (method, path, headers, body, status) in [
         ("POST", PODS, protobuf, body.as_str(), 400),
-        ("PATCH", &path, apply, &body, 415),
+        ("PATCH", &path, apply, &body, 422),
+        (
+            "PATCH",
+            &format!("{path}?fieldManager=a"),
+            apply,
+            "a: b",
+            400,
+        ),
         ("POST", PODS, JSON, "{", 400),
         ("POST", PODS, JSON, &large, 413),
         ("POST", "/api/v1/pods", JSON, &body, 405),
@@ -1417,4 +1424,70 @@ fn log_messages_can_be_json() {
     assert_eq!(message["target"], "konex::server");
     let text = message["message"].as_str().expect("message");
     assert!(text.starts_with("issued certificates"), "{text}");
+}
+
+#[test]
+fn objects_can_be_applied() {
+    const APPLY: &str = "Content-Type: application/apply-patch+yaml\r\n";
+    const MERGE: &str = "Content-Type: application/merge-patch+json\r\n";
+    let setup = Setup::new();
+    let server = setup.start();
+    let path = "/api/v1/namespaces/default/configmaps/web";
+    let map = |value: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "web"},
+            "data": {"a": value},
+        })
+        .to_string()
+    };
+    let send = |parameters: &str, headers: &str, body: &str| {
+        let path = format!("{path}?{parameters}");
+        server.send(Some("admin"), "PATCH", &path, headers, body)
+    };
+    assert_eq!(send("fieldManager=one", APPLY, &map("1")).status, 201);
+    assert_eq!(send("fieldManager=one", APPLY, &map("2")).status, 200);
+    let conflict = send("fieldManager=two", APPLY, &map("3"));
+    assert_eq!(conflict.status, 409);
+    let field = &conflict.json()["details"]["causes"][0]["field"];
+    assert_eq!(field, ".data.a");
+    let forced = send("fieldManager=two&force=true", APPLY, &map("3")).json();
+    assert_eq!(forced["data"]["a"], "3");
+    let entry = &forced["metadata"]["managedFields"][0];
+    assert_eq!(entry["manager"], "two");
+    assert_eq!(entry["fieldsV1"], json!({"f:data": {"f:a": {}}}));
+    assert_eq!(send("force=true", MERGE, &map("4")).status, 422);
+    let long = format!("fieldManager={}", "a".repeat(129));
+    assert_eq!(send(&long, MERGE, &map("4")).status, 422);
+    // Without a name, the program counts.
+    let headers = format!("{MERGE}User-Agent: tool/1.0 (linux)\r\n");
+    let patched = send("", &headers, &map("4")).json();
+    assert_eq!(patched["metadata"]["managedFields"][0]["manager"], "tool");
+
+    // Permission to change objects is not enough to create them.
+    let roles = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    let rule = json!({"apiGroups": [""], "resources": ["configmaps"], "verbs": ["patch"]});
+    let role = json!({"metadata": {"name": "patch"}, "rules": [rule]});
+    server.create(&format!("{roles}/roles"), &role);
+    let binding = json!({
+        "metadata": {"name": "patch"},
+        "roleRef": {"kind": "Role", "name": "patch"},
+        "subjects": [{"kind": "User", "name": "jane"}],
+    });
+    server.create(&format!("{roles}/rolebindings"), &binding);
+    let jane = format!("{APPLY}Impersonate-User: jane\r\n");
+    let force = "fieldManager=jane&force=true";
+    assert_eq!(send(force, &jane, &map("5")).status, 200);
+    let other = path.replace("web", "other");
+    let body = map("5").replace("web", "other");
+    let path = format!("{other}?{force}");
+    let refused = server.send(Some("admin"), "PATCH", &path, &jane, &body);
+    assert_eq!(refused.status, 403);
+    assert!(
+        refused.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("cannot create")
+    );
 }

@@ -10,8 +10,10 @@ mod disruption;
 pub(crate) mod document;
 mod error;
 pub(crate) mod event;
+mod fields;
 mod lease;
 mod limits;
+mod managed;
 mod namespace;
 mod networking;
 mod node;
@@ -23,6 +25,7 @@ pub(crate) mod rbac;
 mod resource;
 mod runtime_class;
 mod scale;
+pub(crate) mod schema;
 mod selector;
 pub(crate) mod service;
 pub(crate) mod service_account;
@@ -68,6 +71,8 @@ use document::{
     random_suffix, remove_metadata, set_metadata, text, timestamp, unknown_fields,
 };
 
+use managed::Writer;
+
 const CLASSES: Scope = Scope {
     resource: &STORAGE_CLASSES,
     namespace: None,
@@ -112,6 +117,10 @@ pub enum PatchType {
     Json,
     Merge,
     Strategic,
+    /// The fields that a manager wants. Other managers keep theirs, unless `force` is set.
+    Apply {
+        force: bool,
+    },
 }
 
 /// Which part of an object a request changes.
@@ -122,6 +131,8 @@ pub enum Part {
     Status,
     /// The containers for debugging in a Pod.
     EphemeralContainers,
+    /// The number of replicas.
+    Scale,
 }
 
 /// A stored object and warnings for the client.
@@ -129,6 +140,15 @@ pub enum Part {
 pub struct Written {
     pub object: Value,
     pub warnings: Vec<String>,
+    /// The object did not exist before.
+    pub is_new: bool,
+}
+
+/// What a request makes of an object.
+enum Edit {
+    /// Contains who owns which field.
+    Applied(Value),
+    Other(Value),
 }
 
 /// Keeps an object until its dependents are gone.
@@ -173,6 +193,8 @@ const NO_GUARD: Guard = &|_, _| Ok(());
 pub struct Registry {
     store: Store,
     locks: Arc<Locks>,
+    /// Who makes the changes, for `managedFields`.
+    manager: Arc<str>,
 }
 
 #[derive(Default)]
@@ -192,6 +214,7 @@ impl Registry {
         let registry = Self {
             store,
             locks: Arc::default(),
+            manager: "konex".into(),
         };
         let scope = Scope {
             resource: &NAMESPACES,
@@ -242,6 +265,24 @@ impl Registry {
         Self {
             store: self.store.dry_run(),
             locks: self.locks.clone(),
+            manager: self.manager.clone(),
+        }
+    }
+
+    /// The same registry for the changes of somebody else.
+    pub fn for_manager(&self, manager: &str) -> Self {
+        Self {
+            store: self.store.clone(),
+            locks: self.locks.clone(),
+            manager: manager.into(),
+        }
+    }
+
+    fn writer<'a>(&'a self, resource: &'a Resource, part: Part) -> Writer<'a> {
+        Writer {
+            resource,
+            manager: &self.manager,
+            part,
         }
     }
 
@@ -323,11 +364,25 @@ impl Registry {
     pub(crate) fn create_if(
         &self,
         scope: &Scope,
-        mut document: Value,
+        document: Value,
+        validation: FieldValidation,
+        guard: Guard,
+    ) -> Result<Written, ApiError> {
+        self.create_edit(scope, Edit::Other(document), validation, guard)
+    }
+
+    fn create_edit(
+        &self,
+        scope: &Scope,
+        edit: Edit,
         validation: FieldValidation,
         guard: Guard,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
+        let (mut document, is_applied) = match edit {
+            Edit::Applied(document) => (document, true),
+            Edit::Other(document) => (document, false),
+        };
         set_identity(scope, &mut document)?;
         if !text(&document, &["metadata", "resourceVersion"]).is_empty() {
             return Err(ApiError::bad_request(
@@ -338,9 +393,18 @@ impl Registry {
 
         let prefix = text(&document, &["metadata", "generateName"]).to_owned();
         let generated = name(&document).is_empty() && !prefix.is_empty();
+        if !is_applied {
+            // What the server adds later belongs to nobody.
+            remove_metadata(&mut document, "managedFields");
+            let mut complete = document.clone();
+            (resource.set_defaults)(&mut complete);
+            let managed = self.writer(resource, Part::Main).after_creation(&complete);
+            if !managed.is_null() {
+                set_metadata(&mut document, "managedFields", managed);
+            }
+        }
         for key in [
             "resourceVersion",
-            "managedFields",
             "selfLink",
             "deletionTimestamp",
             "deletionGracePeriodSeconds",
@@ -440,6 +504,7 @@ impl Registry {
                     return Ok(Written {
                         object: to_document(object),
                         warnings,
+                        is_new: true,
                     });
                 }
                 Err(StoreError::AlreadyExists(_)) if generated && attempt < NAME_ATTEMPTS => {}
@@ -476,7 +541,7 @@ impl Registry {
         self.modify(scope, name, part, validation, guard, |_| {
             let mut new = document.clone();
             set_identity(scope, &mut new)?;
-            Ok(new)
+            Ok(Edit::Other(new))
         })
     }
 
@@ -501,12 +566,58 @@ impl Registry {
         validation: FieldValidation,
         guard: Guard,
     ) -> Result<Written, ApiError> {
+        if let PatchType::Apply { force } = patch_type {
+            return self.apply(scope, name, part, (patch, force), validation, guard);
+        }
         self.modify(scope, name, part, validation, guard, |old| {
             let mut new = old.clone();
             patch::apply(&mut new, patch_type, patch)?;
             set_identity(scope, &mut new)?;
-            Ok(new)
+            Ok(Edit::Other(new))
         })
+    }
+
+    /// Give an object the fields that a manager wants, and create it if it does not exist.
+    fn apply(
+        &self,
+        scope: &Scope,
+        name: &str,
+        part: Part,
+        (config, force): (&Value, bool),
+        validation: FieldValidation,
+        guard: Guard,
+    ) -> Result<Written, ApiError> {
+        let mut config = config.clone();
+        set_identity(scope, &mut config)?;
+        // The types have to be right before fields can be merged.
+        check_fields(scope.resource, &config, None, FieldValidation::Ignore)?;
+        let writer = self.writer(scope.resource, part);
+        loop {
+            let written = self.modify(scope, name, part, validation, guard, |old| {
+                let mut new = writer.apply(old, &config, force)?;
+                set_identity(scope, &mut new)?;
+                Ok(Edit::Applied(new))
+            });
+            let is_missing = matches!(&written, Err(error) if error.code == 404);
+            if !is_missing || part != Part::Main {
+                return written;
+            }
+            match document::name(&config) {
+                "" => set_metadata(&mut config, "name", name),
+                other if other == name => {}
+                other => return Err(wrong_name(name, other)),
+            }
+            if !text(&config, &["metadata", "uid"]).is_empty() {
+                let detail = "the object does not exist, but the request contains a UID";
+                return Err(ApiError::conflict(scope.resource, name, detail));
+            }
+            let new = writer.apply(&json!({}), &config, force)?;
+            match self.create_edit(scope, Edit::Applied(new), validation, guard) {
+                // Somebody else was faster.
+                Err(error) if error.reason == "AlreadyExists" => {}
+                result => return result,
+            }
+        }
     }
 
     /// Assign a Pod to a node.
@@ -760,7 +871,7 @@ impl Registry {
         part: Part,
         validation: FieldValidation,
         guard: Guard,
-        change: impl Fn(&Value) -> Result<Value, ApiError>,
+        change: impl Fn(&Value) -> Result<Edit, ApiError>,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
         let mut services = self.lock_services(resource);
@@ -768,7 +879,10 @@ impl Registry {
             let object = self.find(scope, name)?;
             let (key, revision) = (object.key.clone(), object.revision);
             let old = to_document(object);
-            let changed = change(&old)?;
+            let (changed, is_applied) = match change(&old)? {
+                Edit::Applied(document) => (document, true),
+                Edit::Other(document) => (document, false),
+            };
 
             let requested = text(&changed, &["metadata", "resourceVersion"]);
             if !requested.is_empty() && requested != revision.to_string() {
@@ -781,22 +895,31 @@ impl Registry {
             }
             let requested_name = document::name(&changed);
             if !requested_name.is_empty() && requested_name != name {
-                return Err(ApiError::bad_request(format!(
-                    "the name of the object ({requested_name}) does not match the name on the URL \
-                     ({name})"
-                )));
+                return Err(wrong_name(name, requested_name));
             }
             let warnings = check_fields(resource, &changed, Some(&old), validation)?;
 
+            let requested = at(&changed, &["metadata", "managedFields"]).clone();
             let mut new = combine(resource, part, &old, changed);
+            let managed = if is_applied {
+                requested
+            } else {
+                let writer = self.writer(resource, part);
+                writer.after_update(&old, &new, &requested)
+            };
+            if managed.is_null() {
+                remove_metadata(&mut new, "managedFields");
+            } else {
+                set_metadata(&mut new, "managedFields", managed);
+            }
             let mut causes = match part {
-                Part::Main => self.allocate(resource, &mut new, Some(&old))?,
+                Part::Main | Part::Scale => self.allocate(resource, &mut new, Some(&old))?,
                 Part::Status | Part::EphemeralContainers => Vec::new(),
             };
             validation::metadata(resource, &new, &mut causes);
             (resource.validate)(&new, &mut causes);
             match part {
-                Part::Main => (resource.validate_update)(&new, &old, &mut causes),
+                Part::Main | Part::Scale => (resource.validate_update)(&new, &old, &mut causes),
                 Part::Status => {}
                 Part::EphemeralContainers => {
                     pod::validate_ephemeral_update(&new, &old, &mut causes);
@@ -809,6 +932,7 @@ impl Registry {
                 return Ok(Written {
                     object: old,
                     warnings,
+                    is_new: false,
                 });
             }
             guard(&new, Some(&old))?;
@@ -850,6 +974,7 @@ impl Registry {
                     return Ok(Written {
                         object: to_document(object),
                         warnings,
+                        is_new: false,
                     });
                 }
                 Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
@@ -1033,6 +1158,12 @@ pub(crate) fn with_revision(mut document: Value, revision: Revision) -> Value {
     document
 }
 
+fn wrong_name(expected: &str, actual: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "the name of the object ({actual}) does not match the name on the URL ({expected})"
+    ))
+}
+
 /// Check that type and namespace fit the request, and fill them in.
 fn set_identity(scope: &Scope, document: &mut Value) -> Result<(), ApiError> {
     let resource = scope.resource;
@@ -1163,7 +1294,6 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
             value => set_metadata(&mut changed, key, value.clone()),
         }
     }
-    remove_metadata(&mut changed, "managedFields");
     remove_metadata(&mut changed, "selfLink");
     (resource.set_defaults)(&mut changed);
     if resource.has_generation && changed.get("spec") != old.get("spec") {

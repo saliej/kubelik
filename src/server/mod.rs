@@ -165,8 +165,9 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         let settings = agent_settings(config, node_name, meter.clone(), telemetry.clone());
         // They run in Pods.
         let addons = settings.is_some().then_some(config.addons);
+        let manager = |name| Arc::new(registry.for_manager(name));
         let controllers = tokio::spawn(controllers::run(
-            registry.clone(),
+            manager("kube-controller-manager"),
             controllers::Settings {
                 authority: authority.clone(),
                 api_port: config.api.port,
@@ -187,7 +188,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             .map(|settings| {
                 let tokens = authority.tokens.clone();
                 agent::run(
-                    registry.clone(),
+                    manager("kubelet"),
                     tokens,
                     settings,
                     sockets,

@@ -80,7 +80,7 @@ two-replica Deployment.
 - Verbs: `get`, `list`, `watch`, `create`, `update`, `patch`, and `delete`, where upstream
   supports them for the resource. Subresources support only the verbs their callers need.
 - Patch types: JSON merge patch and strategic merge patch. Server-side apply is refused with a
-  clear error until it is implemented.
+  clear error until it is implemented (ADR 0035).
 - Non-resource endpoints: `/api`, `/apis`, `/version`, `/livez`, `/readyz`, and the OpenAPI
   documents `kubectl apply` needs. The exact OpenAPI requirement is to be confirmed by
   recording requests from an unmodified `kubectl`.

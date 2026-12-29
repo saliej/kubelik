@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use super::document::{at, text};
 use super::selector::{format_selector, selector_of};
-use super::{ApiError, FieldValidation, Guard, Part, PatchType, Registry, Resource, Scope, patch};
+use super::{
+    ApiError, Edit, FieldValidation, Guard, Part, PatchType, Registry, Resource, Scope, patch,
+};
 
 /// How to change a scale.
 pub(crate) enum Change<'a> {
@@ -69,13 +71,13 @@ impl Registry {
         guard: Guard,
     ) -> Result<Value, ApiError> {
         let validation = FieldValidation::Ignore;
-        let written = self.modify(scope, name, Part::Main, validation, guard, |old| {
+        let written = self.modify(scope, name, Part::Scale, validation, guard, |old| {
             let mut scale = describe(old);
             match change {
                 Change::Replace(new) => scale = (*new).clone(),
                 Change::Patch(kind, change) => patch::apply(&mut scale, *kind, change)?,
             }
-            apply(scope.resource, old, &scale)
+            apply(scope.resource, old, &scale).map(Edit::Other)
         })?;
         Ok(describe(&written.object))
     }

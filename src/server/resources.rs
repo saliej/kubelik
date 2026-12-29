@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Query, Request, State};
 use axum::handler::Handler;
-use axum::http::header::{ACCEPT, CONTENT_TYPE, WARNING};
+use axum::http::header::{ACCEPT, CONTENT_TYPE, USER_AGENT, WARNING};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -218,11 +218,20 @@ async fn handle_objects(
     };
     let is_scale = subresource.as_deref() == Some("scale");
 
-    let registry = state.registry.clone();
+    let manager = field_manager(&headers, &parameters)?;
+    let registry = Arc::new(state.registry.for_manager(&manager));
     let authorizer = state.authorizer.clone();
     let guard = {
         let registry = registry.clone();
+        // An apply also creates objects, which is another permission.
+        let creation = (method == Method::PATCH).then(|| Action {
+            verb: "create".to_owned(),
+            ..action(&method, &uri)
+        });
         move |new: &Value, old: Option<&Value>| {
+            if let (Some(creation), None) = (&creation, old) {
+                authorizer.check(&registry, &identity, creation)?;
+            }
             authorizer.check_escalation(&registry, &identity, new, old)
         }
     };
@@ -272,7 +281,8 @@ async fn handle_objects(
             Method::GET => blocking(move || registry.scale(&scope, &name)).await?,
             Method::PUT | Method::PATCH => {
                 let is_patch = method == Method::PATCH;
-                let kind = is_patch.then(|| patch_type(&headers)).transpose()?;
+                let kind = is_patch.then(|| patch_type(&headers, &parameters));
+                let kind = kind.transpose()?;
                 let body = if is_patch {
                     parse_body(&body)?
                 } else {
@@ -311,7 +321,7 @@ async fn handle_objects(
             Ok(written_response(StatusCode::OK, resource, format, written))
         }
         Method::PATCH => {
-            let patch_type = patch_type(&headers)?;
+            let patch_type = patch_type(&headers, &parameters)?;
             let patch = parse_body(&body)?;
             let validation = field_validation(&parameters)?;
             let written = blocking(move || {
@@ -322,7 +332,12 @@ async fn handle_objects(
                 registry.patch_if(&scope, &name, part, patch, validation, &guard)
             })
             .await?;
-            Ok(written_response(StatusCode::OK, resource, format, written))
+            let code = if written.is_new {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            Ok(written_response(code, resource, format, written))
         }
         Method::DELETE if part == Part::Main => {
             let options = delete_options(&headers, &body)?;
@@ -602,27 +617,69 @@ pub(super) fn parse(headers: &HeaderMap, body: &[u8], kind: &str) -> Result<Valu
     }
 }
 
+/// JSON is also the only form of YAML that clients send.
 fn parse_body(body: &[u8]) -> Result<Value, ApiError> {
     serde_json::from_slice(body)
         .map_err(|error| ApiError::bad_request(format!("the body is not valid JSON: {error}")))
 }
 
-fn patch_type(headers: &HeaderMap) -> Result<PatchType, ApiError> {
-    match media_type(headers) {
+fn patch_type(headers: &HeaderMap, parameters: &Parameters) -> Result<PatchType, ApiError> {
+    let media_type = media_type(headers);
+    let invalid = |detail| {
+        let message = format!("PatchOptions.meta.k8s.io \"\" is invalid: {detail}");
+        Err(ApiError::new(422, "Invalid", message))
+    };
+    if media_type == "application/apply-patch+yaml" {
+        if parameters.get("fieldManager").is_none_or(String::is_empty) {
+            return invalid("fieldManager: Required value: is required for apply patch");
+        }
+        let force = is_true(parameters, "force");
+        return Ok(PatchType::Apply { force });
+    }
+    if parameters.contains_key("force") {
+        return invalid("force: Forbidden: may not be specified for non-apply patch");
+    }
+    match media_type {
         "application/json-patch+json" => Ok(PatchType::Json),
         "application/merge-patch+json" => Ok(PatchType::Merge),
         "application/strategic-merge-patch+json" => Ok(PatchType::Strategic),
-        other if other.starts_with("application/apply-patch") => Err(ApiError::new(
-            415,
-            "UnsupportedMediaType",
-            "server-side apply is not supported yet; use client-side apply",
-        )),
         other => Err(unsupported_media_type(
             other,
             "application/json-patch+json, application/merge-patch+json, \
-             application/strategic-merge-patch+json",
+             application/strategic-merge-patch+json, application/apply-patch+yaml",
         )),
     }
+}
+
+/// The name under which `managedFields` contains the changes of a request.
+fn field_manager(headers: &HeaderMap, parameters: &Parameters) -> Result<String, ApiError> {
+    const MAX_LENGTH: usize = 128;
+    let is_printable = |character: char| !character.is_control();
+    if let Some(name) = parameters
+        .get("fieldManager")
+        .filter(|name| !name.is_empty())
+    {
+        if name.len() > MAX_LENGTH || !name.chars().all(is_printable) {
+            return Err(ApiError::new(
+                422,
+                "Invalid",
+                format!("fieldManager must have at most {MAX_LENGTH} printable characters"),
+            ));
+        }
+        return Ok(name.clone());
+    }
+    let agent = headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok());
+    let name = agent.unwrap_or_default().split('/').next();
+    // Header values that are text only contain ASCII.
+    let name = name.unwrap_or_default().chars().take(MAX_LENGTH);
+    let name: String = name.filter(|character| is_printable(*character)).collect();
+    Ok(if name.is_empty() {
+        "unknown".to_owned()
+    } else {
+        name
+    })
 }
 
 fn field_validation(parameters: &Parameters) -> Result<FieldValidation, ApiError> {

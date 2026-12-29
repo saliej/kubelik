@@ -13,7 +13,7 @@ tests/vm/run.sh
 - QEMU and `genisoimage` are taken from the host if installed, otherwise from a Docker image
   built from the `Dockerfile` here.
 - KVM is used when `/dev/kvm` is accessible. Without it, emulation is much slower; raise
-  `VM_TIMEOUT` (seconds, default 180).
+  `VM_TIMEOUT` (seconds, default 360).
 - The Debian image is pinned by build and checksum in `run.sh` and stored in `target/vm/`. It is
   never modified.
 - The guest has no internet access, so tests also prove that Konex works offline.

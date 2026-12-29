@@ -7,7 +7,7 @@ use super::document::{object_mut, parse_timestamp, set_default, text};
 use super::error::Cause;
 use super::validation::{is_qualified_name, one_of};
 use super::{
-    ApiError, FieldValidation, Guard, Part, PatchType, Registry, Scope, Written, patch,
+    ApiError, Edit, FieldValidation, Guard, Part, PatchType, Registry, Scope, Written, patch,
     set_identity,
 };
 
@@ -134,7 +134,7 @@ impl Registry {
             patch::apply(&mut new, patch_type, patch)?;
             let mut new = from_new(&new)?;
             set_identity(scope, &mut new)?;
-            Ok(new)
+            Ok(Edit::Other(new))
         })
     }
 }

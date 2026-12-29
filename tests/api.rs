@@ -2423,3 +2423,333 @@ fn scheduling_gates_can_only_be_removed() {
             .is_err()
     );
 }
+
+/// Applies as another manager.
+struct Applier<'a> {
+    fixture: &'a Fixture,
+    manager: &'a str,
+}
+
+impl Applier<'_> {
+    fn apply(&self, scope: &Scope, config: &Value, force: bool) -> Result<Value, ApiError> {
+        self.apply_part(scope, Part::Main, config, force)
+    }
+
+    fn apply_part(
+        &self,
+        scope: &Scope,
+        part: Part,
+        config: &Value,
+        force: bool,
+    ) -> Result<Value, ApiError> {
+        let name = config["metadata"]["name"].as_str().expect("name");
+        let kind = PatchType::Apply { force };
+        let registry = self.fixture.registry.for_manager(self.manager);
+        registry
+            .patch(scope, name, part, kind, config, FieldValidation::Strict)
+            .map(|written| written.object)
+    }
+}
+
+/// The names of managers with the fields that they own.
+fn owners(object: &Value) -> Value {
+    let entries = object["metadata"]["managedFields"].as_array();
+    let entries = entries.into_iter().flatten().map(|entry| {
+        let name = format!(
+            "{} {}{}",
+            entry["manager"].as_str().expect("manager"),
+            entry["operation"].as_str().expect("operation"),
+            entry["subresource"]
+                .as_str()
+                .map(|name| format!(" {name}"))
+                .unwrap_or_default(),
+        );
+        (name, entry["fieldsV1"].clone())
+    });
+    entries.collect::<serde_json::Map<_, _>>().into()
+}
+
+fn workload(replicas: Option<i64>, containers: &Value) -> Value {
+    let mut result = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "web"},
+        "spec": {
+            "selector": {"matchLabels": {"app": "web"}},
+            "template": {
+                "metadata": {"labels": {"app": "web"}},
+                "spec": {"containers": containers},
+            },
+        },
+    });
+    if let Some(replicas) = replicas {
+        result["spec"]["replicas"] = replicas.into();
+    }
+    result
+}
+
+#[test]
+fn applied_fields_have_owners() {
+    let fixture = Fixture::new();
+    let scope = scope("deployments", Some("default"));
+    let [one, two] = ["one", "two"].map(|manager| Applier {
+        fixture: &fixture,
+        manager,
+    });
+    let main = json!({"name": "main", "image": "a", "ports": [{"containerPort": 80}]});
+    let config = workload(Some(2), &json!([main]));
+    let created = one.apply(&scope, &config, false).expect("create");
+    assert_eq!(created["spec"]["revisionHistoryLimit"], 10, "defaults");
+    let container = json!({
+        ".": {},
+        "f:name": {},
+        "f:image": {},
+        "f:ports": {"k:{\"containerPort\":80,\"protocol\":\"TCP\"}": {
+            ".": {},
+            "f:containerPort": {},
+        }},
+    });
+    let fields = json!({"f:spec": {
+        "f:replicas": {},
+        "f:selector": {},
+        "f:template": {
+            "f:metadata": {"f:labels": {"f:app": {}}},
+            "f:spec": {"f:containers": {"k:{\"name\":\"main\"}": container}},
+        },
+    }});
+    assert_eq!(owners(&created), json!({"one Apply": fields}));
+
+    // Nothing is written if nothing changes, also with a template of a client.
+    let mut template = config.clone();
+    template["metadata"]["creationTimestamp"] = Value::Null;
+    template["spec"]["selector"] = config["spec"]["selector"].clone();
+    let again = one.apply(&scope, &template, false).expect("again");
+    assert_eq!(again, created);
+
+    // Another value is a conflict, and the same value has two owners.
+    let error = two
+        .apply(&scope, &workload(Some(3), &json!([main])), false)
+        .expect_err("conflict");
+    assert_eq!((error.code, error.reason), (409, "Conflict"));
+    assert_eq!(
+        error.message,
+        "Apply failed with 1 conflict: conflict with \"one\": .spec.replicas"
+    );
+    let causes = &error.details.expect("details")["causes"];
+    assert_eq!(causes[0]["reason"], "FieldManagerConflict");
+    assert_eq!(causes[0]["field"], ".spec.replicas");
+    let shared = two.apply(&scope, &config, false).expect("same values");
+    assert_eq!(owners(&shared)["two Apply"], fields);
+
+    // One can stop to manage a field without a change, because the other one still wants it.
+    let less = workload(None, &json!([main]));
+    let shared = one.apply(&scope, &less, false).expect("less");
+    assert_eq!(shared["spec"]["replicas"], 2);
+    let forced = two
+        .apply(&scope, &workload(Some(4), &json!([main])), true)
+        .expect("no conflict");
+    assert_eq!(forced["spec"]["replicas"], 4);
+    // Nobody wants the field after this. It gets its default again.
+    let last = two.apply(&scope, &less, false).expect("last");
+    assert_eq!(last["spec"]["replicas"], 1);
+}
+
+#[test]
+fn appliers_and_other_writers_work_together() {
+    let fixture = Fixture::new();
+    let scope = scope("deployments", Some("default"));
+    let helm = Applier {
+        fixture: &fixture,
+        manager: "helm",
+    };
+    let main = json!({"name": "main", "image": "a"});
+    let config = workload(Some(1), &json!([main]));
+    helm.apply(&scope, &config, false).expect("create");
+
+    // Somebody adds a container, and an autoscaler changes the size.
+    let change = json!({"spec": {"template": {"spec": {
+        "containers": [{"name": "proxy", "image": "b"}],
+    }}}});
+    let injector = fixture.registry.for_manager("injector");
+    let validation = FieldValidation::Strict;
+    let kind = PatchType::Strategic;
+    injector
+        .patch(&scope, "web", Part::Main, kind, &change, validation)
+        .expect("add container");
+    let status = json!({"status": {"replicas": 1}});
+    let kind = PatchType::Merge;
+    let object = injector
+        .patch(&scope, "web", Part::Status, kind, &status, validation)
+        .expect("status")
+        .object;
+    let owned = owners(&object);
+    assert_eq!(
+        owned["injector Update status"],
+        json!({"f:status": {"f:replicas": {}}})
+    );
+    let containers = &owned["injector Update"]["f:spec"]["f:template"]["f:spec"]["f:containers"];
+    assert_eq!(containers["k:{\"name\":\"proxy\"}"]["f:image"], json!({}));
+
+    // The other container and the status stay, also when a container is removed.
+    let two = json!([main, {"name": "second", "image": "c"}]);
+    helm.apply(&scope, &workload(Some(1), &two), false)
+        .expect("add");
+    let object = helm.apply(&scope, &config, false).expect("remove");
+    let names: Vec<_> = object["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .expect("containers")
+        .iter()
+        .map(|container| container["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"main") && names.contains(&"proxy"));
+    assert_eq!(object["status"]["replicas"], 1);
+
+    let scaled = json!({"spec": {"replicas": 5}});
+    injector
+        .patch(&scope, "web", Part::Main, kind, &scaled, validation)
+        .expect("scale");
+    let error = helm.apply(&scope, &config, false).expect_err("conflict");
+    assert!(
+        error
+            .message
+            .contains("conflict with \"injector\" using apps/v1: .spec.replicas"),
+        "{}",
+        error.message
+    );
+    // Without the field there is no conflict, and the size stays.
+    let config = workload(None, &json!([main]));
+    let object = helm.apply(&scope, &config, false).expect("apply");
+    assert_eq!(object["spec"]["replicas"], 5);
+}
+
+#[test]
+fn client_side_applies_continue_on_the_server() {
+    const LAST: &str = "kubectl.kubernetes.io/last-applied-configuration";
+    let fixture = Fixture::new();
+    let scope = scope("configmaps", Some("default"));
+    let map = |data: Value| json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}, "data": data});
+    let mut first = map(json!({"a": "1", "b": "1"}));
+    first["metadata"]["annotations"] = json!({LAST: first.to_string()});
+    let client = fixture.registry.for_manager("kubectl-client-side-apply");
+    client
+        .create(&scope, first, FieldValidation::Strict)
+        .expect("create");
+    let other = Applier {
+        fixture: &fixture,
+        manager: "other",
+    };
+    let new = map(json!({"a": "2"}));
+    assert_eq!(other.apply(&scope, &new, false).expect_err("a").code, 409);
+    let kubectl = Applier {
+        fixture: &fixture,
+        manager: "kubectl",
+    };
+    let applied = kubectl.apply(&scope, &new, false).expect("take over");
+    assert_eq!(applied["data"], json!({"a": "2", "b": "1"}));
+    let last = applied["metadata"]["annotations"][LAST]
+        .as_str()
+        .expect("annotation");
+    let last: Value = serde_json::from_str(last).expect("JSON");
+    assert_eq!(last["data"], new["data"]);
+
+    // Somebody else changed it since.
+    fixture
+        .merge(&scope, "a", &json!({"data": {"a": "3"}}))
+        .expect("patch");
+    assert_eq!(kubectl.apply(&scope, &new, false).expect_err("a").code, 409);
+}
+
+#[test]
+fn wrong_applies_are_refused() {
+    let fixture = Fixture::new();
+    let maps = scope("configmaps", Some("default"));
+    let applier = Applier {
+        fixture: &fixture,
+        manager: "test",
+    };
+    let deployments = scope("deployments", Some("default"));
+    let container = json!({"name": "a", "image": "a"});
+    let twice = workload(None, &json!([container, container]));
+    let error = applier
+        .apply(&deployments, &twice, false)
+        .expect_err("twice");
+    assert_eq!(error.code, 400);
+    assert!(error.message.contains("duplicate"), "{}", error.message);
+
+    let map = |metadata: Value| json!({"metadata": metadata});
+    let refused = |metadata: Value, code: u16| {
+        let error = applier.apply(&maps, &map(metadata), false);
+        assert_eq!(error.expect_err("refused").code, code);
+    };
+    refused(json!({"name": "a", "uid": "b"}), 409);
+    refused(json!({"name": "a", "managedFields": []}), 400);
+    let part = applier.apply_part(&maps, Part::Status, &map(json!({"name": "a"})), false);
+    assert_eq!(part.expect_err("does not exist").code, 404);
+
+    applier
+        .apply(&maps, &map(json!({"name": "a"})), false)
+        .expect("create");
+    refused(json!({"name": "a", "resourceVersion": "1"}), 409);
+}
+
+#[test]
+fn owners_can_be_removed_but_not_damaged() {
+    let fixture = Fixture::new();
+    let maps = scope("configmaps", Some("default"));
+    let map = json!({"metadata": {"name": "a"}, "data": {"a": "1"}});
+    let mut map = fixture.create(&maps, map);
+    let managed = map["metadata"]["managedFields"].clone();
+    assert_eq!(
+        owners(&map)["konex Update"],
+        json!({"f:data": {".": {}, "f:a": {}}})
+    );
+    for wrong in [Value::Null, json!("text"), json!([{"manager": "a"}])] {
+        map["metadata"]["managedFields"] = wrong;
+        let Ok(updated) = fixture.update(&maps, Part::Main, &map) else {
+            continue;
+        };
+        assert_eq!(updated["metadata"]["managedFields"], managed);
+    }
+    map["metadata"]["managedFields"] = json!([]);
+    let updated = fixture.update(&maps, Part::Main, &map).expect("reset");
+    assert!(updated["metadata"].get("managedFields").is_none());
+    // Nothing is tracked until somebody applies.
+    let change = json!({"data": {"a": "2"}});
+    let updated = fixture.merge(&maps, "a", &change).expect("patch");
+    assert!(updated["metadata"].get("managedFields").is_none());
+    let applier = Applier {
+        fixture: &fixture,
+        manager: "test",
+    };
+    let config = json!({"metadata": {"name": "a"}, "data": {"b": "1"}});
+    let applied = applier.apply(&maps, &config, false).expect("apply");
+    assert_eq!(
+        owners(&applied),
+        json!({
+            "before-first-apply Update": {"f:data": {".": {}, "f:a": {}}},
+            "test Apply": {"f:data": {"f:b": {}}},
+        })
+    );
+}
+
+#[test]
+fn many_writers_share_an_entry() {
+    let fixture = Fixture::new();
+    let maps = scope("configmaps", Some("default"));
+    let map = json!({"metadata": {"name": "a"}, "data": {"key": "1"}});
+    let mut object = fixture.create(&maps, map);
+    for number in 0..15 {
+        let registry = fixture.registry.for_manager(&format!("writer-{number}"));
+        let change = json!({"data": {format!("key-{number}"): "1"}});
+        let (kind, validation) = (PatchType::Merge, FieldValidation::Strict);
+        object = registry
+            .patch(&maps, "a", Part::Main, kind, &change, validation)
+            .expect("patch")
+            .object;
+    }
+    let owned = owners(&object);
+    let owned = owned.as_object().expect("owners");
+    assert_eq!(owned.len(), 10);
+    assert!(owned.contains_key("ancient-changes Update"));
+}

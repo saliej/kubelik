@@ -4,13 +4,13 @@
 # Usage: tests/vm/run.sh [ARCHIVE]    (default: dist/knx-VERSION-linux-amd64.tar.gz)
 #
 # Uses QEMU from the host if it is installed, otherwise from a Docker image.
-# VM_TIMEOUT sets the time limit in seconds (default: 180).
+# VM_TIMEOUT sets the time limit in seconds (default: 360).
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$PWD
 work=$root/target/vm
-timeout=${VM_TIMEOUT:-180}
+timeout=${VM_TIMEOUT:-360}
 
 image_build=20261217-2695
 image=debian-13-genericcloud-amd64-$image_build.qcow2

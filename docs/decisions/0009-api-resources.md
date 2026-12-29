@@ -48,8 +48,8 @@ describes how requests are handled.
 These were tried with kubectl 1.37.4 and do not work yet. Each fails with a clear message, except
 `kubectl explain`, which prints a template error:
 
-- `kubectl apply --server-side`.
+- `kubectl apply --server-side`. Works since ADR 0035.
 - `kubectl explain`, because there are no schemas.
-- `kubectl autoscale`, because there is no autoscaler.
+- `kubectl autoscale`, because there is no autoscaler. Works since ADR 0033.
 
 Lists are always complete: `limit` is ignored, which the API permits.

@@ -1,0 +1,461 @@
+//! Who set which fields of an object (`metadata.managedFields`), and server-side apply.
+
+use serde_json::{Map, Value, json};
+
+use super::document::{at, now_timestamp, remove_metadata, text};
+use super::fields::{self, Fields, Shape};
+use super::{ApiError, EVENTS, Part, Resource, schema};
+
+/// How many users who do not apply have their own entry. Upstream has the same limit.
+const MAX_UPDATERS: usize = 10;
+/// Has the fields of older entries when there are too many.
+const OLD_UPDATERS: &str = "ancient-changes";
+/// Has the fields of objects that nobody tracked before.
+const BEFORE: &str = "before-first-apply";
+/// Applies on the side of the client keep the previous configuration there.
+const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
+/// The only client whose applies on both sides belong together.
+const KUBECTL: &str = "kubectl";
+
+/// What the server assigns, and what identifies an object, belongs to nobody.
+const WITHOUT_OWNER: [&[&str]; 12] = [
+    &["apiVersion"],
+    &["kind"],
+    &["metadata"],
+    &["metadata", "name"],
+    &["metadata", "namespace"],
+    &["metadata", "creationTimestamp"],
+    &["metadata", "selfLink"],
+    &["metadata", "uid"],
+    &["metadata", "clusterName"],
+    &["metadata", "generation"],
+    &["metadata", "managedFields"],
+    &["metadata", "resourceVersion"],
+];
+
+/// Who changes which part of an object.
+#[derive(Clone, Copy)]
+pub(super) struct Writer<'a> {
+    pub resource: &'a Resource,
+    pub manager: &'a str,
+    pub part: Part,
+}
+
+/// One entry of `managedFields`.
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    manager: String,
+    subresource: String,
+    is_apply: bool,
+    time: Option<String>,
+    fields: Fields,
+}
+
+impl Entry {
+    fn is_same(&self, other: &Self) -> bool {
+        (&self.manager, &self.subresource, self.is_apply)
+            == (&other.manager, &other.subresource, other.is_apply)
+    }
+
+    fn describe(&self, api_version: &str) -> String {
+        let mut result = format!("{:?}", self.manager);
+        if !self.subresource.is_empty() {
+            result += &format!(" with subresource {:?}", self.subresource);
+        }
+        if !self.is_apply {
+            result += &format!(" using {api_version}");
+        }
+        result
+    }
+}
+
+/// Read the entries for the version of the type that the server has.
+fn read(resource: &Resource, object: &Value) -> Result<Vec<Entry>, String> {
+    let api_version = resource.api_version();
+    let entries = at(object, &["metadata", "managedFields"]);
+    let mut result = Vec::new();
+    for entry in entries.as_array().into_iter().flatten() {
+        let get = |key| text(entry, &[key]).to_owned();
+        let is_apply = match text(entry, &["operation"]) {
+            "Apply" => true,
+            "Update" => false,
+            other => return Err(format!("the operation {other:?} is unknown")),
+        };
+        if get("apiVersion").is_empty() || get("fieldsType") != "FieldsV1" {
+            return Err("apiVersion and fieldsType FieldsV1 are necessary".to_owned());
+        }
+        let fields = match &entry["fieldsV1"] {
+            Value::Null => Fields::default(),
+            fields => Fields::from_json(fields)?,
+        };
+        if get("apiVersion") != api_version || fields.is_empty() {
+            continue;
+        }
+        let entry = Entry {
+            manager: get("manager"),
+            subresource: get("subresource"),
+            is_apply,
+            time: Some(get("time")).filter(|time| !time.is_empty()),
+            fields,
+        };
+        if !result.iter().any(|other: &Entry| other.is_same(&entry)) {
+            result.push(entry);
+        }
+    }
+    Ok(result)
+}
+
+/// Null if nobody owns anything.
+fn write(resource: &Resource, mut entries: Vec<Entry>) -> Value {
+    if entries.is_empty() {
+        return Value::Null;
+    }
+    entries.sort_by(|a, b| {
+        let key = |entry: &Entry| {
+            (
+                !entry.is_apply,
+                entry.time.clone(),
+                entry.manager.clone(),
+                entry.subresource.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    let api_version = resource.api_version();
+    let entries = entries.into_iter().map(|entry| {
+        let operation = if entry.is_apply { "Apply" } else { "Update" };
+        let mut result = json!({
+            "manager": entry.manager,
+            "operation": operation,
+            "apiVersion": api_version,
+            "fieldsType": "FieldsV1",
+            "fieldsV1": entry.fields.to_json(),
+        });
+        if let Some(time) = entry.time {
+            result["time"] = time.into();
+        }
+        if !entry.subresource.is_empty() {
+            result["subresource"] = entry.subresource.into();
+        }
+        result
+    });
+    entries.collect()
+}
+
+fn subresource(part: Part) -> &'static str {
+    match part {
+        Part::Main => "",
+        Part::Status => "status",
+        Part::EphemeralContainers => "ephemeralcontainers",
+        Part::Scale => "scale",
+    }
+}
+
+impl Writer<'_> {
+    fn shape(&self) -> Option<Shape> {
+        let group = self.resource.group;
+        let version = Resource::version(group);
+        Shape::root(&schema::message_name(group, version, self.resource.kind))
+    }
+
+    fn entry(&self, is_apply: bool, fields: Fields) -> Entry {
+        Entry {
+            manager: self.manager.to_owned(),
+            subresource: subresource(self.part).to_owned(),
+            is_apply,
+            time: Some(now_timestamp()),
+            fields,
+        }
+    }
+
+    /// Leave out what a request cannot change.
+    fn only_part(&self, mut fields: Fields) -> Fields {
+        match self.part {
+            Part::Main if self.resource.has_status => {
+                fields.take("status");
+                fields
+            }
+            Part::Main | Part::Scale => fields,
+            Part::Status => {
+                let mut result = Fields::default();
+                result.restore("status", fields.take("status"));
+                let mut metadata = fields.take("metadata");
+                let mut kept = Fields::default();
+                for key in ["labels", "annotations"] {
+                    kept.restore(key, metadata.take(key));
+                }
+                result.restore("metadata", kept);
+                result
+            }
+            Part::EphemeralContainers => {
+                let containers = fields.take("spec").take("ephemeralContainers");
+                let mut spec = Fields::default();
+                spec.restore("ephemeralContainers", containers);
+                let mut result = Fields::default();
+                result.restore("spec", spec);
+                result
+            }
+        }
+    }
+
+    /// Get the fields and their owners after a new object was created.
+    pub(super) fn after_creation(&self, new: &Value) -> Value {
+        // Would need more space than the events themselves, and nobody applies events.
+        if self.resource.kind == EVENTS.kind {
+            return Value::Null;
+        }
+        let entries = self.track(&json!({}), new, Vec::new());
+        entries.map_or(Value::Null, |entries| write(self.resource, entries))
+    }
+
+    /// Get the fields and their owners after an object changed. `requested` is what the new object
+    /// said about them.
+    pub(super) fn after_update(&self, old: &Value, new: &Value, requested: &Value) -> Value {
+        let present = at(old, &["metadata", "managedFields"]).clone();
+        let is_reset = match requested.as_array().map(Vec::as_slice) {
+            Some([]) => true,
+            Some([entry]) => entry.as_object().is_some_and(Map::is_empty),
+            _ => false,
+        };
+        if is_reset && self.part == Part::Main {
+            return Value::Null;
+        }
+        let mut entries = Vec::new();
+        if self.part == Part::Main {
+            let requested = json!({"metadata": {"managedFields": requested}});
+            // Clients that do not understand the field must not damage it.
+            entries = read(self.resource, &requested).unwrap_or_default();
+        }
+        if entries.is_empty() {
+            entries = read(self.resource, old).unwrap_or_default();
+        }
+        // Nobody asked for it since the object exists.
+        if entries.is_empty() {
+            return Value::Null;
+        }
+        let entries = self.track(old, new, entries);
+        entries.map_or(present, |entries| write(self.resource, entries))
+    }
+
+    /// Move the fields that changed to this writer.
+    fn track(
+        &self,
+        old: &Value,
+        new: &Value,
+        mut entries: Vec<Entry>,
+    ) -> Result<Vec<Entry>, String> {
+        let shape = self.shape().ok_or("the type is unknown")?;
+        let changes = fields::compare(shape, old, new)?;
+        let removed = self.only_part(changes.removed);
+        let set = self.only_part(changes.added.union(&changes.modified));
+        for entry in &mut entries {
+            entry.fields = entry.fields.minus(&set).minus(&removed);
+        }
+        let set = set.minus(&Fields::of(&WITHOUT_OWNER));
+        if !set.is_empty() {
+            let mut own = self.entry(false, set);
+            if let Some(position) = entries.iter().position(|entry| entry.is_same(&own)) {
+                let previous = entries.swap_remove(position);
+                own.fields = own.fields.union(&previous.fields);
+            }
+            entries.push(own);
+        }
+        entries.retain(|entry| !entry.fields.is_empty());
+        Ok(limit(entries))
+    }
+
+    /// Put a configuration into an object, which can be empty. The result contains the fields and
+    /// their owners.
+    pub(super) fn apply(
+        &self,
+        old: &Value,
+        config: &Value,
+        force: bool,
+    ) -> Result<Value, ApiError> {
+        let invalid = |error| ApiError::bad_request(format!("cannot apply the object: {error}"));
+        let shape = self
+            .shape()
+            .ok_or_else(|| ApiError::bad_request("objects of this type cannot be applied"))?;
+        if !at(config, &["metadata", "managedFields"]).is_null() {
+            return Err(ApiError::bad_request("metadata.managedFields must be nil"));
+        }
+        let mut config = config.clone();
+        // Templates of clients contain it, but it does not mean anything.
+        if at(&config, &["metadata", "creationTimestamp"]).is_null() {
+            remove_metadata(&mut config, "creationTimestamp");
+        }
+        let mut live = old.clone();
+        remove_metadata(&mut live, "managedFields");
+
+        let mut entries = read(self.resource, old).unwrap_or_default();
+        let is_new = text(old, &["metadata", "uid"]).is_empty();
+        if entries.is_empty() && !is_new {
+            let before = Writer {
+                manager: BEFORE,
+                ..*self
+            };
+            entries = before
+                .track(&json!({}), &live, Vec::new())
+                .map_err(invalid)?;
+        }
+
+        let merged = fields::merge(shape, &live, &config).map_err(invalid)?;
+        let applied = fields::collect(shape, &config).map_err(invalid)?;
+        let mut own = self.entry(true, self.only_part(applied));
+        let previous = entries.iter().position(|entry| entry.is_same(&own));
+        let previous = previous.map(|position| entries.swap_remove(position));
+        let mut new = match &previous {
+            None => merged,
+            Some(previous) => {
+                let others = entries.iter().map(|entry| &entry.fields);
+                let all = others.fold(own.fields.clone(), |all, fields| all.union(fields));
+                prune(shape, &merged, &previous.fields, &all).map_err(invalid)?
+            }
+        };
+
+        let changes = fields::compare(shape, &live, &new).map_err(invalid)?;
+        let set = self.only_part(changes.added.union(&changes.modified));
+        let removed = self.only_part(changes.removed);
+        if !force {
+            let mut conflicts: Vec<_> = entries
+                .iter()
+                .map(|entry| (entry, entry.fields.intersection(&set)))
+                .collect();
+            if self.manager == KUBECTL {
+                let allowed = last_applied(self.resource, shape, &live).unwrap_or_default();
+                for (_, fields) in &mut conflicts {
+                    *fields = fields.minus(&allowed);
+                }
+            }
+            let api_version = self.resource.api_version();
+            let conflicts: Vec<_> = conflicts
+                .into_iter()
+                .filter(|(_, fields)| !fields.is_empty())
+                .map(|(entry, fields)| (entry.describe(&api_version), fields.paths()))
+                .collect();
+            if !conflicts.is_empty() {
+                return Err(conflict(conflicts));
+            }
+        }
+        for entry in &mut entries {
+            entry.fields = entry.fields.minus(&set).minus(&removed);
+        }
+        own.fields = own.fields.minus(&Fields::of(&WITHOUT_OWNER));
+        // Applying the same again should not change anything.
+        if let Some(previous) = previous
+            && new == live
+            && previous.fields == own.fields
+        {
+            own.time = previous.time;
+        }
+        entries.push(own);
+        entries.retain(|entry| !entry.fields.is_empty());
+
+        if self.manager == KUBECTL
+            && !text(&new, &["metadata", "annotations", LAST_APPLIED]).is_empty()
+        {
+            let annotations = config.pointer_mut("/metadata/annotations");
+            if let Some(annotations) = annotations.and_then(Value::as_object_mut) {
+                annotations.remove(LAST_APPLIED);
+            }
+            new["metadata"]["annotations"][LAST_APPLIED] = format!("{config}\n").into();
+        }
+        let managed = write(self.resource, entries);
+        if !managed.is_null() {
+            new["metadata"]["managedFields"] = managed;
+        }
+        Ok(new)
+    }
+}
+
+/// Combine the oldest entries if there are too many. Entries of applies remain.
+fn limit(mut entries: Vec<Entry>) -> Vec<Entry> {
+    let count = entries.iter().filter(|entry| !entry.is_apply).count();
+    if count <= MAX_UPDATERS {
+        return entries;
+    }
+    entries.sort_by(|a, b| (a.is_apply, &a.time).cmp(&(b.is_apply, &b.time)));
+    let rest = entries.split_off(count - MAX_UPDATERS + 1);
+    let time = entries.last().and_then(|entry| entry.time.clone());
+    let fields = entries.iter().map(|entry| &entry.fields);
+    let mut combined = Entry {
+        manager: OLD_UPDATERS.to_owned(),
+        subresource: String::new(),
+        is_apply: false,
+        time,
+        fields: fields.fold(Fields::default(), |all, fields| all.union(fields)),
+    };
+    let mut result = Vec::with_capacity(rest.len() + 1);
+    for entry in rest {
+        if entry.is_same(&combined) {
+            combined.fields = combined.fields.union(&entry.fields);
+        } else {
+            result.push(entry);
+        }
+    }
+    result.push(combined);
+    result
+}
+
+/// Remove what the previous configuration had, unless somebody owns it now.
+fn prune(shape: Shape, merged: &Value, previous: &Fields, owned: &Fields) -> Result<Value, String> {
+    let named = |fields: &Fields| fields::with_parents(shape, fields);
+    let previous = named(previous);
+    let all = named(&fields::collect(shape, merged)?);
+    let rest = fields::remove(shape, merged, &previous);
+    let rest = named(&fields::collect(shape, &rest)?);
+    // Others can own something inside of what was removed.
+    let rest = fields::remove(shape, merged, &all.minus(&rest.union(&named(owned))));
+    let rest = named(&fields::collect(shape, &rest)?);
+    // What belongs to nobody stays.
+    let gone = all.minus(&rest).intersection(&previous);
+    Ok(fields::remove(shape, merged, &gone))
+}
+
+/// The fields that kubectl applied without the help of the server and that nobody changed since.
+/// kubectl may take them over.
+fn last_applied(resource: &Resource, shape: Shape, live: &Value) -> Option<Fields> {
+    let last = text(live, &["metadata", "annotations", LAST_APPLIED]);
+    let last: Value = serde_json::from_str(last).ok()?;
+    if text(&last, &["apiVersion"]) != resource.api_version() {
+        return None;
+    }
+    let changes = fields::compare(shape, &last, live).ok()?;
+    let fields = fields::collect(shape, &last).ok()?;
+    let changed = changes.added.union(&changes.modified);
+    Some(fields.minus(&changed).minus(&changes.removed))
+}
+
+/// Explain who owns the fields with other values.
+fn conflict(mut conflicts: Vec<(String, Vec<String>)>) -> ApiError {
+    conflicts.sort();
+    let count: usize = conflicts.iter().map(|(_, paths)| paths.len()).sum();
+    let text = match conflicts.as_slice() {
+        [(manager, paths)] if count == 1 => {
+            format!("1 conflict: conflict with {manager}: {}", paths[0])
+        }
+        several => {
+            let lines = several.iter().flat_map(|(manager, paths)| {
+                let paths = paths.iter().map(|path| format!("- {path}"));
+                std::iter::once(format!("conflicts with {manager}:")).chain(paths)
+            });
+            format!(
+                "{count} conflicts: {}",
+                lines.collect::<Vec<_>>().join("\n")
+            )
+        }
+    };
+    let causes = conflicts.iter().flat_map(|(manager, paths)| {
+        paths.iter().map(move |path| {
+            json!({
+                "reason": "FieldManagerConflict",
+                "message": format!("conflict with {manager}"),
+                "field": path,
+            })
+        })
+    });
+    let causes: Vec<_> = causes.collect();
+    let mut error = ApiError::new(409, "Conflict", format!("Apply failed with {text}"));
+    error.details = Some(json!({"causes": causes}));
+    error
+}
