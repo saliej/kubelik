@@ -1,10 +1,15 @@
 //! Durable file operations.
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+
+/// Marks the file systems that Konex mounts for volumes, so that it only unmounts its own.
+const MEMORY: &str = "konex-volume";
 
 /// Replace `path` with `contents`. After a crash, the file has either its old or its new contents.
 pub(crate) fn write_atomically(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
@@ -51,28 +56,60 @@ pub(crate) fn remove_tree(directory: &Path) -> io::Result<()> {
         result => result?,
     };
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    if let Some(mount) = mount_below(&mounts, &directory) {
-        let message = format!("not removed, because {mount} is still mounted");
+    if let Some((mount, _)) = mounts_below(&mounts, &directory).next() {
+        let message = format!("not removed, because {} is still mounted", mount.display());
         return Err(io::Error::other(message));
     }
     fs::remove_dir_all(directory)
 }
 
-/// Find a mount point at or below a directory in the format of `mountinfo`.
-fn mount_below(mounts: &str, directory: &Path) -> Option<String> {
-    let points = mounts
-        .lines()
-        .filter_map(|line| line.split(' ').nth(4))
+/// Mount a file system in memory at an existing directory unless there already is one. Returns
+/// whether it is new.
+pub(crate) fn mount_memory(directory: &Path, size: u64) -> io::Result<bool> {
+    let directory = fs::canonicalize(directory)?;
+    if memory_below(&directory)?.contains(&directory) {
+        return Ok(false);
+    }
+    let options = CString::new(format!("size={size}"))?;
+    let flags = MountFlags::empty();
+    mount(MEMORY, &directory, "tmpfs", flags, Some(options.as_c_str()))?;
+    Ok(true)
+}
+
+/// Undo [`mount_memory`] for a directory and all directories below, if they exist.
+pub(crate) fn unmount_memory(directory: &Path) -> io::Result<()> {
+    let directory = match fs::canonicalize(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    for point in memory_below(&directory)? {
+        unmount(point, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW)?;
+    }
+    Ok(())
+}
+
+fn memory_below(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let mounts = mounts_below(&mounts, directory).filter(|(_, source)| *source == MEMORY);
+    Ok(mounts.map(|(point, _)| point).collect())
+}
+
+/// Find the mount points at or below a directory, and what is mounted there, in the format of
+/// `mountinfo`.
+fn mounts_below<'a>(mounts: &'a str, directory: &Path) -> impl Iterator<Item = (PathBuf, &'a str)> {
+    let mounts = mounts.lines().filter_map(|line| {
+        let (mount, file_system) = line.split_once(" - ")?;
         // The kernel replaces these characters, because they separate fields and lines.
-        .map(|point| {
-            point
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\")
-        });
-    let mut points = points.filter(|point| Path::new(point).starts_with(directory));
-    points.next()
+        let point = mount
+            .split(' ')
+            .nth(4)?
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        Some((PathBuf::from(point), file_system.split(' ').nth(1)?))
+    });
+    mounts.filter(move |(point, _)| point.starts_with(directory))
 }
 
 #[cfg(test)]
@@ -83,8 +120,9 @@ mod tests {
     fn mounts_protect_directories() {
         let mounts =
             "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 8:1 /x /data/my\\040pods/a rw - ext4 b rw\n";
-        let find = |directory: &str| mount_below(mounts, Path::new(directory));
-        assert_eq!(find("/data/my pods"), Some("/data/my pods/a".to_owned()));
+        let find = |directory: &str| mounts_below(mounts, Path::new(directory)).next();
+        let expected = (PathBuf::from("/data/my pods/a"), "b");
+        assert_eq!(find("/data/my pods"), Some(expected));
         assert_eq!(find("/data/my"), None);
         assert_eq!(find("/data/my pods/a/b"), None);
     }

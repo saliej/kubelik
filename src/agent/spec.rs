@@ -49,6 +49,8 @@ pub(super) struct Context<'a> {
     pub(super) host_address: String,
     /// Empty until the sandbox exists.
     pub(super) pod_address: String,
+    /// The resources of the node.
+    pub(super) capacity: &'a Value,
     pub(super) systemd: bool,
     /// The contents of `resolv.conf` on the host.
     pub(super) resolver: String,
@@ -509,7 +511,7 @@ pub(super) fn environment(context: &Context, container: &Value) -> Result<Variab
                 .ok_or_else(|| format!("environment variable {name}: unsupported fieldRef"))?
                 .into_bytes()
         } else if !source["resourceFieldRef"].is_null() {
-            resource_field(context.pod, container, &source["resourceFieldRef"])
+            resource_field(context, container, &source["resourceFieldRef"])
                 .ok_or_else(|| {
                     format!("environment variable {name}: unsupported resourceFieldRef")
                 })?
@@ -558,15 +560,26 @@ pub(super) fn field(context: &Context, path: &str) -> Option<String> {
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "the values are limited")]
-pub(super) fn resource_field(pod: &Value, container: &Value, reference: &Value) -> Option<String> {
+pub(super) fn resource_field(
+    context: &Context,
+    container: &Value,
+    reference: &Value,
+) -> Option<String> {
     let container = match text(reference, &["containerName"]) {
         "" => container,
-        name => items(at(pod, &["spec", "containers"]))
-            .iter()
+        name => ["containers", "initContainers"]
+            .into_iter()
+            .flat_map(|list| items(at(context.pod, &["spec", list])))
             .find(|container| container["name"] == name)?,
     };
     let (kind, resource) = text(reference, &["resource"]).split_once('.')?;
-    let amount = quantity(at(container, &["resources", kind, resource]))?;
+    let amount = quantity(at(container, &["resources", kind, resource]));
+    // A container without a limit can use everything that the node has.
+    let amount = match amount.filter(|amount| *amount > 0.0) {
+        Some(amount) => amount,
+        None if kind == "limits" => quantity(&context.capacity[resource])?,
+        None => 0.0,
+    };
     let divisor = quantity(&reference["divisor"]).filter(|divisor| *divisor > 0.0);
     Some(((amount / divisor.unwrap_or(1.0)).ceil() as i64).to_string())
 }
@@ -709,23 +722,45 @@ fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
     if empty.is_null() {
         return Err(io::Error::other("this volume type is not supported yet"));
     }
-    if !text(empty, &["medium"]).is_empty() {
-        return Err(io::Error::other(
-            "emptyDir with a medium is not supported yet",
-        ));
-    }
     let path = volume_directory(context, text(volume, &["name"]));
+    let group = at(context.pod, &["spec", "securityContext", "fsGroup"]).as_i64();
+    let group = group.and_then(|group| u32::try_from(group).ok());
+    match text(empty, &["medium"]) {
+        "" => {}
+        "Memory" => {
+            fs::create_dir_all(&path)?;
+            let size = memory_size(context, empty);
+            return match context.namespace {
+                Some(namespace) => namespace.share_memory(&path, size, group),
+                None => namespace::share_memory(&path, size, group),
+            };
+        }
+        medium => {
+            let message = format!("emptyDir with the medium {medium} is not supported yet");
+            return Err(io::Error::other(message));
+        }
+    }
     // A restarted agent must not change the permissions that containers have set.
     if !path.exists() {
         fs::create_dir(&path)?;
-        let group = at(context.pod, &["spec", "securityContext", "fsGroup"]).as_i64();
-        let group = group.and_then(|group| u32::try_from(group).ok());
         match (context.namespace, group) {
             (Some(namespace), Some(group)) => namespace.share(&path, group)?,
             _ => namespace::share(&path, group)?,
         }
     }
     Ok(())
+}
+
+/// The size of a volume in memory in bytes.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the values are positive"
+)]
+fn memory_size(context: &Context, volume: &Value) -> u64 {
+    let limit = quantity(&volume["sizeLimit"]).filter(|limit| *limit > 0.0);
+    let memory = quantity(&context.capacity["memory"]).unwrap_or(0.0);
+    limit.map_or(memory, |limit| limit.min(memory)) as u64
 }
 
 fn prepare_host_path(path: &Path, kind: &str) -> io::Result<()> {
@@ -779,6 +814,8 @@ fn hosts(context: &Context) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use serde_json::json;
 
     use super::*;
@@ -796,12 +833,18 @@ mod tests {
         })
     }
 
+    fn capacity() -> &'static Value {
+        static CAPACITY: LazyLock<Value> = LazyLock::new(|| json!({"cpu": "4", "memory": "8Gi"}));
+        &CAPACITY
+    }
+
     fn context<'a>(pod: &'a Value, directory: &Path) -> Context<'a> {
         Context {
             pod,
             directory: directory.to_owned(),
             host_address: "192.168.1.5".to_owned(),
             pod_address: "10.42.0.7".to_owned(),
+            capacity: capacity(),
             systemd: true,
             resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
             namespace: None,
@@ -999,6 +1042,33 @@ mod tests {
     }
 
     #[test]
+    fn resource_fields_have_defaults() {
+        let document = json!({"spec": {
+            "initContainers": [{"name": "init", "resources": {"limits": {"cpu": "250m"}}}],
+            "containers": [{"name": "main"}],
+        }});
+        let context = context(&document, Path::new("/pods/1"));
+        let field = |container: &str, resource: &str, divisor: &str| {
+            let reference =
+                json!({"containerName": container, "resource": resource, "divisor": divisor});
+            resource_field(&context, &Value::Null, &reference)
+        };
+        assert_eq!(field("init", "limits.cpu", "1m").as_deref(), Some("250"));
+        assert_eq!(field("main", "limits.cpu", "0").as_deref(), Some("4"));
+        assert_eq!(
+            field("main", "limits.memory", "1Mi").as_deref(),
+            Some("8192")
+        );
+        assert_eq!(field("main", "requests.cpu", "1m").as_deref(), Some("0"));
+        assert_eq!(field("other", "limits.cpu", "1"), None);
+
+        let size = |limit: Value| memory_size(&context, &json!({"sizeLimit": limit}));
+        assert_eq!(size(Value::Null), 8 << 30);
+        assert_eq!(size("1Mi".into()), 1 << 20);
+        assert_eq!(size("1Ti".into()), 8 << 30);
+    }
+
+    #[test]
     fn volumes_are_created_once() {
         let directory = tempfile::tempdir().expect("create temp directory");
         let mut document = pod();
@@ -1018,7 +1088,7 @@ mod tests {
         for volume in [
             json!({"name": "a", "configMap": {"name": "b"}}),
             json!({"name": "a", "nfs": {"path": "/"}}),
-            json!({"name": "a", "emptyDir": {"medium": "Memory"}}),
+            json!({"name": "a", "emptyDir": {"medium": "HugePages"}}),
             json!({"name": "a", "hostPath": {"path": "/etc", "type": "File"}}),
             json!({"name": "a", "hostPath": {"path": "/missing", "type": "Directory"}}),
         ] {

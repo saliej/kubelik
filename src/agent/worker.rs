@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
@@ -23,6 +23,7 @@ use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Registry, Scope};
 use crate::controllers::{EventKind, record};
+use crate::files;
 
 const COMPONENT: &str = "kubelet";
 const RETRY: StdDuration = StdDuration::from_secs(5);
@@ -198,6 +199,7 @@ impl Worker {
             directory: self.directory(),
             host_address: self.node.address.to_string(),
             pod_address: address.to_owned(),
+            capacity: &self.node.capacity,
             systemd: self.node.systemd,
             resolver: match &self.node.namespace {
                 Some(_) => format!("nameserver {}\n", namespace::RESOLVER),
@@ -1030,9 +1032,8 @@ impl Worker {
             return Ok(tokio::task::spawn_blocking(remove).await??);
         }
         containerd::remove_cgroups(&cgroups, self.node.systemd).await;
-        match fs::remove_dir_all(self.directory()) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        let directory = self.directory();
+        files::unmount_memory(&directory)?;
+        Ok(files::remove_tree(&directory)?)
     }
 }

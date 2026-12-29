@@ -18,6 +18,7 @@ Upstream caches these objects in the kubelet and updates files with a delay of u
   watch their configuration rely on them. Changes arrive within about a second. Containers can only
   read these volumes. Files of deleted objects stay until the Pod ends.
 - **Sources.** `configMap`, `secret`, `downwardAPI`, and `projected` volumes with these sources.
+- **Resource fields** of a container without a limit contain the resources of the node, as in upstream.
 - **`subPath`** works for these volumes only. Containers cannot write to them, and thus cannot replace
   a part of the path with a link to files of the host. As in upstream, such files are not updated.
 

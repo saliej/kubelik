@@ -87,6 +87,13 @@ pub enum Internal {
         directory: PathBuf,
         group: u32,
     },
+    /// Mount a volume in memory in the namespaces of a process
+    Memory {
+        process: i32,
+        directory: PathBuf,
+        size: u64,
+        group: Option<u32>,
+    },
 }
 
 /// Run a step. The process must not have other threads.
@@ -119,6 +126,7 @@ pub fn run(step: Internal) -> io::Result<()> {
             for cgroup in cgroups {
                 ignore_missing(fs::remove_dir(Path::new(CGROUPS).join(cgroup)))?;
             }
+            files::unmount_memory(&directory)?;
             files::remove_tree(&directory)
         }
         Internal::Give {
@@ -137,6 +145,15 @@ pub fn run(step: Internal) -> io::Result<()> {
             enter(process)?;
             share(&directory, Some(group))
         }
+        Internal::Memory {
+            process,
+            directory,
+            size,
+            group,
+        } => {
+            enter(process)?;
+            share_memory(&directory, size, group)
+        }
     }
 }
 
@@ -152,6 +169,15 @@ pub(super) fn share(directory: &Path, group: Option<u32>) -> io::Result<()> {
     chown(directory, None, group)?;
     let mode = if group.is_some() { 0o2777 } else { 0o777 };
     fs::set_permissions(directory, fs::Permissions::from_mode(mode))
+}
+
+/// Like [`share`], but the contents of the directory are in memory. Without an effect if it already
+/// has such contents, because containers can have changed the permissions.
+pub(super) fn share_memory(directory: &Path, size: u64, group: Option<u32>) -> io::Result<()> {
+    if files::mount_memory(directory, size)? {
+        share(directory, group)?;
+    }
+    Ok(())
 }
 
 /// Pass on data between standard input and an address until both sides are finished. The first byte
@@ -319,6 +345,22 @@ impl Namespace {
                 .args(["share", process])
                 .arg(directory)
                 .arg(group.to_string());
+        })
+    }
+
+    /// Like [`share_memory`], but visible for the containers, and with one of their groups.
+    pub(super) fn share_memory(
+        &self,
+        directory: &Path,
+        size: u64,
+        group: Option<u32>,
+    ) -> io::Result<()> {
+        self.step(|command, process| {
+            command
+                .args(["memory", process])
+                .arg(directory)
+                .arg(size.to_string())
+                .args(group.map(|group| group.to_string()));
         })
     }
 

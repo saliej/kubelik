@@ -207,6 +207,8 @@ spec:
           {
             [ "$MODE $PASSWORD $(cat /login/password)" = "fast hunter2 hunter2" ] || exit 1
             ! touch /app/new 2>/dev/null || exit 1
+            touch /memory/new || exit 1
+            [ "$(df -k /memory | awk 'END {print $2}')" = 1024 ] || exit 1
             until [ "$(cat /app/app.conf)" = new ]; do sleep 0.1; done
             cat /one/app.conf
           } >/dev/termination-log 2>&1
@@ -227,6 +229,8 @@ spec:
           subPath: app.conf
         - name: login
           mountPath: /login
+        - name: memory
+          mountPath: /memory
   volumes:
     - name: app
       configMap:
@@ -235,6 +239,10 @@ spec:
       secret:
         secretName: login
         defaultMode: 0400
+    - name: memory
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
 MANIFEST
     local state='jsonpath={.status.containerStatuses[0].state'
     admin wait --for="$state.waiting.reason}=CreateContainerConfigError" pod/configured \

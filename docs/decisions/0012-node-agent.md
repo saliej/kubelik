@@ -27,6 +27,10 @@ large program with many features that a personal machine does not need. Konex su
 - **Network.** Pods are connected to the bridge `knx0` with addresses from 10.42.0.0/24. Outgoing
   connections use the address of the host. The nftables table `konex` lets Pods reach each other
   through host ports.
+- **Volumes in memory.** An `emptyDir` with `medium: Memory` is a `tmpfs` with the size in
+  `sizeLimit`, or else with the size of the memory of the node. Its contents count towards the memory
+  limit of the container that writes them. Pods are only removed after these are unmounted, and never
+  while something else is mounted in their directory.
 - **Images.** containerd downloads images, with the credentials in `imagePullSecrets` that match the
   registry. After a failure, changed credentials are tried at once. The agent also imports the archives (`*.tar`) in
   `$dataDir/images/` when it starts, for machines without a network.

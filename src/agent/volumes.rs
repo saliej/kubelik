@@ -288,7 +288,7 @@ fn token(context: &Context, source: &Value, file: &Path) -> Result<String, Strin
 /// The contents of a file that describes the Pod.
 fn information(context: &Context, item: &Value) -> Option<String> {
     if !item["resourceFieldRef"].is_null() {
-        return spec::resource_field(context.pod, &Value::Null, &item["resourceFieldRef"]);
+        return spec::resource_field(context, &Value::Null, &item["resourceFieldRef"]);
     }
     let path = text(item, &["fieldRef", "fieldPath"]);
     let Some(list @ ("labels" | "annotations")) = path.strip_prefix("metadata.") else {
@@ -417,6 +417,7 @@ mod tests {
             directory: directory.to_owned(),
             host_address: String::new(),
             pod_address: String::new(),
+            capacity: &Value::Null,
             systemd: true,
             resolver: String::new(),
             namespace: None,

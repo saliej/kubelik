@@ -113,7 +113,7 @@ pub(super) fn describe(
     registry: &Registry,
     name: &str,
     address: IpAddr,
-    data: &Path,
+    capacity: &Value,
     runtime: &str,
 ) -> Result<(), ApiError> {
     let read = |path: &str| {
@@ -122,13 +122,6 @@ pub(super) fn describe(
             .trim()
             .to_owned()
     };
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    let capacity = json!({
-        "cpu": cpus.to_string(),
-        "memory": format!("{}Ki", total_memory(&read("/proc/meminfo"))),
-        "ephemeral-storage": format!("{}Ki", total_storage(data)),
-        "pods": MAX_PODS.to_string(),
-    });
     let version = format!("v{KUBERNETES_VERSION}+konex-{VERSION}");
     let patch = json!({"status": {
         "capacity": capacity,
@@ -151,6 +144,18 @@ pub(super) fn describe(
         },
     }});
     patch_status(registry, name, &patch)
+}
+
+/// The resources of the machine. Pods can use all of them.
+pub(super) fn capacity(data: &Path) -> Value {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let memory = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    json!({
+        "cpu": cpus.to_string(),
+        "memory": format!("{}Ki", total_memory(&memory)),
+        "ephemeral-storage": format!("{}Ki", total_storage(data)),
+        "pods": MAX_PODS.to_string(),
+    })
 }
 
 /// The total memory in KiB.

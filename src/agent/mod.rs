@@ -77,6 +77,8 @@ struct Node {
     address: IpAddr,
     /// Contains a directory for each Pod.
     pods: PathBuf,
+    /// The resources of this machine.
+    capacity: Value,
     systemd: bool,
     namespace: Option<Namespace>,
 }
@@ -94,6 +96,7 @@ impl Node {
             tokens: tokens.clone(),
             address: node::address(settings.address),
             pods: runtime.data.join("pods"),
+            capacity: node::capacity(&settings.data_dir),
             systemd: runtime.uses_systemd(),
             namespace: runtime.namespace.clone(),
         }
@@ -231,15 +234,22 @@ async fn work(
     runtime
         .import_images(&settings.data_dir.join("images"))
         .await?;
-    let address = node::address(settings.address);
+    let node = Arc::new(Node::new(&registry, &tokens, settings, runtime));
     {
-        let (registry, name, version) = (registry.clone(), name.clone(), version.clone());
-        let data = settings.data_dir.clone();
-        blocking(move || node::describe(&registry, &name, address, &data, &version)).await?;
+        let (node, name, version) = (node.clone(), name.clone(), version.clone());
+        let describe = move || {
+            let Node {
+                registry,
+                address,
+                capacity,
+                ..
+            } = &*node;
+            node::describe(registry, &name, *address, capacity, &version)
+        };
+        blocking(describe).await?;
     }
     info!("node {name} runs pods with {version}");
 
-    let node = Arc::new(Node::new(&registry, &tokens, settings, runtime));
     let (events, containers) = mpsc::channel(100);
     // Dropping the set ends the tasks.
     let mut tasks = JoinSet::new();
