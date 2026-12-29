@@ -1,5 +1,7 @@
 //! Direct access to containers for clients of the API: logs, commands, and ports.
 
+use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -7,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
@@ -164,17 +166,10 @@ impl Access {
         };
         let url = url.map_err(unavailable)?;
         let (port, path) = split_url(&url)
-            .ok_or_else(|| ApiError::internal(&std::io::Error::other("unexpected URL")))?;
-        let connection: Box<dyn Connection> = match &self.namespace {
-            Some(namespace) => {
-                let connection = connect_inside(namespace, port);
-                Box::new(connection.map_err(|error| ApiError::internal(&error))?)
-            }
-            None => {
-                let connection = TcpStream::connect(("127.0.0.1", port)).await;
-                Box::new(connection.map_err(|error| ApiError::internal(&error))?)
-            }
-        };
+            .ok_or_else(|| ApiError::internal(&io::Error::other("unexpected URL")))?;
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let connection = connect(self.namespace.as_ref(), address).await;
+        let connection = connection.map_err(|error| ApiError::internal(&error))?;
         Ok((connection, path.to_owned()))
     }
 
@@ -266,18 +261,38 @@ fn split_url(url: &str) -> Option<(u16, &str)> {
     Some((port, &rest[address.len()..]))
 }
 
-/// Connect to a port that is only reachable in the namespace of a regular user.
-fn connect_inside(namespace: &Namespace, port: u16) -> std::io::Result<UnixStream> {
+/// Connect to an address that Pods and containerd use. For a regular user, it is only reachable in
+/// the namespace of the containers.
+pub(super) async fn connect(
+    namespace: Option<&Namespace>,
+    address: SocketAddr,
+) -> io::Result<Box<dyn Connection>> {
+    let Some(namespace) = namespace else {
+        return Ok(Box::new(TcpStream::connect(address).await?));
+    };
     let (own, other) = std::os::unix::net::UnixStream::pair()?;
-    let mut command = tokio::process::Command::from(namespace.connect(port)?);
-    let mut child = command
+    let mut child = tokio::process::Command::from(namespace.connect(address)?)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(other)))
         .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
+    own.set_nonblocking(true)?;
+    let mut own = UnixStream::from_std(own)?;
+    // The helper sends one byte as soon as it is connected.
+    if own.read_exact(&mut [0]).await.is_err() {
+        let mut message = String::new();
+        if let Some(mut errors) = child.stderr.take() {
+            errors.read_to_string(&mut message).await?;
+        }
+        child.wait().await?;
+        let message = message.trim();
+        let message = message.strip_prefix("error: ").unwrap_or(message);
+        return Err(io::Error::other(message.to_owned()));
+    }
     // It ends together with the connection.
     tokio::spawn(async move { child.wait().await });
-    own.set_nonblocking(true)?;
-    UnixStream::from_std(own)
+    Ok(Box::new(own))
 }
 
 #[cfg(test)]

@@ -290,6 +290,70 @@ restarts_quickly() {
     "$@" && echo "$((SECONDS - start)) s" && [ $((SECONDS - start)) -lt 8 ]
 }
 
+# probes_work: a pod becomes ready, breaks, and is restarted.
+probes_work() {
+    local restarts='jsonpath={.status.containerStatuses[0].restartCount}'
+    admin apply -f - <<'MANIFEST' &&
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probed
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sh, -c, "mkdir /www; exec httpd -f -p 80 -h /www"]
+      readinessProbe:
+        periodSeconds: 1
+        failureThreshold: 1
+        httpGet:
+          path: /ready
+          port: 80
+      livenessProbe:
+        periodSeconds: 1
+        failureThreshold: 1
+        exec:
+          command: [test, "!", -e, /www/broken]
+MANIFEST
+        ! admin wait --for=condition=Ready pod/probed --timeout 3s &&
+        admin exec probed -- touch /www/ready &&
+        admin wait --for=condition=Ready pod/probed --timeout 10s &&
+        admin exec probed -- touch /www/broken &&
+        admin wait --for="$restarts=1" pod/probed --timeout 20s &&
+        admin wait --for=condition=Ready=false pod/probed --timeout 10s &&
+        admin delete pod probed --timeout 30s && return
+    admin describe pod probed
+    return 1
+}
+
+# https_probes_work: use the API server, which only listens on the host, as the target.
+https_probes_work() {
+    admin apply -f - <<'MANIFEST' &&
+apiVersion: v1
+kind: Pod
+metadata:
+  name: https
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sleep, "3600"]
+      readinessProbe:
+        periodSeconds: 1
+        httpGet:
+          scheme: HTTPS
+          host: 127.0.0.1
+          port: 6443
+          path: /livez
+MANIFEST
+        admin wait --for=condition=Ready pod/https --timeout 10s &&
+        admin delete pod https --timeout 30s && return
+    admin describe pod https
+    return 1
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -411,6 +475,8 @@ check "a pod answers at its host port" host_port_answers
 check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "pods use ConfigMaps and Secrets" configuration_works
+check "probes work" probes_work
+check "HTTPS probes work" https_probes_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service
@@ -485,6 +551,7 @@ check "memory limits work in rootless pods" \
 check "a rootless pod can connect to the host" \
     pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "rootless pods use ConfigMaps and Secrets" configuration_works
+check "probes work in rootless pods" probes_work
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
 check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service

@@ -194,6 +194,21 @@ impl Client {
         Ok(self.runtime.clone().exec(request).await?.into_inner().url)
     }
 
+    /// Run a command until it ends.
+    pub(super) async fn run(
+        &self,
+        id: &str,
+        cmd: Vec<String>,
+        limit: Duration,
+    ) -> Result<v1::ExecSyncResponse, Status> {
+        let request = Request::new(v1::ExecSyncRequest {
+            container_id: id.to_owned(),
+            cmd,
+            timeout: limit.as_secs().try_into().unwrap_or(i64::MAX),
+        });
+        Ok(self.runtime.clone().exec_sync(request).await?.into_inner())
+    }
+
     pub(super) async fn attach(
         &self,
         container_id: String,

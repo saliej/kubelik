@@ -96,27 +96,9 @@ pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
 /// Features that the agent ignores. Users have to know about them.
 pub(super) fn unsupported(pod: &Value) -> Vec<&'static str> {
     let spec = at(pod, &["spec"]);
-    let containers = || {
-        ["initContainers", "containers"]
-            .into_iter()
-            .flat_map(|list| items(&spec[list]))
-    };
     let mut features = Vec::new();
-    for (key, name) in [
-        ("livenessProbe", "liveness probes"),
-        ("readinessProbe", "readiness probes"),
-        ("startupProbe", "startup probes"),
-        ("lifecycle", "lifecycle hooks"),
-    ] {
-        if containers().any(|container| !container[key].is_null()) {
-            features.push(name);
-        }
-    }
     if !items(&spec["imagePullSecrets"]).is_empty() {
         features.push("image pull secrets");
-    }
-    if !spec["activeDeadlineSeconds"].is_null() {
-        features.push("active deadlines");
     }
     features
 }

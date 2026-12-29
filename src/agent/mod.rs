@@ -7,6 +7,7 @@ mod logs;
 pub mod namespace;
 mod node;
 pub mod payload;
+mod probes;
 mod reset;
 mod spec;
 mod state;

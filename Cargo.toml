@@ -45,6 +45,7 @@ uuid = { version = "1", features = ["v4"] }
 x509-parser = { version = "0.18", features = ["verify-aws"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
 tempfile = "3"
 
 [profile.release]

@@ -895,3 +895,46 @@ fn references_to_configuration_are_checked() {
         ]
     );
 }
+
+#[test]
+fn probes_and_hooks_are_checked() {
+    let fixture = Fixture::new();
+    let mut document = pod("web");
+    document["spec"]["activeDeadlineSeconds"] = 0.into();
+    document["spec"]["initContainers"] = json!([
+        {"name": "once", "image": "a:1", "readinessProbe": {"exec": {"command": ["true"]}}},
+        {"name": "sidecar", "image": "a:1", "restartPolicy": "Always",
+         "startupProbe": {"tcpSocket": {"port": "web"}}},
+    ]);
+    let container = &mut document["spec"]["containers"][0];
+    container["livenessProbe"] = json!({"httpGet": {"port": 0}, "successThreshold": 2});
+    container["readinessProbe"] = json!({"periodSeconds": 0, "exec": {"command": []}});
+    container["startupProbe"] = json!({"grpc": {"port": 1}, "tcpSocket": {"port": 1}});
+    container["lifecycle"] = json!({"preStop": {"tcpSocket": {"port": 1}}});
+    let error = fixture
+        .try_create(&pods("default"), document)
+        .expect_err("invalid");
+    assert_eq!(
+        fields(&error),
+        [
+            "spec.activeDeadlineSeconds",
+            "spec.initContainers[0].readinessProbe",
+            "spec.containers[0].livenessProbe.httpGet.port",
+            "spec.containers[0].livenessProbe.successThreshold",
+            "spec.containers[0].readinessProbe.exec.command",
+            "spec.containers[0].readinessProbe.periodSeconds",
+            "spec.containers[0].startupProbe",
+            "spec.containers[0].lifecycle.preStop",
+        ]
+    );
+    let mut document = pod("web");
+    document["spec"]["containers"][0]["livenessProbe"] = json!({"httpGet": {"port": 80}});
+    let created = fixture.create(&pods("default"), document);
+    assert_eq!(
+        created["spec"]["containers"][0]["livenessProbe"],
+        json!({
+            "httpGet": {"port": 80, "path": "/", "scheme": "HTTP"},
+            "timeoutSeconds": 1, "periodSeconds": 10, "successThreshold": 1, "failureThreshold": 3,
+        })
+    );
+}

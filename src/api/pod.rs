@@ -87,10 +87,22 @@ fn set_container_defaults(container: &mut Value, host_network: bool) {
         set_default(probe, "periodSeconds", 10);
         set_default(probe, "successThreshold", 1);
         set_default(probe, "failureThreshold", 3);
-        if let Some(request) = probe.get_mut("httpGet") {
-            set_default(request, "path", "/");
-            set_default(request, "scheme", "HTTP");
+        set_handler_defaults(probe);
+    }
+    for hook in ["postStart", "preStop"] {
+        if let Some(hook) = container.pointer_mut(&format!("/lifecycle/{hook}")) {
+            set_handler_defaults(hook);
         }
+    }
+}
+
+fn set_handler_defaults(handler: &mut Value) {
+    if let Some(request) = handler.get_mut("httpGet") {
+        set_default(request, "path", "/");
+        set_default(request, "scheme", "HTTP");
+    }
+    if let Some(call) = handler.get_mut("grpc") {
+        set_default(call, "service", "");
     }
 }
 
@@ -147,6 +159,7 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
         causes,
     );
     not_negative(spec, "terminationGracePeriodSeconds", field, causes);
+    at_least_one(spec, "activeDeadlineSeconds", field, causes);
 
     let mut volumes = HashSet::new();
     unique_names(
@@ -177,7 +190,10 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
         let field = format!("{field}.{list}");
         unique_names(&spec[list], &field, &mut names, causes);
         for (index, container) in items(&spec[list]).iter().enumerate() {
-            validate_container(container, &format!("{field}[{index}]"), &volumes, causes);
+            let field = format!("{field}[{index}]");
+            validate_container(container, &field, &volumes, causes);
+            let ends = list == "initContainers" && container["restartPolicy"] != "Always";
+            validate_health(container, &field, ends, causes);
         }
     }
 }
@@ -398,6 +414,91 @@ fn validate_container(
         &format!("{field}.resources"),
         causes,
     );
+}
+
+fn at_least_one(document: &Value, key: &str, field: &str, causes: &mut Vec<Cause>) {
+    let value = &document[key];
+    if value.as_i64().is_some_and(|number| number < 1) {
+        let detail = "must be greater than 0";
+        causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
+    }
+}
+
+/// Check probes and hooks. Init containers that end cannot have any.
+fn validate_health(container: &Value, field: &str, ends: bool, causes: &mut Vec<Cause>) {
+    for (list, keys) in [
+        ("", &["livenessProbe", "readinessProbe", "startupProbe"][..]),
+        ("lifecycle", &["postStart", "preStop"]),
+    ] {
+        for key in keys {
+            let path: Vec<_> = [list, key]
+                .into_iter()
+                .filter(|key| !key.is_empty())
+                .collect();
+            let handler = at(container, &path);
+            let field = format!("{field}.{}", path.join("."));
+            if handler.is_null() {
+                continue;
+            }
+            if ends {
+                let detail = "may not be set for init containers without restartPolicy=Always";
+                causes.push(Cause::forbidden(field, detail));
+                continue;
+            }
+            validate_handler(handler, &field, list.is_empty(), causes);
+            not_negative(handler, "initialDelaySeconds", &field, causes);
+            for key in [
+                "timeoutSeconds",
+                "periodSeconds",
+                "successThreshold",
+                "failureThreshold",
+                "terminationGracePeriodSeconds",
+            ] {
+                at_least_one(handler, key, &field, causes);
+            }
+            let threshold = &handler["successThreshold"];
+            if *key != "readinessProbe" && threshold.as_i64().is_some_and(|count| count > 1) {
+                let field = format!("{field}.successThreshold");
+                causes.push(Cause::invalid(field, threshold, "must be 1"));
+            }
+        }
+    }
+}
+
+fn validate_handler(handler: &Value, field: &str, is_probe: bool, causes: &mut Vec<Cause>) {
+    let kinds: &[&str] = if is_probe {
+        &["exec", "httpGet", "tcpSocket", "grpc"]
+    } else {
+        &["exec", "httpGet", "sleep"]
+    };
+    let used: Vec<_> = kinds
+        .iter()
+        .filter(|kind| !handler[**kind].is_null())
+        .collect();
+    match used.as_slice() {
+        [single] => {
+            let field = format!("{field}.{single}");
+            let action = &handler[**single];
+            if **single == "exec" && items(&action["command"]).is_empty() {
+                causes.push(Cause::required(format!("{field}.command"), ""));
+            }
+            if ["httpGet", "tcpSocket", "grpc"].contains(single) {
+                let port = &action["port"];
+                let is_valid = match port.as_i64() {
+                    Some(number) => (1..=65535).contains(&number),
+                    None => port.as_str().is_some_and(|name| !name.is_empty()),
+                };
+                if !is_valid {
+                    let detail = "must be between 1 and 65535, or the name of a port";
+                    causes.push(Cause::invalid(format!("{field}.port"), port, detail));
+                }
+            }
+        }
+        _ => {
+            let detail = format!("must specify exactly one of {}", kinds.join(", "));
+            causes.push(Cause::required(field, &detail));
+        }
+    }
 }
 
 fn validate_resources(resources: &Value, field: &str, causes: &mut Vec<Cause>) {

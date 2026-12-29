@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown};
 use std::os::unix::process::CommandExt;
@@ -66,8 +67,8 @@ pub enum Internal {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<PathBuf>,
     },
-    /// Connect standard input, which must be a socket, to a port in the namespaces of a process
-    Connect { process: i32, port: u16 },
+    /// Connect standard input, which must be a socket, to an address in the namespaces of a process
+    Connect { process: i32, address: SocketAddr },
     /// Remove a directory and control groups in the namespaces of a process
     Remove {
         process: i32,
@@ -105,9 +106,9 @@ pub fn run(step: Internal) -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("no command"))?;
             Err(Command::new(program).args(arguments).exec())
         }
-        Internal::Connect { process, port } => {
+        Internal::Connect { process, address } => {
             enter(process)?;
-            connect(port)
+            connect(address)
         }
         Internal::Remove {
             process,
@@ -153,8 +154,9 @@ pub(super) fn share(directory: &Path, group: Option<u32>) -> io::Result<()> {
     fs::set_permissions(directory, fs::Permissions::from_mode(mode))
 }
 
-/// Pass on data between standard input and a port until both sides are finished.
-fn connect(port: u16) -> io::Result<()> {
+/// Pass on data between standard input and an address until both sides are finished. The first byte
+/// tells the other side that there is a connection.
+fn connect(address: SocketAddr) -> io::Result<()> {
     let socket = io::stdin().as_fd().try_clone_to_owned()?;
     let socket = std::os::unix::net::UnixStream::from(socket);
     socket.set_nonblocking(true)?;
@@ -163,7 +165,8 @@ fn connect(port: u16) -> io::Result<()> {
         .build()?
         .block_on(async {
             let mut socket = UnixStream::from_std(socket)?;
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+            let mut stream = TcpStream::connect(address).await?;
+            socket.write_all(b"1").await?;
             copy_bidirectional(&mut socket, &mut stream).await?;
             Ok(())
         })
@@ -286,13 +289,13 @@ impl Namespace {
         Ok(command)
     }
 
-    /// A command that connects its standard input to a port in the namespaces.
-    pub(super) fn connect(&self, port: u16) -> io::Result<Command> {
+    /// A command that connects its standard input to an address in the namespaces.
+    pub(super) fn connect(&self, address: SocketAddr) -> io::Result<Command> {
         let mut command = Command::new(this_program());
         command
             .args(["internal", "connect"])
             .arg(self.running()?.process.to_string())
-            .arg(port.to_string());
+            .arg(address.to_string());
         Ok(command)
     }
 

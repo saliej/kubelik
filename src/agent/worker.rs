@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use serde_json::{Value, json};
@@ -15,18 +15,21 @@ use tracing::{debug, warn};
 
 use super::cri::v1::{self, ContainerState};
 use super::cri::{Container, Observed};
+use super::probes::{self, HealthMap, Monitor, Target};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
 use super::{Error, Node, blocking, containerd, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
-use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Scope};
+use crate::api::{DeleteOptions, FieldValidation, PODS, Part, PatchType, Registry, Scope};
 use crate::controllers::{EventKind, record};
 
 const COMPONENT: &str = "kubelet";
 const RETRY: StdDuration = StdDuration::from_secs(5);
 /// The delay after an error that somebody has to fix, for example a missing ConfigMap.
 const CONFIGURATION_RETRY: Duration = Duration::seconds(10);
+/// Hooks that run after the start have no limit upstream, but nothing should block forever.
+const HOOK_LIMIT: StdDuration = StdDuration::from_secs(3600);
 const CONFIGURATION_ERROR: &str = "CreateContainerConfigError";
 /// Workers check their Pod this often even if no change was reported.
 const RESYNC: StdDuration = StdDuration::from_secs(60);
@@ -59,6 +62,24 @@ impl Identity {
     }
 }
 
+/// Record an event about a Pod. Failures are not important enough to stop the caller.
+pub(super) async fn send_event(
+    registry: &Arc<Registry>,
+    pod: &Value,
+    kind: EventKind,
+    reason: &'static str,
+    message: String,
+) {
+    let (registry, pod) = (registry.clone(), pod.clone());
+    let result = blocking(move || {
+        record(&registry, &pod, COMPONENT, kind, reason, &message);
+        Ok(())
+    });
+    if let Err(error) = result.await {
+        debug!("cannot record an event: {error}");
+    }
+}
+
 pub(super) struct Worker {
     node: Arc<Node>,
     identity: Identity,
@@ -74,6 +95,34 @@ pub(super) struct Worker {
     /// Why containers do not run, by container name.
     waiting: HashMap<String, (String, String)>,
     has_warned: bool,
+    /// The probes of running containers, by container ID.
+    monitors: HashMap<String, Monitor>,
+    /// Containers whose hook for their end was already run.
+    ending: Mutex<HashSet<String>>,
+}
+
+/// All containers of a Pod.
+fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
+    ["initContainers", "containers"]
+        .into_iter()
+        .flat_map(|list| items(at(pod, &["spec", list])))
+}
+
+/// The seconds that containers get to stop.
+fn grace_period(pod: &Value) -> i64 {
+    let grace = at(pod, &["spec", "terminationGracePeriodSeconds"]).as_i64();
+    grace.unwrap_or(30)
+}
+
+/// The time at which a Pod has to end.
+fn deadline(pod: &Value) -> Option<OffsetDateTime> {
+    let seconds = at(pod, &["spec", "activeDeadlineSeconds"]).as_i64()?;
+    let start = parse_timestamp(text(pod, &["status", "startTime"]))?;
+    start.checked_add(Duration::seconds(seconds))
+}
+
+fn earliest(a: Option<OffsetDateTime>, b: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+    a.into_iter().chain(b).min()
 }
 
 /// What the worker does after a pass.
@@ -95,6 +144,8 @@ impl Worker {
             seen: HashSet::new(),
             waiting: HashMap::new(),
             has_warned: false,
+            monitors: HashMap::new(),
+            ending: Mutex::default(),
         }
     }
 
@@ -136,14 +187,7 @@ impl Worker {
     }
 
     async fn event(&self, pod: &Value, kind: EventKind, reason: &'static str, message: String) {
-        let (registry, pod) = (self.node.registry.clone(), pod.clone());
-        let result = blocking(move || {
-            record(&registry, &pod, COMPONENT, kind, reason, &message);
-            Ok(())
-        });
-        if let Err(error) = result.await {
-            debug!("cannot record an event: {error}");
-        }
+        send_event(&self.node.registry, pod, kind, reason, message).await;
     }
 
     fn directory(&self) -> PathBuf {
@@ -255,8 +299,14 @@ impl Worker {
         let client = &self.node.client;
         let observed = client.observe(&self.identity.uid).await?;
         self.count_exits(&observed);
-        let mut wake = None;
-        for step in state::next_steps(&pod, &observed) {
+        let deadline = deadline(&pod);
+        if deadline.is_some_and(|deadline| deadline <= OffsetDateTime::now_utc()) {
+            return self.exceed_deadline(&pod).await;
+        }
+        self.supervise(&pod, &observed).await?;
+        let health = self.health();
+        let mut wake = deadline;
+        for step in state::next_steps(&pod, &observed, &health) {
             match step {
                 Step::Finish => {
                     self.waiting.clear();
@@ -265,7 +315,7 @@ impl Worker {
                 Step::CreateSandbox => {
                     let now = OffsetDateTime::now_utc();
                     if let Some(time) = self.sandboxes.waits_until(now) {
-                        wake = Some(time);
+                        wake = earliest(wake, Some(time));
                         continue;
                     }
                     if let Err(error) = self.create_sandbox(&pod, &observed).await {
@@ -274,7 +324,7 @@ impl Worker {
                         self.event(&pod, kind, "FailedCreatePodSandBox", message)
                             .await;
                         self.sandboxes.fail(now);
-                        wake = self.sandboxes.waits_until(now);
+                        wake = earliest(wake, self.sandboxes.waits_until(now));
                         continue;
                     }
                     self.sandboxes = Backoff::default();
@@ -283,10 +333,7 @@ impl Worker {
                 }
                 Step::Start(container) => {
                     let time = self.start(&pod, container, &observed).await?;
-                    wake = match (wake, time) {
-                        (Some(a), Some(b)) => Some(std::cmp::min::<OffsetDateTime>(a, b)),
-                        (a, b) => a.or(b),
-                    };
+                    wake = earliest(wake, time);
                 }
             }
         }
@@ -294,6 +341,123 @@ impl Worker {
         self.rotate_logs(&observed).await;
         self.report(&pod).await?;
         Ok(Next::Wait(wake))
+    }
+
+    fn health(&self) -> HealthMap {
+        let monitors = self.monitors.iter();
+        monitors
+            .map(|(id, monitor)| (id.clone(), monitor.health()))
+            .collect()
+    }
+
+    /// Run the probes of all running containers, and stop those that do not work.
+    async fn supervise(&mut self, pod: &Value, observed: &Observed) -> Result<(), Error> {
+        let mut running = HashSet::new();
+        for container in containers(pod) {
+            let Some(latest) = observed.latest(container) else {
+                continue;
+            };
+            let status = &latest.status;
+            if !state::is_running(status) || !probes::has_probes(container) {
+                continue;
+            }
+            running.insert(status.id.clone());
+            let Some(monitor) = self.monitors.get(&status.id) else {
+                let health = state::health_of(pod, container, status, &HashMap::new());
+                let target = self.target(pod, container, status, observed).await?;
+                let monitor = Monitor::start(target, health, self.changes.clone());
+                self.monitors.insert(status.id.clone(), monitor);
+                continue;
+            };
+            let Some(kind) = monitor.failed() else {
+                continue;
+            };
+            let container_name = text(container, &["name"]);
+            let message =
+                format!("Container {container_name} failed {kind} probe, will be restarted");
+            self.event(pod, EventKind::Normal, "Killing", message).await;
+            let probe = &container[format!("{kind}Probe")];
+            let grace = probe["terminationGracePeriodSeconds"].as_i64();
+            let grace = grace.unwrap_or_else(|| grace_period(pod));
+            self.end_container(pod, container, status, observed, grace)
+                .await?;
+            running.remove(&status.id);
+        }
+        self.monitors.retain(|id, _| running.contains(id));
+        Ok(())
+    }
+
+    /// Collect what probes and hooks need to reach a container.
+    async fn target(
+        &self,
+        pod: &Value,
+        container: &Value,
+        status: &v1::ContainerStatus,
+        observed: &Observed,
+    ) -> Result<Target, Error> {
+        let address = if spec::uses_host_network(pod) && self.node.namespace.is_some() {
+            // The namespace of a regular user has another address than the host.
+            "127.0.0.1".to_owned()
+        } else {
+            self.address(pod, observed).await?
+        };
+        Ok(Target {
+            node: self.node.clone(),
+            pod: pod.clone(),
+            container: container.clone(),
+            id: status.id.clone(),
+            address: address.parse().ok(),
+            started_at: state::from_nanoseconds(status.started_at),
+        })
+    }
+
+    /// Run the hook of a container for its end, and stop it. Both together take `grace` seconds.
+    async fn end_container(
+        &self,
+        pod: &Value,
+        container: &Value,
+        status: &v1::ContainerStatus,
+        observed: &Observed,
+        grace: i64,
+    ) -> Result<(), Error> {
+        let start = OffsetDateTime::now_utc();
+        let hook = at(container, &["lifecycle", "preStop"]);
+        // Shortening the time of a Pod starts this again.
+        let is_first = || {
+            let mut ending = self.ending.lock().unwrap_or_else(PoisonError::into_inner);
+            ending.insert(status.id.clone())
+        };
+        if !hook.is_null() && grace > 0 && is_first() {
+            let target = self.target(pod, container, status, observed).await?;
+            let limit = StdDuration::from_secs(grace.unsigned_abs());
+            if let Err(error) = target.act(hook, limit).await {
+                let message = format!("PreStopHook failed: {error}");
+                target.event("FailedPreStopHook", message).await;
+            }
+        }
+        let used = (OffsetDateTime::now_utc() - start).whole_seconds();
+        // As in upstream, a slow hook does not take all the time from the container.
+        let least = if hook.is_null() { 0 } else { grace.min(2) };
+        let remaining = (grace - used).max(least);
+        Ok(self
+            .node
+            .client
+            .stop_container(&status.id, remaining)
+            .await?)
+    }
+
+    /// End a Pod that ran longer than allowed.
+    async fn exceed_deadline(&mut self, pod: &Value) -> Result<Next, Error> {
+        self.monitors.clear();
+        self.waiting.clear();
+        let message = "Pod was active on the node longer than the specified deadline";
+        let kind = EventKind::Normal;
+        self.event(pod, kind, "DeadlineExceeded", message.to_owned())
+            .await;
+        self.stop(Some(pod)).await?;
+        let end = json!({"phase": "Failed", "reason": "DeadlineExceeded", "message": message});
+        self.report_with(pod, Some(&end)).await?;
+        Ok(Next::Wait(None))
     }
 
     /// Take containers into account that ended since the last pass.
@@ -610,11 +774,39 @@ impl Worker {
             .map_err(|status| ("RunContainerError", status.message().to_owned()))?;
         let message = format!("Started container {container_name}");
         self.event(pod, EventKind::Normal, "Started", message).await;
+
+        let hook = at(container, &["lifecycle", "postStart"]);
+        if hook.is_null() {
+            return Ok(());
+        }
+        let status = v1::ContainerStatus {
+            id: id.clone(),
+            ..Default::default()
+        };
+        let target = self.target(pod, container, &status, observed).await;
+        let target = target.map_err(|error| ("PostStartHookError", error.to_string()))?;
+        let result = tokio::select! {
+            result = target.act(hook, HOOK_LIMIT) => result,
+            () = self.wait_for_deletion() => Ok(()),
+        };
+        if let Err(error) = result {
+            let message = format!("PostStartHook failed: {error}");
+            target.event("FailedPostStartHook", message.clone()).await;
+            // Its end is handled like any other.
+            if let Err(status) = client.stop_container(&id, grace_period(pod)).await {
+                warn!("cannot stop a container: {}", status.message());
+            }
+        }
         Ok(())
     }
 
     /// Update the status of the Pod with the current state of the runtime.
     async fn report(&self, pod: &Value) -> Result<(), Error> {
+        self.report_with(pod, None).await
+    }
+
+    /// Like [`Self::report`], but some fields are already decided.
+    async fn report_with(&self, pod: &Value, decided: Option<&Value>) -> Result<(), Error> {
         let observed = self.node.client.observe(&self.identity.uid).await?;
         let address = self.address(pod, &observed).await?;
         let messages = observed
@@ -628,8 +820,12 @@ impl Worker {
             pod_address: &address,
             waiting: &self.waiting,
             messages: &messages,
+            health: &self.health(),
         };
-        let status = state::status(pod, &observed, &facts);
+        let mut status = state::status(pod, &observed, &facts);
+        for (key, value) in decided.and_then(Value::as_object).into_iter().flatten() {
+            status[key] = value.clone();
+        }
         let patch = json!({"metadata": {"uid": self.identity.uid}, "status": status});
         let (registry, identity) = (self.node.registry.clone(), self.identity.clone());
         blocking(move || {
@@ -667,11 +863,7 @@ impl Worker {
 
     /// Stop everything. With a Pod, its containers get the time to stop that it defines.
     async fn stop(&self, pod: Option<&Value>) -> Result<(), Error> {
-        let grace = pod.map_or(0, |pod| {
-            at(pod, &["spec", "terminationGracePeriodSeconds"])
-                .as_i64()
-                .unwrap_or(30)
-        });
+        let grace = pod.map_or(0, grace_period);
         self.stop_containers(pod, grace).await?;
         self.close_ports().await?;
         for sandbox in self.node.client.sandboxes(Some(&self.identity.uid)).await? {
@@ -703,7 +895,22 @@ impl Worker {
                     })
             });
             let stops: Vec<_> = stops
-                .map(|container| client.stop_container(&container.status.id, remaining))
+                .map(|container| async {
+                    let status = &container.status;
+                    let known = pod.and_then(|pod| {
+                        let name = &status.metadata.as_ref()?.name;
+                        let mut containers = containers(pod);
+                        let known = containers.find(|known| known["name"] == name.as_str())?;
+                        Some((pod, known))
+                    });
+                    match known {
+                        Some((pod, container)) => {
+                            self.end_container(pod, container, status, &observed, remaining)
+                                .await
+                        }
+                        None => Ok(client.stop_container(&status.id, remaining).await?),
+                    }
+                })
                 .collect();
             for result in futures_util::future::join_all(stops).await {
                 result?;
@@ -713,7 +920,8 @@ impl Worker {
     }
 
     /// Stop a Pod that is being deleted, and confirm that it is gone.
-    async fn delete(&self, pod: &Value) -> Result<Next, Error> {
+    async fn delete(&mut self, pod: &Value) -> Result<Next, Error> {
+        self.monitors.clear();
         let observed = self.node.client.observe(&self.identity.uid).await?;
         let running = observed
             .containers
