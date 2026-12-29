@@ -4,6 +4,8 @@
 
 mod document;
 mod error;
+mod event;
+mod lease;
 mod namespace;
 mod node;
 mod patch;
@@ -12,15 +14,19 @@ mod resource;
 mod selector;
 mod table;
 mod validation;
+mod workload;
 
 use std::collections::HashSet;
 use std::sync::{PoisonError, RwLock};
 
 use serde_json::{Value, json};
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 pub use error::{ApiError, Cause};
-pub use resource::{RESOURCES, Resource};
+pub use resource::{
+    API_VERSION, DEPLOYMENTS, EVENTS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS, RESOURCES,
+    Resource,
+};
 pub use selector::Filter;
 pub use table::{RowObject, table};
 pub(crate) use validation::is_dns_subdomain;
@@ -30,7 +36,6 @@ use document::{
     at, has_finalizers, is_deleting, name, new_uid, object_mut, random_suffix, remove_metadata,
     set_metadata, text, timestamp, unknown_fields,
 };
-use resource::{NAMESPACES, PODS};
 
 /// How often a generated name is replaced when it is already taken.
 const NAME_ATTEMPTS: usize = 8;
@@ -45,11 +50,15 @@ pub struct Scope {
 impl Scope {
     fn key(&self, name: &str) -> ResourceKey {
         let namespace = self.namespace.as_deref().unwrap_or_default();
-        ResourceKey::new("", self.resource.plural, namespace, name)
+        ResourceKey::new(self.resource.group, self.resource.plural, namespace, name)
     }
 
     fn selector(&self) -> Selector {
-        Selector::new("", self.resource.plural, self.namespace.as_deref())
+        Selector::new(
+            self.resource.group,
+            self.resource.plural,
+            self.namespace.as_deref(),
+        )
     }
 }
 
@@ -325,6 +334,25 @@ impl Registry {
         Ok(deleted)
     }
 
+    /// Remove events that happened more than an hour before `now`.
+    pub fn expire_events(&self, now: OffsetDateTime) -> Result<(), ApiError> {
+        let scope = Scope {
+            resource: &EVENTS,
+            namespace: None,
+        };
+        for object in self.store.list(&scope.selector())?.items {
+            if !event::is_expired(&object.value, now) {
+                continue;
+            }
+            match self.store.delete(&object.key, Some(object.revision)) {
+                // It happened again or somebody else removed it.
+                Ok(_) | Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Remove an object, or mark it if something else has to finish first.
     fn mark_or_remove(
         &self,
@@ -567,7 +595,11 @@ fn set_identity(scope: &Scope, document: &mut Value) -> Result<(), ApiError> {
             "the body must be a Kubernetes object",
         ));
     }
-    for (field, expected) in [("apiVersion", "v1"), ("kind", resource.kind)] {
+    let api_version = resource.api_version();
+    for (field, expected) in [
+        ("apiVersion", api_version.as_str()),
+        ("kind", resource.kind),
+    ] {
         let actual = &document[field];
         if !actual.is_null() && actual != expected {
             return Err(ApiError::bad_request(format!(

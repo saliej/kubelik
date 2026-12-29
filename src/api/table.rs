@@ -5,6 +5,8 @@ use time::OffsetDateTime;
 
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
 use super::resource::Resource;
+use super::selector::format_selector;
+use super::workload::containers;
 
 /// What each row carries besides its cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,40 @@ pub fn table(
             ("Version", "string", 0),
             ("Internal-IP", "string", 1),
         ],
+        "Event" => &[
+            ("Last Seen", "string", 0),
+            ("Type", "string", 0),
+            ("Reason", "string", 0),
+            ("Object", "string", 0),
+            ("Message", "string", 0),
+            ("Count", "integer", 1),
+            ("Name", "string", 1),
+        ],
+        "Deployment" => &[
+            ("Name", "string", 0),
+            ("Ready", "string", 0),
+            ("Up-to-date", "integer", 0),
+            ("Available", "integer", 0),
+            ("Age", "string", 0),
+            ("Containers", "string", 1),
+            ("Images", "string", 1),
+            ("Selector", "string", 1),
+        ],
+        "ReplicaSet" => &[
+            ("Name", "string", 0),
+            ("Desired", "integer", 0),
+            ("Current", "integer", 0),
+            ("Ready", "integer", 0),
+            ("Age", "string", 0),
+            ("Containers", "string", 1),
+            ("Images", "string", 1),
+            ("Selector", "string", 1),
+        ],
+        "Lease" => &[
+            ("Name", "string", 0),
+            ("Holder", "string", 0),
+            ("Age", "string", 0),
+        ],
         "Namespace" => &[
             ("Name", "string", 0),
             ("Status", "string", 0),
@@ -52,8 +88,13 @@ pub fn table(
     let rows: Vec<_> = objects
         .iter()
         .map(|object| {
-            let age = age(object, now);
+            let age = age(text(object, &["metadata", "creationTimestamp"]), now);
             let cells = match resource.kind {
+                "Event" => event_cells(object, now),
+                "Deployment" | "ReplicaSet" => workload_cells(resource, object, age),
+                "Lease" => {
+                    json!([name(object), text(object, &["spec", "holderIdentity"]), age])
+                }
                 "Pod" => pod_cells(object, age),
                 "Node" => node_cells(object, age),
                 "Namespace" => {
@@ -168,8 +209,49 @@ fn node_cells(node: &Value, age: String) -> Value {
     ])
 }
 
-fn age(object: &Value, now: OffsetDateTime) -> String {
-    parse_timestamp(text(object, &["metadata", "creationTimestamp"])).map_or_else(
+fn event_cells(event: &Value, now: OffsetDateTime) -> Value {
+    let time = ["lastTimestamp", "eventTime", "firstTimestamp"]
+        .iter()
+        .map(|key| text(event, &[key]))
+        .find(|time| !time.is_empty())
+        .unwrap_or_default();
+    let object = &event["involvedObject"];
+    json!([
+        age(time, now),
+        event["type"],
+        event["reason"],
+        format!(
+            "{}/{}",
+            text(object, &["kind"]).to_lowercase(),
+            text(object, &["name"])
+        ),
+        text(event, &["message"]).trim(),
+        event["count"].as_i64().unwrap_or(1),
+        name(event),
+    ])
+}
+
+fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
+    let status = |key: &str| at(workload, &["status", key]).as_i64().unwrap_or(0);
+    let desired = at(workload, &["spec", "replicas"]).as_i64().unwrap_or(0);
+    let [names, images] = containers(workload);
+    let selector = format_selector(at(workload, &["spec", "selector"]));
+    let name = name(workload);
+    let ready = status("readyReplicas");
+    if resource.kind == "Deployment" {
+        let ready = format!("{ready}/{desired}");
+        let (updated, available) = (status("updatedReplicas"), status("availableReplicas"));
+        json!([
+            name, ready, updated, available, age, names, images, selector
+        ])
+    } else {
+        let current = status("replicas");
+        json!([name, desired, current, ready, age, names, images, selector])
+    }
+}
+
+fn age(timestamp: &str, now: OffsetDateTime) -> String {
+    parse_timestamp(timestamp).map_or_else(
         || "<unknown>".to_owned(),
         |created| short_duration((now - created).whole_seconds().max(0)),
     )

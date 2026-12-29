@@ -3,12 +3,13 @@
 use std::thread;
 
 use konex::api::{
-    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Registry, Resource,
-    RowObject, Scope, table,
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, PODS, Part, PatchType, RESOURCES,
+    Registry, RowObject, Scope, table,
 };
 use konex::datastore::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use time::{Duration, OffsetDateTime};
 
 struct Fixture {
     registry: Registry,
@@ -17,7 +18,10 @@ struct Fixture {
 
 fn scope(plural: &str, namespace: Option<&str>) -> Scope {
     Scope {
-        resource: Resource::find(plural).expect("resource"),
+        resource: RESOURCES
+            .into_iter()
+            .find(|resource| resource.plural == plural)
+            .expect("resource"),
         namespace: namespace.map(str::to_owned),
     }
 }
@@ -601,8 +605,7 @@ fn tables_show_what_kubectl_prints() {
              "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
         ]},
     });
-    let pods = Resource::find("pods").expect("pods");
-    let table = table(pods, &[web], json!({}), RowObject::Metadata);
+    let table = table(&PODS, &[web], json!({}), RowObject::Metadata);
     let row = &table["rows"][0];
     let cells = row["cells"].as_array().expect("cells");
     assert_eq!(
@@ -620,4 +623,141 @@ fn tables_show_what_kubectl_prints() {
     );
     assert_eq!(cells[5..7], [json!("10.0.0.1"), json!("node-1")]);
     assert_eq!(row["object"]["kind"], "PartialObjectMetadata");
+}
+
+fn deployment(name: &str) -> Value {
+    json!({
+        "metadata": {"name": name},
+        "spec": {
+            "selector": {"matchLabels": {"app": name}},
+            "template": {
+                "metadata": {"labels": {"app": name}},
+                "spec": {"containers": [{"name": "main", "image": "nginx:1"}]},
+            },
+        },
+    })
+}
+
+#[test]
+fn workloads_have_defaults_and_rules() {
+    let fixture = Fixture::new();
+    let scope = scope("deployments", Some("default"));
+    let created = fixture.create(&scope, deployment("web"));
+    assert_eq!(created["apiVersion"], "apps/v1");
+    let spec = &created["spec"];
+    assert_eq!(spec["replicas"], 1);
+    let rolling = json!({"maxSurge": "25%", "maxUnavailable": "25%"});
+    assert_eq!(
+        spec["strategy"],
+        json!({"type": "RollingUpdate", "rollingUpdate": rolling})
+    );
+    assert_eq!(spec["template"]["spec"]["restartPolicy"], "Always");
+
+    let check = |patch: Value, expected: &[&str]| {
+        let mut document = deployment("other");
+        let spec = document["spec"].as_object_mut().expect("spec");
+        spec.extend(patch.as_object().expect("object").clone());
+        let error = fixture.try_create(&scope, document).expect_err("invalid");
+        assert!(
+            error
+                .message
+                .starts_with("Deployment.apps \"other\" is invalid")
+        );
+        assert_eq!(fields(&error), expected, "{patch}");
+    };
+    check(json!({"replicas": -1}), &["spec.replicas"]);
+    check(json!({"selector": {}}), &["spec.selector"]);
+    check(
+        json!({"selector": {"matchLabels": {"app": "web"}}}),
+        &["spec.template.metadata.labels"],
+    );
+    check(
+        json!({"selector": {"matchExpressions": [{"key": "app", "operator": "Like"}]}}),
+        &["spec.selector"],
+    );
+    let zero = json!({"maxSurge": 0, "maxUnavailable": 0});
+    check(
+        json!({"strategy": {"rollingUpdate": zero}}),
+        &["spec.strategy.rollingUpdate.maxUnavailable"],
+    );
+    check(
+        json!({"strategy": {"type": "Recreate", "rollingUpdate": zero}}),
+        &["spec.strategy.rollingUpdate"],
+    );
+    let mut template = deployment("other")["spec"]["template"].clone();
+    template["spec"]["restartPolicy"] = "Never".into();
+    template["spec"]["containers"][0]["image"] = "".into();
+    check(
+        json!({"template": template}),
+        &[
+            "spec.template.spec.containers[0].image",
+            "spec.template.spec.restartPolicy",
+        ],
+    );
+
+    let selector = json!({"spec": {"selector": {"matchLabels": {"b": "c"}}}});
+    let error = fixture
+        .merge(&scope, "web", &selector)
+        .expect_err("immutable");
+    assert!(fields(&error).contains(&"spec.selector"));
+}
+
+#[test]
+fn pod_templates_merge_like_pods() {
+    let fixture = Fixture::new();
+    let scope = scope("deployments", Some("default"));
+    let mut document = deployment("web");
+    document["spec"]["template"]["spec"]["containers"] = json!([
+        {"name": "main", "image": "nginx:1"},
+        {"name": "helper", "image": "helper:1"},
+    ]);
+    fixture.create(&scope, document);
+    let change = json!([{"name": "main", "image": "nginx:2"}]);
+    let patch = json!({"spec": {"template": {"spec": {"containers": change}}}});
+    let (part, kind) = (Part::Main, PatchType::Strategic);
+    let written = fixture
+        .registry
+        .patch(&scope, "web", part, kind, &patch, FieldValidation::Strict)
+        .expect("patch");
+    let containers = &written.object["spec"]["template"]["spec"]["containers"];
+    assert_eq!(containers[0]["image"], "nginx:2");
+    assert_eq!(containers[1]["image"], "helper:1");
+    assert_eq!(written.object["metadata"]["generation"], 2);
+}
+
+#[test]
+fn events_expire_after_an_hour() {
+    let fixture = Fixture::new();
+    let scope = scope("events", Some("default"));
+    let event = json!({
+        "metadata": {"name": "web.1"},
+        "involvedObject": {"kind": "Pod", "namespace": "default", "name": "web"},
+        "reason": "Test",
+    });
+    let created = fixture.create(&scope, event.clone());
+    assert_eq!(created["type"], "Normal");
+    assert_eq!(
+        fixture.names(&scope, "", "involvedObject.name=web,type=Normal"),
+        ["web.1"]
+    );
+
+    let mut other = event;
+    other["metadata"]["name"] = "web.2".into();
+    other["involvedObject"]["namespace"] = "other".into();
+    let error = fixture
+        .try_create(&scope, other)
+        .expect_err("other namespace");
+    assert_eq!(fields(&error), ["involvedObject.namespace"]);
+
+    let now = OffsetDateTime::now_utc();
+    fixture
+        .registry
+        .expire_events(now + Duration::minutes(59))
+        .expect("expire");
+    assert!(fixture.exists(&scope, "web.1"));
+    fixture
+        .registry
+        .expire_events(now + Duration::minutes(61))
+        .expect("expire");
+    assert!(!fixture.exists(&scope, "web.1"));
 }

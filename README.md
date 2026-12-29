@@ -6,7 +6,7 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 
 The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
 
-**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Namespaces, Nodes, and Pods, but nothing runs the Pods yet. The scheduler, controllers, agent, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. `knx server` starts an API server with TLS and client certificates that stores Pods, Deployments, and other objects, but nothing runs the Pods yet. The scheduler, controllers, agent, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
 
 ## Build and test
 

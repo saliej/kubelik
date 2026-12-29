@@ -80,21 +80,11 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
         _ => {}
     }
 
-    let labels = at(document, &["metadata", "labels"]).as_object();
-    for (key, value) in labels.into_iter().flatten() {
-        if !is_qualified_name(key) {
-            let key = Value::from(key.as_str());
-            causes.push(Cause::invalid("metadata.labels", &key, QUALIFIED_RULE));
-        }
-        if !value.as_str().is_some_and(is_label_value) {
-            causes.push(Cause::invalid(
-                "metadata.labels",
-                value,
-                "must be empty or at most 63 alphanumeric characters, '-', '_' or '.', and must \
-                 start and end with an alphanumeric character",
-            ));
-        }
-    }
+    labels(
+        at(document, &["metadata", "labels"]),
+        "metadata.labels",
+        causes,
+    );
 
     let annotations = at(document, &["metadata", "annotations"]).as_object();
     let mut size = 0;
@@ -121,6 +111,32 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
             let field = format!("metadata.finalizers[{index}]");
             causes.push(Cause::invalid(field, finalizer, QUALIFIED_RULE));
         }
+    }
+}
+
+pub(super) fn labels(labels: &Value, field: &str, causes: &mut Vec<Cause>) {
+    for (key, value) in labels.as_object().into_iter().flatten() {
+        if !is_qualified_name(key) {
+            let key = Value::from(key.as_str());
+            causes.push(Cause::invalid(field, &key, QUALIFIED_RULE));
+        }
+        if !value.as_str().is_some_and(is_label_value) {
+            causes.push(Cause::invalid(
+                field,
+                value,
+                "must be empty or at most 63 alphanumeric characters, '-', '_' or '.', and must \
+                 start and end with an alphanumeric character",
+            ));
+        }
+    }
+}
+
+/// Check an optional number.
+pub(super) fn not_negative(document: &Value, key: &str, field: &str, causes: &mut Vec<Cause>) {
+    let value = &document[key];
+    if value.as_i64().is_some_and(|number| number < 0) {
+        let detail = "must be greater than or equal to 0";
+        causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
     }
 }
 

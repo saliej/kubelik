@@ -1,21 +1,29 @@
 //! The resource types that the API serves.
 
-use k8s_openapi::api::core::v1::{Namespace, Node, Pod};
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::coordination::v1::Lease;
+use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::error::Cause;
-use super::{namespace, node, pod};
+use super::{event, lease, namespace, node, pod, workload};
+
+/// The only version of all groups so far.
+pub const API_VERSION: &str = "v1";
 
 /// How one resource type behaves. Everything else is the same for all types.
 pub struct Resource {
+    /// Empty for the core group.
+    pub group: &'static str,
     pub kind: &'static str,
     pub plural: &'static str,
     pub singular: &'static str,
     pub short_names: &'static [&'static str],
     pub categories: &'static [&'static str],
     pub namespaced: bool,
+    pub has_status: bool,
     /// Converts a document to the Kubernetes type and back, which drops unknown fields.
     pub(super) decode: fn(&Value) -> Result<Value, String>,
     /// Sets the initial state of a new object.
@@ -30,45 +38,56 @@ pub struct Resource {
     pub(super) has_generation: bool,
 }
 
-pub(super) static NAMESPACES: Resource = Resource {
+/// Values for everything that a type does not define itself.
+const BASE: Resource = Resource {
+    group: "",
+    kind: "",
+    plural: "",
+    singular: "",
+    short_names: &[],
+    categories: &[],
+    namespaced: true,
+    has_status: true,
+    decode: |document| Ok(document.clone()),
+    prepare: |_| {},
+    set_defaults: |_| {},
+    validate: |_, _| {},
+    validate_update: |_, _, _| {},
+    selectable_fields: &[],
+    has_generation: false,
+};
+
+pub static NAMESPACES: Resource = Resource {
     kind: "Namespace",
     plural: "namespaces",
     singular: "namespace",
     short_names: &["ns"],
-    categories: &[],
     namespaced: false,
     decode: decode::<Namespace>,
     prepare: namespace::prepare,
     set_defaults: namespace::set_defaults,
-    validate: namespace::validate,
-    validate_update: |_, _, _| {},
     selectable_fields: &["status.phase"],
-    has_generation: false,
+    ..BASE
 };
 
-pub(super) static NODES: Resource = Resource {
+pub static NODES: Resource = Resource {
     kind: "Node",
     plural: "nodes",
     singular: "node",
     short_names: &["no"],
-    categories: &[],
     namespaced: false,
     decode: decode::<Node>,
-    prepare: |_| {},
-    set_defaults: |_| {},
     validate: node::validate,
-    validate_update: |_, _, _| {},
     selectable_fields: &["spec.unschedulable"],
-    has_generation: false,
+    ..BASE
 };
 
-pub(super) static PODS: Resource = Resource {
+pub static PODS: Resource = Resource {
     kind: "Pod",
     plural: "pods",
     singular: "pod",
     short_names: &["po"],
     categories: &["all"],
-    namespaced: true,
     decode: decode::<Pod>,
     prepare: pod::prepare,
     set_defaults: pod::set_defaults,
@@ -83,20 +102,133 @@ pub(super) static PODS: Resource = Resource {
         "status.podIP",
     ],
     has_generation: true,
+    ..BASE
 };
 
-/// All types of the core group, version v1.
-pub static RESOURCES: [&Resource; 3] = [&NAMESPACES, &NODES, &PODS];
+pub static EVENTS: Resource = Resource {
+    kind: "Event",
+    plural: "events",
+    singular: "event",
+    short_names: &["ev"],
+    has_status: false,
+    decode: decode::<Event>,
+    set_defaults: event::set_defaults,
+    validate: event::validate,
+    selectable_fields: &[
+        "involvedObject.apiVersion",
+        "involvedObject.fieldPath",
+        "involvedObject.kind",
+        "involvedObject.name",
+        "involvedObject.namespace",
+        "involvedObject.uid",
+        "reason",
+        "reportingComponent",
+        "type",
+    ],
+    ..BASE
+};
+
+pub static DEPLOYMENTS: Resource = Resource {
+    group: "apps",
+    kind: "Deployment",
+    plural: "deployments",
+    singular: "deployment",
+    short_names: &["deploy"],
+    categories: &["all"],
+    decode: decode::<Deployment>,
+    prepare: |deployment| deployment["status"] = json!({}),
+    set_defaults: workload::set_deployment_defaults,
+    validate: workload::validate_deployment,
+    validate_update: workload::validate_update,
+    has_generation: true,
+    ..BASE
+};
+
+pub static REPLICA_SETS: Resource = Resource {
+    group: "apps",
+    kind: "ReplicaSet",
+    plural: "replicasets",
+    singular: "replicaset",
+    short_names: &["rs"],
+    categories: &["all"],
+    decode: decode::<ReplicaSet>,
+    prepare: |set| set["status"] = json!({"replicas": 0}),
+    set_defaults: workload::set_defaults,
+    validate: workload::validate,
+    validate_update: workload::validate_update,
+    selectable_fields: &["status.replicas"],
+    has_generation: true,
+    ..BASE
+};
+
+pub static LEASES: Resource = Resource {
+    group: "coordination.k8s.io",
+    kind: "Lease",
+    plural: "leases",
+    singular: "lease",
+    has_status: false,
+    decode: decode::<Lease>,
+    validate: lease::validate,
+    ..BASE
+};
+
+/// All types, sorted by group.
+pub static RESOURCES: [&Resource; 7] = [
+    &EVENTS,
+    &NAMESPACES,
+    &NODES,
+    &PODS,
+    &DEPLOYMENTS,
+    &REPLICA_SETS,
+    &LEASES,
+];
 
 impl Resource {
-    pub fn find(plural: &str) -> Option<&'static Resource> {
+    pub fn find(group: &str, plural: &str) -> Option<&'static Resource> {
+        Self::in_group(group).find(|resource| resource.plural == plural)
+    }
+
+    pub fn in_group(group: &str) -> impl Iterator<Item = &'static Resource> {
         RESOURCES
             .into_iter()
-            .find(|resource| resource.plural == plural)
+            .filter(move |resource| resource.group == group)
+    }
+
+    /// The names of all groups except the core group.
+    pub fn groups() -> Vec<&'static str> {
+        let mut groups: Vec<_> = RESOURCES
+            .iter()
+            .map(|resource| resource.group)
+            .filter(|group| !group.is_empty())
+            .collect();
+        groups.dedup();
+        groups
+    }
+
+    /// The value of `apiVersion` for objects in a group.
+    pub fn group_version(group: &str) -> String {
+        if group.is_empty() {
+            API_VERSION.to_owned()
+        } else {
+            format!("{group}/{API_VERSION}")
+        }
+    }
+
+    pub fn api_version(&self) -> String {
+        Self::group_version(self.group)
     }
 
     pub fn list_kind(&self) -> String {
         format!("{}List", self.kind)
+    }
+
+    /// Add the group to a name for messages, such as `deployments.apps`.
+    pub(super) fn qualify(&self, name: &str) -> String {
+        if self.group.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}.{}", self.group)
+        }
     }
 
     /// Entries for the discovery document of the group.
@@ -107,21 +239,25 @@ impl Resource {
             "namespaced": self.namespaced,
             "kind": self.kind,
             "verbs": ["create", "delete", "get", "list", "patch", "update", "watch"],
-            "shortNames": self.short_names,
         });
-        if !self.categories.is_empty() {
-            main["categories"] = json!(self.categories);
+        for (key, values) in [
+            ("shortNames", self.short_names),
+            ("categories", self.categories),
+        ] {
+            if !values.is_empty() {
+                main[key] = json!(values);
+            }
         }
-        let mut entries = vec![
-            main,
-            json!({
+        let mut entries = vec![main];
+        if self.has_status {
+            entries.push(json!({
                 "name": format!("{}/status", self.plural),
                 "singularName": "",
                 "namespaced": self.namespaced,
                 "kind": self.kind,
                 "verbs": ["get", "patch", "update"],
-            }),
-        ];
+            }));
+        }
         if self.kind == "Pod" {
             entries.push(json!({
                 "name": "pods/binding",

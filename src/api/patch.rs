@@ -31,10 +31,12 @@ enum ListStrategy {
     Union,
 }
 
-/// The strategies that Kubernetes declares for the fields of Pods, Nodes, and Namespaces.
+/// The strategies that Kubernetes declares for the fields of the supported types.
 fn list_strategy(path: &[&str]) -> ListStrategy {
     use ListStrategy::{MergeBy, Replace, Union};
     match path {
+        // Workloads contain the description of a Pod.
+        ["spec", "template", pod @ ..] => list_strategy(pod),
         ["metadata", "ownerReferences"] => MergeBy("uid"),
         ["metadata", "finalizers"] => Union,
         ["status", "conditions"] => MergeBy("type"),

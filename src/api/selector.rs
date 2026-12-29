@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::ApiError;
-use super::document::at;
+use super::document::{at, items, text};
 use super::resource::Resource;
 use super::validation::{is_label_value, is_qualified_name};
 
@@ -78,6 +78,62 @@ impl Filter {
             (actual == requirement.value) == requirement.equal
         })
     }
+}
+
+/// Evaluate a `LabelSelector` object, as used by workloads.
+pub(crate) fn matches_labels(selector: &Value, labels: &Value) -> Result<bool, String> {
+    let actual = |key: &str| labels.get(key).and_then(Value::as_str);
+    let wanted = selector["matchLabels"].as_object();
+    let mut matches = wanted
+        .into_iter()
+        .flatten()
+        .all(|(key, value)| actual(key).is_some_and(|actual| value == actual));
+    for expression in items(&selector["matchExpressions"]) {
+        let value = actual(text(expression, &["key"]));
+        let values = items(&expression["values"]);
+        let is_listed = value.is_some_and(|value| values.iter().any(|item| item == value));
+        let operator = text(expression, &["operator"]);
+        if ["In", "NotIn"].contains(&operator) == values.is_empty() {
+            return Err(format!(
+                "`values` must be specified for the operators In and NotIn only, not for {operator:?}"
+            ));
+        }
+        matches &= match operator {
+            "In" => is_listed,
+            "NotIn" => !is_listed,
+            "Exists" => value.is_some(),
+            "DoesNotExist" => value.is_none(),
+            _ => {
+                return Err(format!(
+                    "{operator:?} is not a valid label selector operator"
+                ));
+            }
+        };
+    }
+    Ok(matches)
+}
+
+/// Format a `LabelSelector` object like a selector on the command line.
+pub(super) fn format_selector(selector: &Value) -> String {
+    let labels = selector["matchLabels"].as_object().into_iter().flatten();
+    let labels = labels.map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or_default()));
+    let expressions = items(&selector["matchExpressions"])
+        .iter()
+        .map(|expression| {
+            let key = text(expression, &["key"]);
+            let values: Vec<_> = items(&expression["values"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let values = values.join(",");
+            match text(expression, &["operator"]) {
+                "In" => format!("{key} in ({values})"),
+                "NotIn" => format!("{key} notin ({values})"),
+                "DoesNotExist" => format!("!{key}"),
+                _ => key.to_owned(),
+            }
+        });
+    labels.chain(expressions).collect::<Vec<_>>().join(",")
 }
 
 fn contains(values: &[String], value: &str) -> bool {

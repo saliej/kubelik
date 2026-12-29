@@ -280,6 +280,11 @@ fn access_depends_on_the_client_certificate() {
         (None, "/api/v1/pods", 401),
         (Some("admin"), "/api/v1/pods", 200),
         (Some("node"), "/apis/", 403),
+        (Some("node"), "/apis/apps/v1", 200),
+        (Some("node"), "/apis/apps/v1/deployments", 403),
+        (Some("admin"), "/apis/apps/v1/deployments", 200),
+        (Some("admin"), "/apis/apps/v1/pods", 404),
+        (Some("admin"), "/apis//v1/pods", 404),
         (Some("admin"), "/api", 200),
         (Some("admin"), "/api/v1/secrets", 404),
     ] {
@@ -333,7 +338,7 @@ fn discovery_lists_the_resources() {
         .filter_map(|resource| resource["name"].as_str())
         .filter(|name| !name.contains('/'))
         .collect();
-    assert_eq!(names, ["namespaces", "nodes", "pods"]);
+    assert_eq!(names, ["events", "namespaces", "nodes", "pods"]);
 
     // kubectl does not create objects without this.
     let index = get("/openapi/v3");
@@ -343,7 +348,20 @@ fn discovery_lists_the_resources() {
     let patch = get(path)["paths"]["/api/v1/namespaces/{namespace}/pods/{name}"]["patch"].clone();
     assert_eq!(patch["x-kubernetes-group-version-kind"]["kind"], "Pod");
     assert_eq!(patch["parameters"][0]["name"], "fieldValidation");
-    assert_eq!(get("/apis")["groups"], json!([]));
+    let groups = get("/apis")["groups"].clone();
+    assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
+    assert_eq!(groups[1]["name"], "coordination.k8s.io");
+    assert_eq!(get("/apis/apps")["name"], "apps");
+    assert_eq!(get("/apis/apps/v1")["resources"][0]["name"], "deployments");
+    assert_eq!(get("/openapi/v3/apis/apps/v1")["openapi"], "3.0.0");
+    for path in [
+        "/apis/other",
+        "/apis/other/v1",
+        "/apis/apps/v2",
+        "/openapi/v3/apis/other/v1",
+    ] {
+        assert_eq!(server.get(Some("admin"), path).status, 404, "{path}");
+    }
 }
 
 #[test]

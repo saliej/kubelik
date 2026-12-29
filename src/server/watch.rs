@@ -152,7 +152,7 @@ impl Stream {
             self.next_bookmark = Some(Instant::now() + BOOKMARK_INTERVAL);
             let bookmark = json!({
                 "kind": self.resource.kind,
-                "apiVersion": "v1",
+                "apiVersion": self.resource.api_version(),
                 "metadata": {"resourceVersion": position.to_string()},
             });
             self.push("BOOKMARK", bookmark);

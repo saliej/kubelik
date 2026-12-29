@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 12 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 18 API, and 14 server
+- 13 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 21 API, and 14 server
   tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
@@ -22,8 +22,9 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Certificate authority, certificates, and administrator kubeconfig (ADR 0007).
 - `knx server`: TLS, client certificates, health checks, version, discovery, clean shutdown, and
   systemd readiness (ADR 0008).
-- API resources Namespace, Node, and Pod: reads, writes, patches, watches, validation, defaults,
-  and tables for `kubectl` (ADR 0009). Nothing runs the Pods yet.
+- API resources Namespace, Node, Pod, Event, Deployment, ReplicaSet, and Lease: reads, writes,
+  patches, watches, validation, defaults, and tables for `kubectl` (ADR 0009). Nothing acts on them
+  yet.
 
 **Not yet implemented:** the other API resources, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
 

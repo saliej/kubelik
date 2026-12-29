@@ -121,7 +121,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             );
             notify::send("READY=1");
 
-            let compaction = tokio::spawn(compact_regularly(store));
+            let compaction = tokio::spawn(clean_regularly(registry.clone()));
             let stopping = watch_channel::Sender::new(false);
             let router = http::router(registry, stopping.subscribe());
             serve(listener, tls, router, &mut signals, &stopping).await;
@@ -200,21 +200,28 @@ async fn serve_connection(
     }
 }
 
-/// Remove old watch history.
-async fn compact_regularly(store: Store) {
+/// Remove old events and old watch history.
+async fn clean_regularly(registry: Arc<Registry>) {
     let mut ticks = interval(COMPACTION_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut previous = None;
     loop {
         ticks.tick().await;
-        let current = store.revision();
-        if let Some(revision) = previous.replace(current) {
-            let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.compact(revision)).await {
-                Ok(Ok(())) => debug!(revision, "compacted the watch history"),
-                Ok(Err(error)) => error!("cannot compact the watch history: {error}"),
-                Err(error) => error!("compaction failed: {error}"),
+        let compact_to = previous.replace(registry.store().revision());
+        let registry = registry.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if let Err(error) = registry.expire_events(OffsetDateTime::now_utc()) {
+                error!("cannot remove old events: {}", error.message);
             }
+            if let Some(revision) = compact_to {
+                match registry.store().compact(revision) {
+                    Ok(()) => debug!(revision, "compacted the watch history"),
+                    Err(error) => error!("cannot compact the watch history: {error}"),
+                }
+            }
+        });
+        if let Err(error) = result.await {
+            error!("cleaning failed: {error}");
         }
     }
 }

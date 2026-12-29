@@ -3,25 +3,52 @@
 //! kubectl looks up here whether the server validates fields itself, and otherwise refuses to
 //! create objects. There are no schemas, so `kubectl explain` does not work.
 
+use std::iter;
+
 use axum::Json;
+use axum::extract::Path;
 use serde_json::{Map, Value, json};
 
+use super::http::check_group;
 use crate::VERSION;
-use crate::api::{RESOURCES, Resource};
+use crate::api::{API_VERSION, ApiError, Resource};
 
 pub(super) async fn index() -> Json<Value> {
-    Json(json!({"paths": {"api/v1": {"serverRelativeURL": "/openapi/v3/api/v1"}}}))
+    let mut paths = Map::new();
+    let groups = Resource::groups();
+    let groups = groups
+        .iter()
+        .map(|group| format!("apis/{group}/{API_VERSION}"));
+    for path in iter::once(format!("api/{API_VERSION}")).chain(groups) {
+        let url = json!({"serverRelativeURL": format!("/openapi/v3/{path}")});
+        paths.insert(path, url);
+    }
+    Json(json!({"paths": paths}))
 }
 
 pub(super) async fn core() -> Json<Value> {
+    Json(document(""))
+}
+
+pub(super) async fn group(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
+    check_group(&group)?;
+    Ok(Json(document(&group)))
+}
+
+fn document(group: &str) -> Value {
     let mut paths = Map::new();
-    for resource in RESOURCES {
+    let root = if group.is_empty() {
+        format!("/api/{API_VERSION}")
+    } else {
+        format!("/apis/{group}/{API_VERSION}")
+    };
+    for resource in Resource::in_group(group) {
         let prefix = if resource.namespaced {
-            "/api/v1/namespaces/{namespace}"
+            "/namespaces/{namespace}"
         } else {
-            "/api/v1"
+            ""
         };
-        let collection = format!("{prefix}/{}", resource.plural);
+        let collection = format!("{root}{prefix}/{}", resource.plural);
         let object = format!("{collection}/{{name}}");
         paths.insert(
             collection,
@@ -39,11 +66,11 @@ pub(super) async fn core() -> Json<Value> {
             }),
         );
     }
-    Json(json!({
+    json!({
         "openapi": "3.0.0",
         "info": {"title": "Konex", "version": VERSION},
         "paths": paths,
-    }))
+    })
 }
 
 fn path_parameters(resource: &Resource, has_name: bool) -> Vec<Value> {
@@ -67,8 +94,8 @@ fn operation(resource: &Resource, action: &str) -> Value {
     json!({
         "x-kubernetes-action": action,
         "x-kubernetes-group-version-kind": {
-            "group": "",
-            "version": "v1",
+            "group": resource.group,
+            "version": API_VERSION,
             "kind": resource.kind,
         },
         "parameters": [{

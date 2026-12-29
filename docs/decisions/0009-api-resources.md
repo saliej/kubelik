@@ -6,7 +6,7 @@
 ## Context
 
 ADR 0004 defines the API subset of Phase 1 and that objects are stored as JSON documents. This ADR
-describes how requests are handled, starting with Namespaces, Nodes, and Pods.
+describes how requests are handled.
 
 ## Decision
 
@@ -26,6 +26,8 @@ describes how requests are handled, starting with Namespaces, Nodes, and Pods.
   interrupted deletion continues at the next start. `default` and `kube-system` cannot be deleted.
 - **Watches.** With a selector, an object that starts or stops matching appears as added or deleted.
   The event log contains the previous document for this purpose (ADR 0006).
+- **Events** are removed one hour after they last happened, as in upstream Kubernetes. This is
+  checked every five minutes.
 - **OpenAPI.** kubectl 1.37 creates objects only if the OpenAPI v3 document says that the server
   supports `fieldValidation`. The document contains just that. It has no schemas and no request
   bodies: with request bodies, kubectl looks for schemas and prints a warning.
@@ -41,5 +43,6 @@ These were tried with kubectl 1.37.4 and do not work yet. Each fails with a clea
   change the cluster.
 - `kubectl patch --type=json` and `kubectl apply --server-side`.
 - `kubectl explain`, because there are no schemas.
+- `kubectl scale`, because there is no `scale` subresource. Changing `spec.replicas` works.
 
 Lists are always complete: `limit` is ignored, which the API permits.

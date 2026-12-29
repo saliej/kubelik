@@ -116,7 +116,7 @@ impl ApiError {
         let mut error = Self::about(resource, name, 409, "Conflict", "");
         error.message = format!(
             "Operation cannot be fulfilled on {} {name:?}: {detail}",
-            resource.plural
+            resource.qualify(resource.plural)
         );
         error
     }
@@ -132,7 +132,10 @@ impl ApiError {
 
     pub(super) fn forbidden(resource: &Resource, name: &str, detail: &str) -> Self {
         let mut error = Self::about(resource, name, 403, "Forbidden", "");
-        error.message = format!("{} {name:?} is forbidden: {detail}", resource.plural);
+        error.message = format!(
+            "{} {name:?} is forbidden: {detail}",
+            resource.qualify(resource.plural)
+        );
         error
     }
 
@@ -148,9 +151,13 @@ impl ApiError {
         Self {
             code: 422,
             reason: "Invalid",
-            message: format!("{} {name:?} is invalid: {text}", resource.kind),
+            message: format!(
+                "{} {name:?} is invalid: {text}",
+                resource.qualify(resource.kind)
+            ),
             details: Some(json!({
                 "name": name,
+                "group": resource.group,
                 "kind": resource.kind,
                 "causes": causes
                     .iter()
@@ -168,8 +175,12 @@ impl ApiError {
         Self {
             code,
             reason,
-            message: format!("{} {name:?} {text}", resource.plural),
-            details: Some(json!({"name": name, "kind": resource.plural})),
+            message: format!("{} {name:?} {text}", resource.qualify(resource.plural)),
+            details: Some(json!({
+                "name": name,
+                "group": resource.group,
+                "kind": resource.plural,
+            })),
         }
     }
 

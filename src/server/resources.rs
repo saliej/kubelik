@@ -1,21 +1,21 @@
-//! Requests for resources: `/api/v1/...`.
+//! Requests for resources: `/api/v1/...` and `/apis/...`.
 
 use std::collections::HashMap;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::header::{ACCEPT, CONTENT_TYPE, WARNING};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
 use super::watch;
 use crate::api::{
-    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType, Resource,
-    RowObject, Scope, Written, table,
+    API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
+    Resource, RowObject, Scope, Written, table,
 };
 use crate::datastore::Revision;
 
@@ -37,13 +37,13 @@ pub(super) enum Format {
 
 pub(super) async fn handle(
     State(state): State<AppState>,
-    Path(path): Path<String>,
+    uri: Uri,
     Query(parameters): Query<Parameters>,
     method: Method,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
-    let target = parse_path(&path).ok_or_else(ApiError::unknown_path)?;
+    let target = parse_path(uri.path()).ok_or_else(ApiError::unknown_path)?;
     let format = format(&headers, &parameters)?;
     let body = body.map_err(|error| {
         let code = error.status().as_u16();
@@ -66,7 +66,7 @@ pub(super) async fn handle(
     } = target;
     let part = match subresource.as_deref() {
         None => Part::Main,
-        Some("status") => Part::Status,
+        Some("status") if scope.resource.has_status => Part::Status,
         Some("binding") if scope.resource.kind == "Pod" => {
             let name = name.unwrap_or_default();
             if method != Method::POST {
@@ -139,6 +139,7 @@ pub(super) async fn handle(
                 Deleted::Terminating(document) => represent(resource, format, document),
                 Deleted::Removed(document) => success(Some(json!({
                     "name": document["metadata"]["name"],
+                    "group": resource.group,
                     "kind": resource.plural,
                     "uid": document["metadata"]["uid"],
                 }))),
@@ -171,7 +172,7 @@ async fn list(
         Format::Table(row_object) => table(resource, &items, metadata, row_object),
         Format::Object => json!({
             "kind": resource.list_kind(),
-            "apiVersion": "v1",
+            "apiVersion": resource.api_version(),
             "metadata": metadata,
             "items": items,
         }),
@@ -179,18 +180,25 @@ async fn list(
     .into_response())
 }
 
-/// Split the path after `/api/v1/`. `None` if it does not refer to a known resource.
+/// Split a path like `/api/v1/namespaces/default/pods/web`. `None` if it does not refer to a known
+/// resource.
 fn parse_path(path: &str) -> Option<Target> {
-    let segments: Vec<_> = path.split('/').collect();
+    let segments: Vec<_> = path.strip_prefix('/')?.split('/').collect();
+    let (group, segments) = match segments.as_slice() {
+        ["api", API_VERSION, rest @ ..] => ("", rest),
+        // The core group has no path of this form.
+        ["apis", group, API_VERSION, rest @ ..] if !group.is_empty() => (*group, rest),
+        _ => return None,
+    };
     if segments.iter().any(|segment| segment.is_empty()) {
         return None;
     }
-    let (namespace, segments) = match segments.as_slice() {
-        // Otherwise the third part is a subresource of the namespace itself.
+    let (namespace, segments) = match segments {
         ["namespaces", namespace, rest @ ..]
             if rest
                 .first()
-                .and_then(|plural| Resource::find(plural))
+                .and_then(|plural| Resource::find(group, plural))
+                // Otherwise the third part is a subresource of the namespace itself.
                 .is_some_and(|resource| resource.namespaced) =>
         {
             (Some((*namespace).to_owned()), rest)
@@ -203,7 +211,7 @@ fn parse_path(path: &str) -> Option<Target> {
         [plural, name, subresource] => (plural, Some(*name), Some(*subresource)),
         _ => return None,
     };
-    let resource = Resource::find(plural)?;
+    let resource = Resource::find(group, plural)?;
     if resource.namespaced && namespace.is_none() && name.is_some() {
         return None;
     }

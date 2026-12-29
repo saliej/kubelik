@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
-use super::validation::{one_of, quantity, unique_names};
+use super::validation::{not_negative, one_of, quantity, unique_names};
 
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
 
@@ -123,28 +123,37 @@ fn set_volume_defaults(volume: &mut Value) {
 }
 
 pub(super) fn validate(pod: &Value, causes: &mut Vec<Cause>) {
-    let spec = at(pod, &["spec"]);
+    validate_spec(at(pod, &["spec"]), "spec", causes);
+}
+
+/// Check the specification of a Pod, which is found at `field` in the object.
+pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
     if items(&spec["containers"]).is_empty() {
-        causes.push(Cause::required("spec.containers", ""));
+        causes.push(Cause::required(format!("{field}.containers"), ""));
     }
     one_of(
         spec,
         &["restartPolicy"],
-        "spec.restartPolicy",
+        &format!("{field}.restartPolicy"),
         &["Always", "OnFailure", "Never"],
         causes,
     );
     one_of(
         spec,
         &["dnsPolicy"],
-        "spec.dnsPolicy",
+        &format!("{field}.dnsPolicy"),
         &["ClusterFirstWithHostNet", "ClusterFirst", "Default", "None"],
         causes,
     );
-    not_negative(spec, "terminationGracePeriodSeconds", "spec", causes);
+    not_negative(spec, "terminationGracePeriodSeconds", field, causes);
 
     let mut volumes = HashSet::new();
-    unique_names(&spec["volumes"], "spec.volumes", &mut volumes, causes);
+    unique_names(
+        &spec["volumes"],
+        &format!("{field}.volumes"),
+        &mut volumes,
+        causes,
+    );
     for (index, volume) in items(&spec["volumes"]).iter().enumerate() {
         let sources = volume.as_object().map_or(0, |volume| {
             volume
@@ -154,7 +163,7 @@ pub(super) fn validate(pod: &Value, causes: &mut Vec<Cause>) {
         });
         if sources > 1 {
             causes.push(Cause::forbidden(
-                format!("spec.volumes[{index}]"),
+                format!("{field}.volumes[{index}]"),
                 "may not specify more than 1 volume type",
             ));
         }
@@ -163,19 +172,11 @@ pub(super) fn validate(pod: &Value, causes: &mut Vec<Cause>) {
     // Names must differ across both lists.
     let mut names = HashSet::new();
     for list in CONTAINER_LISTS {
-        let field = format!("spec.{list}");
+        let field = format!("{field}.{list}");
         unique_names(&spec[list], &field, &mut names, causes);
         for (index, container) in items(&spec[list]).iter().enumerate() {
             validate_container(container, &format!("{field}[{index}]"), &volumes, causes);
         }
-    }
-}
-
-fn not_negative(document: &Value, key: &str, field: &str, causes: &mut Vec<Cause>) {
-    let value = &document[key];
-    if value.as_i64().is_some_and(|number| number < 0) {
-        let detail = "must be greater than or equal to 0";
-        causes.push(Cause::invalid(format!("{field}.{key}"), value, detail));
     }
 }
 

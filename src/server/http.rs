@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
@@ -14,20 +14,12 @@ use tracing::debug;
 
 use super::tls::Identity;
 use super::{openapi, resources};
-use crate::api::{ApiError, RESOURCES, Registry};
+use crate::api::{API_VERSION, ApiError, Registry, Resource};
 use crate::datastore::ResourceKey;
 use crate::{KUBERNETES_VERSION, VERSION};
 
 /// Paths that clients can use without credentials.
 const PUBLIC_PATHS: [&str; 4] = ["/healthz", "/livez", "/readyz", "/version"];
-/// Paths that every authenticated client can use, to find out what the server offers.
-const DISCOVERY_PATHS: [&str; 5] = [
-    "/api",
-    "/api/v1",
-    "/apis",
-    "/openapi/v3",
-    "/openapi/v3/api/v1",
-];
 /// The largest accepted request body, as in upstream Kubernetes.
 const MAX_BODY: usize = 3 * 1024 * 1024;
 
@@ -48,8 +40,12 @@ pub(super) fn router(registry: Arc<Registry>, stopping: watch::Receiver<bool>) -
         .route("/api/v1", get(core_resources))
         .route("/api/v1/{*path}", any(resources::handle))
         .route("/apis", get(groups))
+        .route("/apis/{group}", get(one_group))
+        .route("/apis/{group}/v1", get(group_resources))
+        .route("/apis/{group}/v1/{*path}", any(resources::handle))
         .route("/openapi/v3", get(openapi::index))
         .route("/openapi/v3/api/v1", get(openapi::core))
+        .route("/openapi/v3/apis/{group}/v1", get(openapi::group))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -90,7 +86,19 @@ async fn authorize(
 fn is_allowed(identity: &Identity, path: &str) -> bool {
     PUBLIC_PATHS.contains(&path)
         || identity.is_in("system:masters")
-        || (identity.is_in("system:authenticated") && DISCOVERY_PATHS.contains(&path))
+        || (identity.is_in("system:authenticated") && is_discovery(path))
+}
+
+/// Every authenticated client may find out what the server offers.
+fn is_discovery(path: &str) -> bool {
+    let segments: Vec<_> = path.split('/').skip(1).collect();
+    match segments.as_slice() {
+        ["api"] | ["api", _] | ["apis"] | ["apis", _] | ["apis", _, _] => {
+            segments.iter().all(|segment| !segment.is_empty())
+        }
+        ["openapi", "v3", ..] => true,
+        _ => false,
+    }
 }
 
 /// Ready as long as the datastore can be read.
@@ -141,23 +149,61 @@ async fn core_versions() -> Json<Value> {
 }
 
 async fn core_resources() -> Json<Value> {
-    let resources: Vec<_> = RESOURCES
-        .iter()
-        .flat_map(|resource| resource.discovery())
+    Json(resource_list(""))
+}
+
+async fn group_resources(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
+    check_group(&group)?;
+    Ok(Json(resource_list(&group)))
+}
+
+fn resource_list(group: &str) -> Value {
+    let resources: Vec<_> = Resource::in_group(group)
+        .flat_map(Resource::discovery)
         .collect();
-    Json(json!({
+    json!({
         "kind": "APIResourceList",
-        "groupVersion": "v1",
+        "groupVersion": Resource::group_version(group),
         "resources": resources,
-    }))
+    })
+}
+
+/// Fail if the group does not exist. The core group is not found by its empty name.
+pub(super) fn check_group(group: &str) -> Result<(), ApiError> {
+    if Resource::groups().contains(&group) {
+        Ok(())
+    } else {
+        Err(ApiError::unknown_path())
+    }
 }
 
 async fn groups() -> Json<Value> {
+    let groups: Vec<_> = Resource::groups().into_iter().map(describe_group).collect();
     Json(json!({
         "kind": "APIGroupList",
         "apiVersion": "v1",
-        "groups": [],
+        "groups": groups,
     }))
+}
+
+async fn one_group(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
+    check_group(&group)?;
+    let mut description = describe_group(&group);
+    description["kind"] = "APIGroup".into();
+    description["apiVersion"] = "v1".into();
+    Ok(Json(description))
+}
+
+fn describe_group(group: &str) -> Value {
+    let version = json!({
+        "groupVersion": Resource::group_version(group),
+        "version": API_VERSION,
+    });
+    json!({
+        "name": group,
+        "versions": [version],
+        "preferredVersion": version,
+    })
 }
 
 async fn not_found() -> ApiError {
