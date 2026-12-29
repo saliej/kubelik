@@ -11,7 +11,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 13 configuration resolution tests and 15 CLI tests; CI workflow (format, clippy, tests).
+- 19 configuration resolution tests and 18 CLI tests; CI workflow (format, clippy, tests).
 - Documentation: configuration reference, ADRs, example configuration.
 
 **Not yet implemented:** API server, datastore, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.

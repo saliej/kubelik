@@ -15,7 +15,7 @@ Requires Rust stable with edition 2024 support.
 ```sh
 cargo build --release
 cargo test
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --check
 ```
 

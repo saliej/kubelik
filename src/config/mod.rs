@@ -11,7 +11,7 @@ pub use model::{
     ApiConfig, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogLevel, Mode, Profile,
     ResolvedConfig, SCHEMA_VERSION, Source,
 };
-pub use resolve::{process_environment, resolve_config};
+pub use resolve::{process_environment, resolve_config, unknown_environment_keys};
 
 /// Environment values used during configuration resolution.
 pub type EnvMap = BTreeMap<String, String>;

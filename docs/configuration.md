@@ -18,6 +18,7 @@ Rules:
 - If `XDG_CONFIG_HOME` is set and non-empty, it is authoritative and must be absolute. Konex does not fall back to `$HOME/.config` when no file exists there.
 - If `XDG_CONFIG_HOME` is unset or empty, `HOME` is used (it must be non-empty and absolute). Without either, no user config is searched.
 - There is no implicit `/etc/konex/config.json` lookup. System and rootful services should pass `--config /etc/konex/config.json` (or set `KNX_CONFIG`) so host configuration is only used when explicitly selected.
+- A discovered file that exists but cannot be read, including a dangling symlink at `config.json` or its `konex` directory, or a directory without search permission, is an error.
 - If no file is selected or found, built-in defaults apply.
 
 ## Precedence
@@ -54,7 +55,7 @@ Formatting and type errors are always errors. Setting values supplied by the fil
 }
 ```
 
-Every field is optional. Unknown fields are rejected at the top level and inside `api` and `datastore`. Duplicate keys are rejected. An empty object (`{}`) is valid.
+Every field is optional. Unknown fields are rejected at the top level and inside `api` and `datastore`. Duplicate keys, `null` values, and arrays in place of objects are rejected. An empty object (`{}`) is valid.
 
 ### Profiles
 
@@ -73,7 +74,7 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | `schemaVersion` | integer | `1` | Must be `1`. | — | — |
 | `profile` | string | `home` | `dev`, `home`, `edge`. | `KNX_PROFILE` | `--profile` |
 | `mode` | string | profile default | `rootless`, `rootful`. | `KNX_MODE` | `--mode` |
-| `dataDir` | string | derived | Absolute path, not `/`, and no `..` components. | `KNX_DATA_DIR` | `--data-dir` |
+| `dataDir` | string | derived | Absolute UTF-8 path, not `/`, and no `..` components. | `KNX_DATA_DIR` | `--data-dir` |
 | `logLevel` | string | profile default | `error`, `warn`, `info`, `debug`, `trace`. | `KNX_LOG_LEVEL` | `--log-level` |
 | `api.bindAddress` | string | `127.0.0.1` | IPv4 or IPv6 literal. | `KNX_API_BIND` | `--api-bind` |
 | `api.port` | integer | `6443` | 1–65535. | `KNX_API_PORT` | `--api-port` |
@@ -93,12 +94,14 @@ The resulting state directory is validated as an absolute path that is not the f
 
 ### Validation summary
 
-- `schemaVersion` must equal `1`.
+- `schemaVersion` must equal `1`. Any other integer is reported as an unsupported version, even if the file also contains fields unknown to this version.
 - `api.port` must be at least 1 (at most 65535 by type).
 - Snapshot interval and retention must be at least 1.
 - `api.bindAddress` must parse as an IPv4 or IPv6 address.
-- `dataDir` must be absolute, not `/`, and free of `..` components.
+- `dataDir` must be valid UTF-8, absolute, not `/`, and free of `..` components.
 - Enum fields are case-sensitive in JSON: use `dev`, `home`, `edge`, `rootless`, `rootful`, `error`, `warn`, `info`, `debug`, `trace`.
+- When used, `KNX_DATA_DIR` must not be empty.
+- Unrecognized `KNX_*` variables are ignored with a warning on stderr; the output and exit code do not change.
 - Semantic problems are collected and reported together, one per line.
 
 ## Inspecting configuration

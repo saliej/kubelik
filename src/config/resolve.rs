@@ -1,14 +1,18 @@
 use std::collections::BTreeMap;
 use std::env::VarError;
 use std::fmt::Display;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
 use super::error::ConfigError;
 use super::model::{
     ApiConfig, ConfigFile, ConfigOverrides, DatastoreConfig, EffectiveConfig, LogLevel, Mode,
-    Profile, ResolvedConfig, Source,
+    Profile, ResolvedConfig, Source, deserialize_object,
 };
 use super::{
     CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_API_PORT,
@@ -49,6 +53,16 @@ pub fn process_environment() -> Result<EnvMap, ConfigError> {
         }
     }
     Ok(environment)
+}
+
+/// Names of `KNX_*` variables in the process environment that Konex does not recognize.
+pub fn unknown_environment_keys() -> Vec<String> {
+    let mut keys: Vec<_> = std::env::vars_os()
+        .map(|(key, _)| key.to_string_lossy().into_owned())
+        .filter(|key| key.starts_with("KNX_") && !ENV_KEYS.contains(&key.as_str()))
+        .collect();
+    keys.sort();
+    keys
 }
 
 /// Resolve configuration from flags, environment, file, profile defaults, and built-ins.
@@ -132,6 +146,12 @@ pub fn resolve_config(
     let (data_dir, data_dir_source) = if let Some(path) = &overrides.data_dir {
         (path.clone(), Source::Flag)
     } else if let Some(path) = env.get("KNX_DATA_DIR") {
+        if path.is_empty() {
+            return Err(ConfigError::Env {
+                key: "KNX_DATA_DIR",
+                message: "must not be empty".to_owned(),
+            });
+        }
         (PathBuf::from(path.as_str()), Source::Env)
     } else if let Some(path) = file_data_dir {
         (path, Source::File)
@@ -237,12 +257,34 @@ fn discover_config_file(
     let Some(base) = xdg_base(env, "XDG_CONFIG_HOME", ".config")? else {
         return Ok(None);
     };
-    let candidate = base.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME);
-    if candidate.exists() {
-        Ok(Some(candidate))
-    } else {
-        Ok(None)
+    let directory = base.join(CONFIG_DIR_NAME);
+    let candidate = directory.join(CONFIG_FILE_NAME);
+    // Inspect the entry itself so a dangling symlink is reported when loaded, not skipped.
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(_) => Ok(Some(candidate)),
+        Err(error) if error.kind() == ErrorKind::NotFound && is_dangling_symlink(&directory) => {
+            Err(ConfigError::Read {
+                path: candidate,
+                source: io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("{} is a dangling symlink", directory.display()),
+                ),
+            })
+        }
+        // NotADirectory also proves absence, for example with HOME=/dev/null service accounts.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(source) => Err(ConfigError::Read {
+            path: candidate,
+            source,
+        }),
     }
+}
+
+fn is_dangling_symlink(path: &Path) -> bool {
+    path.is_symlink()
+        && std::fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
 fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
@@ -250,10 +292,37 @@ fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
         path: path.to_path_buf(),
         source,
     })?;
-    serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source,
+    parse_object(&raw).map_err(|source| match unsupported_schema_version(&raw) {
+        Some(version) => ConfigError::Invalid(vec![schema_version_issue(version)]),
+        None => ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        },
     })
+}
+
+fn parse_object<T: DeserializeOwned>(raw: &str) -> serde_json::Result<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let value = deserialize_object(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+/// Read only the schema version, so files from other versions are not reported as malformed.
+fn unsupported_schema_version(raw: &str) -> Option<serde_json::Number> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        schema_version: serde_json::Number,
+    }
+
+    let version = parse_object::<Header>(raw).ok()?.schema_version;
+    let is_integer = version.is_i64() || version.is_u64();
+    (is_integer && version.as_u64() != Some(u64::from(SCHEMA_VERSION))).then_some(version)
+}
+
+fn schema_version_issue(version: impl Display) -> String {
+    format!("schemaVersion: unsupported version {version}; supported version is {SCHEMA_VERSION}")
 }
 
 fn derive_data_dir(mode: Mode, env: &EnvMap) -> Result<PathBuf, ConfigError> {
@@ -303,9 +372,7 @@ fn validate(
 ) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
     if *schema_version != SCHEMA_VERSION {
-        issues.push(format!(
-            "schemaVersion: unsupported version {schema_version}; supported version is {SCHEMA_VERSION}"
-        ));
+        issues.push(schema_version_issue(schema_version));
     }
     validate_data_dir(data_dir, &mut issues);
     if port == 0 {
@@ -325,6 +392,12 @@ fn validate(
 }
 
 fn validate_data_dir(path: &Path, issues: &mut Vec<String>) {
+    if path.to_str().is_none() {
+        issues.push(format!(
+            "dataDir: must be valid UTF-8 (got {})",
+            path.display()
+        ));
+    }
     if !path.is_absolute() {
         issues.push(format!(
             "dataDir: must be an absolute path (got {})",

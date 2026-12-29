@@ -1,4 +1,7 @@
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -543,4 +546,65 @@ fn config_show_reports_missing_home_for_rootless_data_dir() {
         "stderr: {stderr}"
     );
     assert!(stderr.contains("HOME"), "stderr: {stderr}");
+}
+
+#[test]
+fn config_validate_reports_a_discovered_dangling_symlink() {
+    let env = TestEnv::new();
+    let config = env.xdg_config.join("konex/config.json");
+    fs::create_dir_all(config.parent().expect("parent")).expect("create config directory");
+    symlink(env.dir.path().join("missing.json"), &config).expect("create symlink");
+
+    let output = env.run(&["config", "validate"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = stderr_text(&output);
+    assert!(
+        stderr.contains("failed to read config file")
+            && stderr.contains(&config.display().to_string()),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn config_commands_reject_a_non_utf8_data_dir() {
+    let env = TestEnv::new();
+    for subcommand in ["validate", "show"] {
+        let output = env
+            .command()
+            .args(["config", subcommand, "--data-dir"])
+            .arg(OsStr::from_bytes(b"/tmp/\xff"))
+            .output()
+            .expect("run knx");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = stderr_text(&output);
+        assert!(
+            stderr.contains("dataDir: must be valid UTF-8"),
+            "stderr for {subcommand}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_validate_warns_about_unknown_knx_variables_without_failing() {
+    let env = TestEnv::new();
+    let output = env
+        .command()
+        .env("KNX_LOG_LEVEL", "info")
+        .env("KNX_LOGLEVEL", "secret-value")
+        .env(OsStr::from_bytes(b"KNX_\xff"), "secret-value")
+        .env("UNRELATED", "secret-value")
+        .args(["config", "validate"])
+        .output()
+        .expect("run knx");
+    assert_success(&output);
+    assert_eq!(output.stdout, b"configuration is valid\n");
+    let stderr = stderr_text(&output);
+    assert_eq!(stderr.lines().count(), 2, "stderr: {stderr}");
+    assert!(
+        stderr.contains("warning: ignoring unknown environment variable \"KNX_LOGLEVEL\""),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("secret-value"), "stderr: {stderr}");
 }

@@ -1,16 +1,20 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Version of the JSON configuration schema.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Built-in configuration profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     Dev,
@@ -41,14 +45,7 @@ impl FromStr for Profile {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "dev" => Ok(Self::Dev),
-            "home" => Ok(Self::Home),
-            "edge" => Ok(Self::Edge),
-            other => Err(format!(
-                "invalid value {other:?} (expected one of: dev, home, edge)"
-            )),
-        }
+        parse_value_enum(value)
     }
 }
 
@@ -60,7 +57,7 @@ pub(crate) struct ProfileDefaults {
 }
 
 /// Execution mode for Konex.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Rootless,
@@ -71,18 +68,12 @@ impl FromStr for Mode {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "rootless" => Ok(Self::Rootless),
-            "rootful" => Ok(Self::Rootful),
-            other => Err(format!(
-                "invalid value {other:?} (expected one of: rootless, rootful)"
-            )),
-        }
+        parse_value_enum(value)
     }
 }
 
 /// Logging verbosity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Error,
@@ -96,17 +87,20 @@ impl FromStr for LogLevel {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "error" => Ok(Self::Error),
-            "warn" => Ok(Self::Warn),
-            "info" => Ok(Self::Info),
-            "debug" => Ok(Self::Debug),
-            "trace" => Ok(Self::Trace),
-            other => Err(format!(
-                "invalid value {other:?} (expected one of: error, warn, info, debug, trace)"
-            )),
-        }
+        parse_value_enum(value)
     }
+}
+
+/// Parse a case-sensitive enum name, listing the accepted names on failure.
+fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
+    <T as ValueEnum>::from_str(value, false).map_err(|_| {
+        let names: Vec<_> = T::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value)
+            .map(|name| name.get_name().to_owned())
+            .collect();
+        format!("expected one of: {}", names.join(", "))
+    })
 }
 
 /// Fully resolved configuration.
@@ -172,29 +166,92 @@ pub struct ConfigOverrides {
     pub snapshot_retention: Option<u32>,
 }
 
-/// JSON configuration file contents. Every field is optional.
+/// JSON configuration file contents. Every field is optional, but not nullable.
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct ConfigFile {
+    #[serde(deserialize_with = "some")]
     pub(crate) schema_version: Option<u32>,
+    #[serde(deserialize_with = "some_name")]
     pub(crate) profile: Option<Profile>,
+    #[serde(deserialize_with = "some_name")]
     pub(crate) mode: Option<Mode>,
+    #[serde(deserialize_with = "some")]
     pub(crate) data_dir: Option<PathBuf>,
+    #[serde(deserialize_with = "some_name")]
     pub(crate) log_level: Option<LogLevel>,
+    #[serde(deserialize_with = "some_object")]
     pub(crate) api: Option<ApiPatch>,
+    #[serde(deserialize_with = "some_object")]
     pub(crate) datastore: Option<DatastorePatch>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct ApiPatch {
+    #[serde(deserialize_with = "some")]
     pub(crate) bind_address: Option<IpAddr>,
+    #[serde(deserialize_with = "some")]
     pub(crate) port: Option<u16>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct DatastorePatch {
+    #[serde(deserialize_with = "some")]
     pub(crate) snapshot_interval_minutes: Option<u32>,
+    #[serde(deserialize_with = "some")]
     pub(crate) snapshot_retention: Option<u32>,
+}
+
+/// Deserialize a field that may be omitted but not set to `null`.
+fn some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Deserialize an enum from its name only; derived implementations also accept objects.
+fn some_name<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr<Err = String>,
+{
+    let name = String::deserialize(deserializer)?;
+    name.parse()
+        .map(Some)
+        .map_err(|error| D::Error::custom(format!("invalid value {name:?}: {error}")))
+}
+
+fn some_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    deserialize_object(deserializer).map(Some)
+}
+
+/// Deserialize a struct from a JSON object only; derived implementations also accept arrays.
+pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectVisitor<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor(PhantomData))
 }

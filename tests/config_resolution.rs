@@ -586,7 +586,16 @@ fn invalid_environment_values_are_rejected() {
                 message,
             } => {
                 assert_eq!(error_key, key);
-                assert!(!message.is_empty());
+                assert_eq!(
+                    message.matches("invalid value").count(),
+                    1,
+                    "message for {key}: {message}"
+                );
+                assert_eq!(
+                    message.contains("expected one of: "),
+                    ["KNX_PROFILE", "KNX_MODE", "KNX_LOG_LEVEL"].contains(&key),
+                    "message for {key}: {message}"
+                );
             }
             other => panic!("unexpected error for {key}: {other}"),
         }
@@ -607,4 +616,149 @@ fn invalid_environment_values_are_rejected() {
             ..
         }
     ));
+}
+
+#[test]
+fn unsupported_schema_version_is_reported_before_structural_errors() {
+    let dir = tempdir();
+    for (name, contents, version) in [
+        ("future", r#"{"newField":1,"schemaVersion":2}"#, "2"),
+        ("negative", r#"{"schemaVersion":-1}"#, "-1"),
+        ("large", r#"{"schemaVersion":4294967297}"#, "4294967297"),
+    ] {
+        let file = write_config(&dir, &format!("{name}.json"), contents);
+        let error = resolve_with_file(&file, &EnvMap::new())
+            .expect_err("unsupported schema version must be rejected");
+        match error {
+            ConfigError::Invalid(issues) => {
+                assert_eq!(issues.len(), 1, "issues for {name}: {issues:?}");
+                assert!(
+                    issues[0].contains(&format!("unsupported version {version};")),
+                    "issues for {name}: {issues:?}"
+                );
+            }
+            other => panic!("unexpected error for {name}: {other}"),
+        }
+    }
+}
+
+#[test]
+fn arrays_and_nulls_are_rejected_in_config_files() {
+    let dir = tempdir();
+    let cases = [
+        (
+            "root-array",
+            r#"[1,"dev","rootless","/state","info",{},{}]"#,
+        ),
+        ("root-null", "null"),
+        ("api-array", r#"{"api":["0.0.0.0",80]}"#),
+        ("datastore-array", r#"{"datastore":[60,24]}"#),
+        ("schema-version-null", r#"{"schemaVersion":null}"#),
+        ("profile-null", r#"{"profile":null}"#),
+        ("mode-null", r#"{"mode":null}"#),
+        ("data-dir-null", r#"{"dataDir":null}"#),
+        ("log-level-null", r#"{"logLevel":null}"#),
+        ("api-null", r#"{"api":null}"#),
+        ("bind-null", r#"{"api":{"bindAddress":null}}"#),
+        ("port-null", r#"{"api":{"port":null}}"#),
+        ("datastore-null", r#"{"datastore":null}"#),
+        (
+            "interval-null",
+            r#"{"datastore":{"snapshotIntervalMinutes":null}}"#,
+        ),
+        (
+            "retention-null",
+            r#"{"datastore":{"snapshotRetention":null}}"#,
+        ),
+    ];
+
+    for (name, contents) in cases {
+        let file = write_config(&dir, &format!("{name}.json"), contents);
+        let error = resolve_with_file(&file, &EnvMap::new()).expect_err("value must be rejected");
+        match error {
+            ConfigError::Parse { source, .. } => {
+                assert_eq!(source.line(), 1, "parse error for {name}: {source}");
+            }
+            other => panic!("unexpected error for {name}: {other}"),
+        }
+    }
+}
+
+#[test]
+fn discovery_treats_a_non_directory_home_as_having_no_config() {
+    let dir = tempdir();
+    let home = write_config(&dir, "home-file", "");
+    let environment = env(&[
+        ("HOME", path_str(&home)),
+        ("XDG_DATA_HOME", path_str(dir.path())),
+    ]);
+    let resolved =
+        resolve_config(&ConfigOverrides::default(), &environment).expect("resolve defaults");
+    assert!(resolved.config_file.is_none());
+}
+
+#[test]
+fn empty_data_dir_variable_is_rejected_unless_overridden() {
+    let dir = tempdir();
+    let environment = env(&[("KNX_DATA_DIR", "")]);
+    let error = resolve_config(&ConfigOverrides::default(), &environment)
+        .expect_err("empty KNX_DATA_DIR must be rejected");
+    assert!(matches!(
+        error,
+        ConfigError::Env {
+            key: "KNX_DATA_DIR",
+            ..
+        }
+    ));
+
+    let overrides = ConfigOverrides {
+        data_dir: Some(dir.path().to_path_buf()),
+        ..ConfigOverrides::default()
+    };
+    let resolved = resolve_config(&overrides, &environment).expect("flag overrides variable");
+    assert_eq!(resolved.sources["dataDir"], Source::Flag);
+}
+
+#[test]
+fn discovery_reports_a_dangling_config_directory_symlink() {
+    let dir = tempdir();
+    let target = dir.path().join("dotfiles");
+    let link = dir.path().join("konex");
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+    let environment = env(&[
+        ("XDG_CONFIG_HOME", path_str(dir.path())),
+        ("XDG_DATA_HOME", path_str(dir.path())),
+    ]);
+
+    let error = resolve_config(&ConfigOverrides::default(), &environment)
+        .expect_err("dangling config directory must be rejected");
+    assert!(matches!(error, ConfigError::Read { .. }), "{error}");
+    assert!(error.to_string().contains("dangling symlink"), "{error}");
+
+    std::fs::create_dir(&target).expect("create symlink target");
+    let resolved = resolve_config(&ConfigOverrides::default(), &environment)
+        .expect("a linked directory without a config file is valid");
+    assert!(resolved.config_file.is_none());
+}
+
+#[test]
+fn enum_fields_accept_only_strings() {
+    let dir = tempdir();
+    for (field, name) in [
+        ("profile", "dev"),
+        ("mode", "rootful"),
+        ("logLevel", "warn"),
+    ] {
+        for value in [format!(r#"{{"{name}":null}}"#), "null".to_owned()] {
+            let contents = format!(r#"{{"{field}":{value}}}"#);
+            let file = write_config(&dir, "config.json", &contents);
+            let error = resolve_with_file(&file, &EnvMap::new())
+                .expect_err("non-string enum value must be rejected");
+            assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+            assert!(
+                error.to_string().contains("expected a string"),
+                "error for {contents}: {error}"
+            );
+        }
+    }
 }

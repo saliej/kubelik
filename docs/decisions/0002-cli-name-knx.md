@@ -6,7 +6,7 @@
 ## Context
 
 The project is named **Konex**, from CONEX (*Container Express*), the standardized shipping
-container. A four-letter command is faster to type in daily use and avoids collisions with
+container. A three-letter command is faster to type in daily use and avoids collisions with
 common tools.
 
 ## Decision

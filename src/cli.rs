@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::VERSION;
 use crate::config::{
     ConfigError, ConfigOverrides, EffectiveConfig, LogLevel, Mode, Profile, Source,
-    process_environment, resolve_config,
+    process_environment, resolve_config, unknown_environment_keys,
 };
 
 #[derive(Debug, Parser)]
@@ -155,6 +155,12 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             write_stdout(format!("knx {VERSION}\n").as_bytes())?;
         }
         Command::Config { command } => {
+            for key in unknown_environment_keys() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: ignoring unknown environment variable {key:?}"
+                );
+            }
             let env = process_environment()?;
             let overrides = ConfigOverrides::from(cli.overrides);
             let resolved = resolve_config(&overrides, &env)?;
