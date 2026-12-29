@@ -4,6 +4,7 @@
 //! Passes do not keep state, so that they can be repeated at any time. A pass that has nothing to
 //! do does not write, which ends the sequence of passes that a change causes.
 
+mod api_service;
 mod cluster_role;
 mod cron_job;
 mod daemon_set;
@@ -140,6 +141,7 @@ pub fn reconcile(
     garbage::collect(&mut pass)?;
     // Before Pods can start, because they need the certificate authority.
     service_account::reconcile(&mut pass, authority)?;
+    api_service::reconcile(&mut pass, authority.api_port)?;
     cluster_role::reconcile(&mut pass)?;
     cron_job::reconcile(&mut pass)?;
     job::reconcile(&mut pass)?;

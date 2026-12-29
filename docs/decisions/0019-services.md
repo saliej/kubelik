@@ -6,7 +6,7 @@
 ## Context
 
 Services consist of objects and of a data plane that forwards connections. This ADR is about the
-objects. The data plane is part of Phase 3.
+objects. [ADR 0027](0027-service-network.md) describes the data plane.
 
 ## Decision
 
@@ -28,10 +28,3 @@ objects. The data plane is part of Phase 3.
 - The names of slices are not random.
 - Endpoints are deleted together with their Service by garbage collection. Those that a user wrote
   stay.
-
-## Not possible yet
-
-- Nothing answers at the addresses and ports of Services until Phase 3. Services of the type
-  `LoadBalancer` stay pending.
-- The Service `kubernetes` and the environment variables for Services do not exist, because
-  programs would try to connect to them.

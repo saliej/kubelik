@@ -6,9 +6,11 @@ mod credentials;
 mod cri;
 mod logs;
 pub mod namespace;
+mod netlink;
 mod node;
 pub mod payload;
 mod probes;
+mod proxy;
 mod reset;
 mod spec;
 mod state;
@@ -25,6 +27,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use serde_json::Value;
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -41,6 +44,7 @@ use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};
 pub use logs::LogOptions;
 use namespace::Namespace;
 use payload::Payload;
+use proxy::Proxy;
 pub use reset::reset;
 use worker::{Identity, Worker};
 
@@ -61,6 +65,7 @@ pub struct Settings {
     pub node_name: String,
     /// The address of the API server.
     pub address: IpAddr,
+    pub api_port: u16,
     pub data_dir: PathBuf,
     /// Files that must not survive a reboot.
     pub state_dir: PathBuf,
@@ -119,17 +124,20 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Run Pods until the server stops. Their containers continue without the agent, unless the server
-/// asks to stop them.
+/// asks to stop them. `listeners` receives sockets where Pods find the API.
 pub async fn run(
     registry: Arc<Registry>,
     tokens: Arc<Issuer>,
     settings: Settings,
+    listeners: mpsc::Sender<TcpListener>,
     mut halting: oneshot::Receiver<HaltRequest>,
     stopping: watch::Receiver<bool>,
 ) {
     let mut end = stopping.clone();
     let mut supervisor = None;
     let mut ready = None;
+    // Dropping the set ends the task.
+    let mut network = JoinSet::new();
     let work = async {
         let runtime = match prepare(&registry, &settings).await {
             Ok(runtime) => runtime,
@@ -139,6 +147,10 @@ pub async fn run(
                 return;
             }
         };
+        let mut proxy = Proxy::new(registry.clone(), runtime.clone(), &settings, listeners);
+        // Pods should find a complete network. Later attempts report the reason if this fails.
+        let _ = proxy.update().await;
+        network.spawn(proxy.run());
         supervisor = Some(tokio::spawn(runtime.clone().supervise(stopping)));
         ready = Some(runtime.clone());
         // Workers have no state that matters, so that starting again is always possible.

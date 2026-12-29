@@ -58,6 +58,8 @@ pub(super) struct Context<'a> {
     pub(super) resolver: String,
     pub(super) namespace: Option<&'a Namespace>,
     pub(super) objects: Objects,
+    /// Services that the Pod finds in its environment.
+    pub(super) services: Vec<Value>,
     pub(super) tokens: Arc<Issuer>,
 }
 
@@ -96,8 +98,33 @@ pub(super) fn take_host_ports(config: &mut v1::PodSandboxConfig) -> Vec<Port> {
                 address => address,
             },
             number: mapping.host_port,
+            target: None,
         })
         .collect()
+}
+
+/// Select the Services that a Pod finds in its environment: those of its namespace, unless it does
+/// not want them, and always the one of the API.
+pub(super) fn visible_services(pod: &Value, services: Vec<Value>) -> Vec<Value> {
+    let pod_namespace = text(pod, &["metadata", "namespace"]);
+    let has_links = at(pod, &["spec", "enableServiceLinks"]) != false;
+    let is_own =
+        |service: &Value| has_links && text(service, &["metadata", "namespace"]) == pod_namespace;
+    let mut services = services;
+    services.retain(|service| {
+        let is_api =
+            text(service, &["metadata", "namespace"]) == "default" && name(service) == "kubernetes";
+        let address = text(service, &["spec", "clusterIP"]);
+        !["", "None"].contains(&address) && (is_own(service) || is_api)
+    });
+    // A Service of the namespace hides the one of the API with the same name.
+    if services
+        .iter()
+        .any(|service| is_own(service) && name(service) == "kubernetes")
+    {
+        services.retain(|service| is_own(service));
+    }
+    services
 }
 
 pub(super) fn sandbox(context: &Context, attempt: u32) -> v1::PodSandboxConfig {
@@ -517,9 +544,41 @@ fn total_memory() -> f64 {
 /// Names and values of environment variables. Values from Secrets are not always text.
 type Variables = Vec<(String, Vec<u8>)>;
 
+/// Describe Services in variables, in the way of the links that Docker once had.
+fn service_variables(services: &[Value]) -> Variables {
+    let mut variables = Variables::new();
+    let mut set = |name: String, value: String| variables.push((name, value.into_bytes()));
+    let upper = |name: &str| name.to_uppercase().replace('-', "_");
+    for service in services {
+        let prefix = upper(name(service));
+        let address = text(service, &["spec", "clusterIP"]);
+        set(format!("{prefix}_SERVICE_HOST"), address.to_owned());
+        for (index, port) in items(at(service, &["spec", "ports"])).iter().enumerate() {
+            let number = port["port"].to_string();
+            let protocol = text(port, &["protocol"]);
+            let url = format!("{}://{address}:{number}", protocol.to_lowercase());
+            if index == 0 {
+                set(format!("{prefix}_SERVICE_PORT"), number.clone());
+                set(format!("{prefix}_PORT"), url.clone());
+            }
+            let port_name = text(port, &["name"]);
+            if !port_name.is_empty() {
+                let name = format!("{prefix}_SERVICE_PORT_{}", upper(port_name));
+                set(name, number.clone());
+            }
+            let prefix = format!("{prefix}_PORT_{number}_{protocol}");
+            set(prefix.clone(), url);
+            set(format!("{prefix}_PROTO"), protocol.to_lowercase());
+            set(format!("{prefix}_PORT"), number);
+            set(format!("{prefix}_ADDR"), address.to_owned());
+        }
+    }
+    variables
+}
+
 /// Evaluate the environment variables. Later ones can refer to earlier ones.
 pub(super) fn environment(context: &Context, container: &Value) -> Result<Variables, String> {
-    let mut variables = Variables::new();
+    let mut variables = service_variables(&context.services);
     let set = |variables: &mut Variables, name: String, value: Vec<u8>| {
         variables.retain(|(existing, _)| *existing != name);
         variables.push((name, value));
@@ -929,6 +988,7 @@ mod tests {
             resolver: "nameserver 1.1.1.1\nsearch lan\n".to_owned(),
             namespace: None,
             objects: Objects::default(),
+            services: Vec::new(),
             tokens: Arc::new(Issuer::random()),
         }
     }
@@ -1100,6 +1160,7 @@ mod tests {
             protocol: "tcp".to_owned(),
             address: "127.0.0.1".to_owned(),
             number: 8080,
+            target: None,
         };
         assert_eq!(take_host_ports(&mut namespaced), [port]);
         assert_eq!(namespaced.port_mappings, config.port_mappings);
@@ -1159,6 +1220,51 @@ mod tests {
         assert_eq!(size(Value::Null), 8 << 30);
         assert_eq!(size("1Mi".into()), 1 << 20);
         assert_eq!(size("1Ti".into()), 8 << 30);
+    }
+
+    #[test]
+    fn services_are_in_the_environment() {
+        let service = |namespace: &str, name: &str, address: &str| {
+            let port = json!({"name": "http-alt", "port": 80, "protocol": "TCP"});
+            json!({
+                "metadata": {"name": name, "namespace": namespace},
+                "spec": {"clusterIP": address, "ports": [port]},
+            })
+        };
+        let all = vec![
+            service("default", "kubernetes", "10.43.0.1"),
+            service("shop", "web-app", "10.43.1.1"),
+            service("shop", "headless", "None"),
+            service("other", "db", "10.43.1.2"),
+        ];
+        let names = |pod: &Value, services: Vec<Value>| {
+            let services = visible_services(pod, services);
+            let names = services.iter().map(|service| name(service).to_owned());
+            names.collect::<Vec<_>>()
+        };
+        let mut pod = json!({"metadata": {"namespace": "shop"}, "spec": {}});
+        assert_eq!(names(&pod, all.clone()), ["kubernetes", "web-app"]);
+        pod["spec"]["enableServiceLinks"] = false.into();
+        assert_eq!(names(&pod, all.clone()), ["kubernetes"]);
+
+        let variables = service_variables(&all[1..2]);
+        let variables: Vec<_> = variables
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", String::from_utf8_lossy(&value)))
+            .collect();
+        assert_eq!(
+            variables,
+            [
+                "WEB_APP_SERVICE_HOST=10.43.1.1",
+                "WEB_APP_SERVICE_PORT=80",
+                "WEB_APP_PORT=tcp://10.43.1.1:80",
+                "WEB_APP_SERVICE_PORT_HTTP_ALT=80",
+                "WEB_APP_PORT_80_TCP=tcp://10.43.1.1:80",
+                "WEB_APP_PORT_80_TCP_PROTO=tcp",
+                "WEB_APP_PORT_80_TCP_PORT=80",
+                "WEB_APP_PORT_80_TCP_ADDR=10.43.1.1",
+            ]
+        );
     }
 
     #[test]

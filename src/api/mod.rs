@@ -22,7 +22,7 @@ mod resource;
 mod runtime_class;
 mod scale;
 mod selector;
-mod service;
+pub(crate) mod service;
 pub(crate) mod service_account;
 mod table;
 mod validation;

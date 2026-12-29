@@ -23,7 +23,8 @@ use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
 use crate::api::pod::containers;
 use crate::api::{
-    DeleteOptions, FieldValidation, PODS, Part, PatchType, RUNTIME_CLASSES, Registry, Scope,
+    DeleteOptions, FieldValidation, Filter, PODS, Part, PatchType, RUNTIME_CLASSES, Registry,
+    SERVICES, Scope,
 };
 use crate::controllers::{EventKind, host_ports, record};
 use crate::files;
@@ -195,7 +196,12 @@ impl Worker {
         self.node.pods.join(&self.identity.uid)
     }
 
-    fn context<'a>(&'a self, pod: &'a Value, address: &str, objects: Objects) -> Context<'a> {
+    fn context<'a>(
+        &'a self,
+        pod: &'a Value,
+        address: &str,
+        (objects, services): (Objects, Vec<Value>),
+    ) -> Context<'a> {
         Context {
             pod,
             directory: self.directory(),
@@ -209,14 +215,24 @@ impl Worker {
             },
             namespace: self.node.namespace.as_ref(),
             objects,
+            services,
             tokens: self.node.tokens.clone(),
         }
     }
 
-    /// Get the objects that the Pod uses.
-    async fn objects(&self, pod: &Value) -> Result<Objects, Error> {
+    /// Get the objects that the Pod uses, and the Services that it finds in its environment.
+    async fn objects(&self, pod: &Value) -> Result<(Objects, Vec<Value>), Error> {
         let (registry, pod) = (self.node.registry.clone(), pod.clone());
-        blocking(move || Objects::load(&registry, &pod)).await
+        blocking(move || {
+            let scope = Scope {
+                resource: &SERVICES,
+                namespace: None,
+            };
+            let services = registry.list(&scope, &Filter::default())?.0;
+            let services = spec::visible_services(&pod, services);
+            Ok((Objects::load(&registry, &pod)?, services))
+        })
+        .await
     }
 
     /// Create the files of the Pod, and check the variables of a container.
@@ -547,7 +563,7 @@ impl Worker {
             .max()
             .unwrap_or(0);
         let handler = self.runtime_handler(pod).await?;
-        let context = self.context(pod, "", Objects::default());
+        let context = self.context(pod, "", Default::default());
         fs::create_dir_all(context.directory.join("logs"))?;
         let mut config = spec::sandbox(&context, attempt);
         if let Some(namespace) = &self.node.namespace {
@@ -737,7 +753,7 @@ impl Worker {
         }
 
         let now = OffsetDateTime::now_utc();
-        let objects = self.objects(pod).await?;
+        let (objects, _) = self.objects(pod).await?;
         let (logins, missing) = credentials::find(pod, &objects, &image);
         // Waiting makes no sense if somebody fixed the credentials.
         let failed = self.pulls.get(&image).filter(|(_, used)| *used == logins);

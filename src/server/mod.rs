@@ -31,7 +31,7 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::{oneshot, watch as watch_channel};
+use tokio::sync::{mpsc, oneshot, watch as watch_channel};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, rustls};
 use tracing::{debug, error, info, warn};
@@ -127,6 +127,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     let authority = Authority {
         ca_certificate: pki.ca_certificate.as_str().into(),
         tokens: Arc::new(tokens),
+        api_port: config.api.port,
     };
     let registry = Arc::new(Registry::new(store.clone()).map_err(ServerError::Api)?);
     let tls = TlsAcceptor::from(Arc::new(tls::server_config(&pki)?));
@@ -156,6 +157,12 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             let settings = agent_settings(config, node_name);
             let access = settings.as_ref().map(agent::Access::new);
             let (halt, halting) = oneshot::channel();
+            let (sockets, incoming) = mpsc::channel(1);
+            let listeners = Listeners {
+                main: listener,
+                inside: None,
+                incoming,
+            };
             let agent = settings
                 .map(|settings| {
                     let tokens = authority.tokens.clone();
@@ -163,6 +170,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
                         registry.clone(),
                         tokens,
                         settings,
+                        sockets,
                         halting,
                         stopping.subscribe(),
                     )
@@ -175,7 +183,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
                 stopping: stopping.subscribe(),
                 access,
             });
-            serve(listener, tls, router, &mut signals, &stopping, halt).await;
+            serve(listeners, tls, router, &mut signals, &stopping, halt).await;
             cleaning.abort();
             controllers.abort();
             if let Some(agent) = agent
@@ -254,6 +262,7 @@ fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::
     Some(agent::Settings {
         node_name,
         address: config.api.bind_address,
+        api_port: config.api.port,
         data_dir: config.data_dir.clone(),
         state_dir,
         payload,
@@ -261,9 +270,36 @@ fn agent_settings(config: &EffectiveConfig, node_name: String) -> Option<agent::
     })
 }
 
+/// Where the server accepts connections.
+struct Listeners {
+    main: TcpListener,
+    /// For Pods, which cannot always reach the other one.
+    inside: Option<TcpListener>,
+    /// Replaces the listener for Pods.
+    incoming: mpsc::Receiver<TcpListener>,
+}
+
+impl Listeners {
+    async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        loop {
+            let inside = async {
+                match &self.inside {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                accepted = self.main.accept() => return accepted,
+                accepted = inside => return accepted,
+                Some(listener) = self.incoming.recv() => self.inside = Some(listener),
+            }
+        }
+    }
+}
+
 /// Accept connections until a signal arrives, then let open requests finish.
 async fn serve(
-    listener: TcpListener,
+    mut listeners: Listeners,
     tls: TlsAcceptor,
     router: Router,
     signals: &mut Signals,
@@ -271,7 +307,7 @@ async fn serve(
     halt: oneshot::Sender<agent::HaltRequest>,
 ) {
     let connections = GracefulShutdown::new();
-    accept(&listener, &tls, &router, &connections, signals.next()).await;
+    accept(&mut listeners, &tls, &router, &connections, signals.next()).await;
     if is_system_stopping().await {
         info!("the system shuts down; stopping all pods");
         let (done, answer) = oneshot::channel();
@@ -286,9 +322,9 @@ async fn serve(
                 () = signals.next() => warn!("not waiting for pods"),
             }
         };
-        accept(&listener, &tls, &router, &connections, end).await;
+        accept(&mut listeners, &tls, &router, &connections, end).await;
     }
-    drop(listener);
+    drop(listeners);
     info!("stopping");
     notify::send("STOPPING=1");
     // Watches do not end by themselves.
@@ -323,7 +359,7 @@ async fn is_system_stopping() -> bool {
 
 /// Accept connections until `end` completes.
 async fn accept(
-    listener: &TcpListener,
+    listeners: &mut Listeners,
     tls: &TlsAcceptor,
     router: &Router,
     connections: &GracefulShutdown,
@@ -333,7 +369,7 @@ async fn accept(
     loop {
         tokio::select! {
             () = &mut end => return,
-            accepted = listener.accept() => match accepted {
+            accepted = listeners.accept() => match accepted {
                 Ok((stream, peer)) => {
                     let connection =
                         serve_connection(stream, peer, tls.clone(), router.clone(), connections.watcher());

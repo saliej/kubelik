@@ -18,6 +18,7 @@ use super::{Error, blocking};
 use crate::KUBERNETES_VERSION;
 use crate::VERSION;
 use crate::api::document::{at, items, now_timestamp, precise_timestamp};
+use crate::api::service::API_ADDRESS;
 use crate::api::{ApiError, FieldValidation, LEASES, NODES, Part, PatchType, Registry, Scope};
 
 /// How often the node shows that it is alive.
@@ -200,7 +201,7 @@ pub(super) fn address(configured: IpAddr) -> IpAddr {
 }
 
 /// Find the first address of this host in the routing table of the kernel, apart from loopback
-/// addresses and those of Pods.
+/// addresses and those of Pods and Services.
 fn local_address(table: &str) -> Option<Ipv4Addr> {
     let pods = POD_NETWORK.trim_end_matches("0/24");
     let mut lines = table.lines().map(str::trim).peekable();
@@ -211,6 +212,7 @@ fn local_address(table: &str) -> Option<Ipv4Addr> {
             && !address.starts_with(pods)
             && let Ok(address) = address.parse::<Ipv4Addr>()
             && !address.is_loopback()
+            && address != API_ADDRESS
         {
             return Some(address);
         }
@@ -302,7 +304,7 @@ mod tests {
         let table = |address: &str| {
             format!(
                 "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 10.42.0.1\n        /32 host LOCAL\n     \
-                 |-- 10.0.2.0\n        /24 link UNICAST\n     |-- 127.0.0.1\n        \
+                 |-- 10.43.0.1\n        /32 host LOCAL\n     |-- 10.0.2.0\n        /24 link UNICAST\n     |-- 127.0.0.1\n        \
                  /32 host LOCAL\n     |-- {address}\n        /32 host LOCAL\n"
             )
         };

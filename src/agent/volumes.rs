@@ -434,6 +434,7 @@ mod tests {
             resolver: String::new(),
             namespace: None,
             objects: objects(),
+            services: Vec::new(),
             tokens: Arc::new(Issuer::random()),
         }
     }

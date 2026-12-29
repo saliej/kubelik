@@ -554,6 +554,76 @@ MANIFEST
     return 1
 }
 
+# service_answers ADDRESS PORT: read the page of the test pod through a Service.
+service_answers() {
+    local page
+    # The load balancer and the rules follow a moment after the Service.
+    for _ in $(seq 30); do
+        page=$(fetch "$1" "$2" 2>/dev/null)
+        grep -q hello <<<"$page" && return
+        sleep 0.1
+    done
+    echo "no answer at $1:$2"
+    return 1
+}
+
+# services_lead_to_pods: connect through a Service in all possible ways.
+services_lead_to_pods() {
+    local address node
+    admin label pod web app=web --overwrite
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: v1
+kind: Service
+metadata:
+  name: page
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+  ports:
+    - port: 8090
+      targetPort: 80
+      nodePort: 30090
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nobody
+spec:
+  selector:
+    app: nobody
+  ports:
+    - port: 80
+MANIFEST
+    node=$(admin get pod web --output 'jsonpath={.status.hostIP}')
+    service_answers "$node" 30090 && service_answers 127.0.0.1 30090 &&
+        service_answers "$node" 8090 &&
+        [ "$(admin get service page --output \
+            'jsonpath={.status.loadBalancer.ingress[0].ip}')" = "$node" ] &&
+        # In rootless mode, the network of Services is not on the host.
+        if [ "$data_dir" = /var/lib/konex ]; then
+            address=$(admin get service page --output 'jsonpath={.spec.clusterIP}')
+            service_answers "$address" 8090
+        fi &&
+        pod_succeeds through-service \
+            "wget -T 5 -O - http://\$PAGE_SERVICE_HOST:8090 && wget -T 5 -O - http://\$HOST:30090" &&
+        pod_succeeds to-api \
+            "nc -w 2 \$KUBERNETES_SERVICE_HOST \$KUBERNETES_SERVICE_PORT </dev/null" &&
+        pod_succeeds to-nobody \
+            "wget -T 5 -O - http://\$NOBODY_SERVICE_HOST 2>&1 | grep refused" &&
+        return
+    admin get services,endpointslices,events --output wide
+    return 1
+}
+
+# services_continue: check the Service from before a restart, and delete it.
+services_continue() {
+    service_answers 127.0.0.1 30090 &&
+        admin delete service page nobody --timeout 10s &&
+        sleep 1 &&
+        ! fetch 127.0.0.1 30090
+}
+
 # tokens_work: check that a token in a Pod proves the identity of the Pod.
 tokens_work() {
     local directory=/var/run/secrets/kubernetes.io/serviceaccount token review
@@ -778,6 +848,8 @@ host_is_clean() {
         find /sys/fs/cgroup -name '*kubepods*' -o -name '*konex*'
         diff <(echo "$interfaces") <(ls /sys/class/net)
         "$nft" list tables
+        ip address show dev lo | grep 10.43
+        grep -v 0 /proc/sys/net/ipv4/conf/all/route_localnet
     )
     printf '%s\n' "$found"
     [ -z "$found" ]
@@ -852,6 +924,7 @@ kill $!
 check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
+check "Services lead to their Pods" services_lead_to_pods
 check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
 check "containers for debugging work" debugging_works
@@ -862,6 +935,7 @@ check "system unit restarts" restarts_quickly systemctl restart konex.service
 check "kubectl can use the restarted server" api_works /var/lib/konex env
 check "containers continue after a restart" same_containers "$running"
 check "a pod still answers at its address" pod_answers
+check "Services continue after a restart" services_continue
 check "pods can be deleted" pods_are_deleted
 check "deleted pods leave nothing behind" nothing_remains
 check "a regular user cannot read the rootful state" \
@@ -931,11 +1005,13 @@ check "a rootless pod can connect to the host" \
     pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "rootless pods use ConfigMaps and Secrets" configuration_works
 check "probes work in rootless pods" probes_work
+check "Services lead to rootless pods" services_lead_to_pods
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
 check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service
 check "rootless containers continue after a restart" same_containers "$running"
 check "a rootless pod still answers at its host port" host_port_answers
+check "Services of rootless pods continue after a restart" services_continue
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
 check "deleted rootless pods leave nothing behind" nothing_remains

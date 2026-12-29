@@ -168,10 +168,10 @@ mod tests {
             "containerd-shim-runc-v2",
             "ctr",
             "runc",
-            "bridge",
             "host-local",
             "loopback",
             "portmap",
+            "ptp",
         ] {
             assert!(directory.join("bin").join(program).is_file(), "{program}");
         }

@@ -41,6 +41,5 @@ calls for a certificate authority, component certificates, and a kubeconfig.
   client certificate before it expires.
 - With a wildcard bind address, the certificate covers only loopback addresses and the node name.
   Reaching the API through another address needs a setting for additional names.
-- The certificate must also cover the `kubernetes` Service address once Services exist (Phase 3).
 - Bootstrap tokens are only needed when other nodes join, so they are deferred with multi-node
   support.

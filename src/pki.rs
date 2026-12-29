@@ -22,6 +22,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
+use crate::api::service::API_ADDRESS;
 use crate::auth::tokens::new_key;
 use crate::files::write_atomically;
 
@@ -127,6 +128,7 @@ pub fn ensure(
     ]
     .map(str::to_owned)
     .into();
+    hosts.insert(API_ADDRESS.to_string());
     if !bind_address.is_unspecified() {
         hosts.insert(bind_address.to_string());
     }

@@ -73,6 +73,7 @@ impl Cluster {
             authority: Authority {
                 ca_certificate: "authority".into(),
                 tokens: Issuer::from_pem(&key).expect("create issuer").into(),
+                api_port: 6443,
             },
             now: OffsetDateTime::now_utc(),
             _dir: dir,
@@ -124,11 +125,12 @@ impl Cluster {
         self.patch(&DEPLOYMENTS, "web", Part::Main, patch);
     }
 
+    /// All objects, apart from the Service of the API and its endpoints, which every cluster has.
     fn list(&self, resource: &'static Resource) -> Vec<Value> {
-        self.registry
-            .list(&scope(resource), &Filter::default())
-            .expect("list")
-            .0
+        let list = self.registry.list(&scope(resource), &Filter::default());
+        let mut list = list.expect("list").0;
+        list.retain(|object| object["metadata"]["name"] != "kubernetes");
+        list
     }
 
     fn get(&self, resource: &'static Resource, name: &str) -> Value {
@@ -1805,6 +1807,34 @@ fn users_can_write_endpoints_themselves() {
     cluster.patch(&ENDPOINTS, "web", Part::Main, patch);
     cluster.settle();
     assert!(cluster.list(&ENDPOINT_SLICES).is_empty());
+}
+
+#[test]
+fn pods_can_find_the_api() {
+    let cluster = Cluster::new();
+    cluster.settle();
+    let check = || {
+        let service = cluster.get(&SERVICES, "kubernetes");
+        assert_eq!(service["spec"]["clusterIP"], "10.43.0.1");
+        assert_eq!(service["spec"]["ports"][0]["port"], 443);
+        let endpoints = cluster.get(&ENDPOINTS, "kubernetes");
+        assert_eq!(endpoints["subsets"][0]["ports"][0]["port"], 6443);
+        let slice = cluster.get(&ENDPOINT_SLICES, "kubernetes");
+        assert_eq!(slice["endpoints"][0]["addresses"], json!(["10.43.0.1"]));
+        service
+    };
+    let service = check();
+    // Changes of users do not last, but others can add labels.
+    let patch = json!({
+        "metadata": {"labels": {"team": "a"}},
+        "spec": {"ports": [{"port": 444}]},
+    });
+    cluster.patch(&SERVICES, "kubernetes", Part::Main, patch);
+    cluster.settle();
+    assert_eq!(check()["metadata"]["labels"]["team"], "a");
+    cluster.delete(&SERVICES, "kubernetes", Propagation::Background);
+    cluster.settle();
+    assert_ne!(check()["metadata"]["uid"], service["metadata"]["uid"]);
 }
 
 #[test]

@@ -6,12 +6,13 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::json;
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
@@ -25,8 +26,6 @@ const PAUSE_IMAGE: &str = "registry.k8s.io/pause:3.10.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_DELAY: Duration = Duration::from_secs(5);
-/// The network interface of the host that connects the Pods.
-pub(super) const BRIDGE: &str = "knx0";
 /// Addresses of the Pods. This cannot be configured yet.
 pub(super) const POD_NETWORK: &str = "10.42.0.0/24";
 
@@ -41,10 +40,12 @@ pub(super) struct Runtime {
     pub(super) state: PathBuf,
     /// Set if a regular user runs the containers.
     pub(super) namespace: Option<Namespace>,
+    /// Tells the proxy that the namespaces are new and have no rules.
+    pub(super) replaced: Arc<Notify>,
 }
 
 impl Runtime {
-    /// Create the files, namespaces, and rules that containerd needs.
+    /// Create the files and namespaces that containerd needs.
     pub(super) async fn prepare(settings: &Settings) -> Result<Self, Error> {
         let (payload, parent) = (settings.payload, settings.data_dir.join("runtime"));
         let programs = tokio::task::spawn_blocking(move || payload.extract(&parent)).await??;
@@ -59,13 +60,11 @@ impl Runtime {
             data,
             state: settings.state_dir.clone(),
             namespace,
+            replaced: Arc::default(),
         };
         runtime.configure()?;
         if let Some(namespace) = &runtime.namespace {
-            // Connections to the host leave the namespace, and therefore need no rules.
             namespace.ensure().await?;
-        } else if let Err(error) = runtime.configure_firewall() {
-            warn!("cannot configure the firewall: {error}");
         }
         Ok(runtime)
     }
@@ -113,35 +112,6 @@ impl Runtime {
         )?;
         let config = self.config(self.uses_systemd());
         files::write_atomically(&self.data.join("config.toml"), config.as_bytes(), 0o600)
-    }
-
-    /// Let Pods reach each other through ports of the host. They share a bridge, so that replies would
-    /// otherwise go directly to the client, which does not expect them from there.
-    fn configure_firewall(&self) -> io::Result<()> {
-        // The first lines remove the rules of an earlier start.
-        let rules = format!(
-            "add table ip konex
-delete table ip konex
-table ip konex {{
-    chain postrouting {{
-        type nat hook postrouting priority srcnat
-        ip saddr {POD_NETWORK} ip daddr {POD_NETWORK} ct status dnat masquerade
-    }}
-}}
-"
-        );
-        let file = self.state.join("rules.nft");
-        fs::write(&file, rules)?;
-        let output = std::process::Command::new(self.program("nft"))
-            .arg("-f")
-            .arg(&file)
-            .stdin(Stdio::null())
-            .output()?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let message = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::other(format!("nft: {}", message.trim())))
     }
 
     fn config(&self, systemd: bool) -> String {
@@ -198,10 +168,12 @@ disable = true
     pub(super) async fn supervise(self, mut stopping: watch::Receiver<bool>) {
         loop {
             self.stop_leftovers().await;
-            if let Some(namespace) = &self.namespace
-                && let Err(error) = namespace.ensure().await
-            {
-                error!("{error}");
+            if let Some(namespace) = &self.namespace {
+                match namespace.ensure().await {
+                    Ok(true) => self.replaced.notify_one(),
+                    Ok(false) => {}
+                    Err(error) => error!("{error}"),
+                }
             }
             match self.spawn() {
                 Ok(mut child) => {
@@ -368,19 +340,15 @@ pub(super) async fn remove_cgroups(cgroups: &[String], systemd: bool) {
     }
 }
 
-/// Connect Pods to a bridge on the host.
+/// Connect each Pod to the host. All packets pass through its firewall, also those between Pods, which
+/// a bridge would hide. The rules of the proxy give Pods access to other networks.
 fn network_config(state: &Path) -> String {
     json!({
         "cniVersion": "1.0.0",
         "name": "konex",
         "plugins": [
             {
-                "type": "bridge",
-                "bridge": BRIDGE,
-                "isGateway": true,
-                "hairpinMode": true,
-                "ipMasq": true,
-                "ipMasqBackend": "nftables",
+                "type": "ptp",
                 "ipam": {
                     "type": "host-local",
                     "dataDir": state.join("addresses"),

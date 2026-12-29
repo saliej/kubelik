@@ -18,6 +18,8 @@ pub struct Authority {
     /// Clients check the certificate of the API server with it.
     pub ca_certificate: Arc<str>,
     pub tokens: Arc<Issuer>,
+    /// The port of the API server.
+    pub api_port: u16,
 }
 
 /// The user of a request.

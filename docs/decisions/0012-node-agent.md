@@ -24,9 +24,8 @@ large program with many features that a personal machine does not need. Konex su
   delay of 10 seconds that doubles up to 5 minutes. Init containers and sidecars are supported.
 - **Regular users.** See [ADR 0013](0013-rootless-pods.md).
 - **Control groups.** With systemd, Pods get slices below `kubepods.slice`, otherwise directories.
-- **Network.** Pods are connected to the bridge `knx0` with addresses from 10.42.0.0/24. Outgoing
-  connections use the address of the host. The nftables table `konex` lets Pods reach each other
-  through host ports.
+- **Network.** Pods have addresses from 10.42.0.0/24. Outgoing connections use the address of the host.
+  See [ADR 0027](0027-service-network.md).
 - **Volumes in memory.** An `emptyDir` with `medium: Memory` is a `tmpfs` with the size in
   `sizeLimit`, or else with the size of the memory of the node. Its contents count towards the memory
   limit of the container that writes them. Pods are only removed after these are unmounted, and never

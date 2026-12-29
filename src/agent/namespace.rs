@@ -8,9 +8,10 @@
 //! changes them runs as a new process, with a hidden subcommand of `knx`.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr};
-use std::os::fd::AsFd;
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,10 @@ use clap::Subcommand;
 use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive,
     mount_change, unmount,
+};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use rustix::thread::{
@@ -33,6 +38,7 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
+use super::proxy::{self, Rules};
 use super::{Error, sub_path};
 use crate::files;
 
@@ -69,6 +75,15 @@ pub enum Internal {
     },
     /// Connect standard input, which must be a socket, to an address in the namespaces of a process
     Connect { process: i32, address: SocketAddr },
+    /// Listen at an address in the namespaces of a process, and pass the socket on through standard
+    /// input
+    Listen { process: i32, address: SocketAddr },
+    /// Replace the rules for Services in the namespaces of a process
+    Rules {
+        process: i32,
+        nft: PathBuf,
+        rules: PathBuf,
+    },
     /// Remove a directory and control groups in the namespaces of a process
     Remove {
         process: i32,
@@ -124,6 +139,26 @@ pub fn run(step: Internal) -> io::Result<()> {
         Internal::Connect { process, address } => {
             enter(process)?;
             connect(address)
+        }
+        Internal::Listen { process, address } => {
+            enter(process)?;
+            let listener = TcpListener::bind(address)?;
+            let socket = [listener.as_fd()];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            control.push(SendAncillaryMessage::ScmRights(&socket));
+            let data = [IoSlice::new(b"1")];
+            sendmsg(io::stdin(), &data, &mut control, SendFlags::empty())?;
+            Ok(())
+        }
+        Internal::Rules {
+            process,
+            nft,
+            rules,
+        } => {
+            let rules = proxy::read(&rules)?;
+            enter(process)?;
+            rules.apply(&nft)
         }
         Internal::Remove {
             process,
@@ -266,6 +301,9 @@ pub(super) struct Port {
     pub(super) protocol: String,
     pub(super) address: String,
     pub(super) number: i32,
+    /// The port in the namespace if it is another one.
+    #[serde(default)]
+    pub(super) target: Option<i32>,
 }
 
 /// The namespaces of this user.
@@ -288,10 +326,10 @@ impl Namespace {
             .ok_or_else(|| io::Error::other("the namespaces for containers do not exist"))
     }
 
-    /// Create the namespaces unless an earlier server did.
-    pub(super) async fn ensure(&self) -> Result<(), Error> {
+    /// Create the namespaces unless an earlier server did. Returns whether they are new.
+    pub(super) async fn ensure(&self) -> Result<bool, Error> {
         if self.holder().is_some() {
-            return Ok(());
+            return Ok(false);
         }
         check_requirements()?;
         // Without their namespaces, remaining containers are useless.
@@ -326,7 +364,7 @@ impl Namespace {
                 warn!("the namespaces for containers are gone: {status}");
             }
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Prepare to run a program next to the containers. It keeps the process ID of the command.
@@ -414,43 +452,100 @@ impl Namespace {
         // A crashed server can have left them open.
         self.close_ports(ports).await?;
         for port in ports {
-            let arguments = json!({
-                "proto": port.protocol,
-                "host_addr": port.address,
-                "host_port": port.number,
-                "guest_addr": ADDRESS.to_string(),
-                "guest_port": port.number,
-            });
-            let request = json!({"execute": "add_hostfwd", "arguments": arguments});
-            self.network(&request).await.map_err(|error| {
-                let Port {
-                    protocol, number, ..
-                } = port;
-                io::Error::other(format!("cannot use host port {number}/{protocol}: {error}"))
-            })?;
+            self.open_port(port).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn open_port(&self, port: &Port) -> io::Result<()> {
+        let arguments = json!({
+            "proto": port.protocol,
+            "host_addr": port.address,
+            "host_port": port.number,
+            "guest_addr": ADDRESS.to_string(),
+            "guest_port": port.target.unwrap_or(port.number),
+        });
+        let request = json!({"execute": "add_hostfwd", "arguments": arguments});
+        self.network(&request).await.map_err(|error| {
+            let Port {
+                protocol, number, ..
+            } = port;
+            io::Error::other(format!("cannot use host port {number}/{protocol}: {error}"))
+        })?;
+        Ok(())
+    }
+
+    /// Select the ports that are still open.
+    pub(super) async fn present_ports(&self, mut ports: Vec<Port>) -> io::Result<Vec<Port>> {
+        if !ports.is_empty() {
+            let entries = self.forwarded_ports().await?;
+            ports.retain(|port| {
+                let target = port.target.unwrap_or(port.number);
+                let mut entries = entries.iter();
+                entries.any(|entry| is_entry(entry, port) && entry["guest_port"] == target)
+            });
+        }
+        Ok(ports)
+    }
+
+    async fn forwarded_ports(&self) -> io::Result<Vec<Value>> {
+        let mut list = self.network(&json!({"execute": "list_hostfwd"})).await?;
+        match list["entries"].take() {
+            Value::Array(entries) => Ok(entries),
+            _ => Err(io::Error::other("slirp4netns sent no list")),
+        }
     }
 
     pub(super) async fn close_ports(&self, ports: &[Port]) -> io::Result<()> {
         if ports.is_empty() {
             return Ok(());
         }
-        let list = self.network(&json!({"execute": "list_hostfwd"})).await?;
-        let entries = list["entries"].as_array();
-        for entry in entries.ok_or_else(|| io::Error::other("slirp4netns sent no list"))? {
-            let is_same = |port: &Port| {
-                entry["proto"] == port.protocol.as_str()
-                    && entry["host_addr"] == port.address.as_str()
-                    && entry["host_port"] == port.number
-            };
-            if ports.iter().any(is_same) {
+        for entry in self.forwarded_ports().await? {
+            if ports.iter().any(|port| is_entry(&entry, port)) {
                 let arguments = json!({"id": entry["id"]});
                 self.network(&json!({"execute": "remove_hostfwd", "arguments": arguments}))
                     .await?;
             }
         }
         Ok(())
+    }
+
+    /// Replace the rules for Services.
+    pub(super) fn apply_rules(&self, nft: &Path, rules: &Rules) -> io::Result<()> {
+        let file = self.state.join("rules.json");
+        files::write_atomically(&file, &serde_json::to_vec(rules)?, 0o600)?;
+        self.step(|command, process| {
+            command.args(["rules", process]).args([nft, &file]);
+        })
+    }
+
+    /// Listen at an address in the namespaces. A socket stays where it was created, so that this
+    /// process can use it like its own ones.
+    pub(super) fn listen(&self, address: SocketAddr) -> io::Result<TcpListener> {
+        let (own, other) = std::os::unix::net::UnixStream::pair()?;
+        let output = Command::new(this_program())
+            .args(["internal", "listen"])
+            .arg(self.running()?.process.to_string())
+            .arg(address.to_string())
+            .stdin(OwnedFd::from(other))
+            .output()?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = format!("cannot listen on {address}: {}", message.trim());
+            return Err(io::Error::other(message));
+        }
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut data = [0];
+        let mut buffers = [IoSliceMut::new(&mut data)];
+        recvmsg(&own, &mut buffers, &mut control, RecvFlags::CMSG_CLOEXEC)?;
+        let received = control.drain().find_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(mut sockets) => sockets.next(),
+            _ => None,
+        });
+        received
+            .map(TcpListener::from)
+            .ok_or_else(|| io::Error::other("no socket arrived"))
     }
 
     /// Send a request to slirp4netns, which answers one for each connection.
@@ -477,6 +572,13 @@ impl Namespace {
         arguments(&mut command, &self.running()?.process.to_string());
         succeed(&mut command)
     }
+}
+
+/// Whether an entry in the list of slirp4netns describes this port.
+fn is_entry(entry: &Value, port: &Port) -> bool {
+    entry["proto"] == port.protocol.as_str()
+        && entry["host_addr"] == port.address.as_str()
+        && entry["host_port"] == port.number
 }
 
 /// A path to this program that works in other processes, even after an update of the file.

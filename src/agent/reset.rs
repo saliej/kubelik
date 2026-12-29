@@ -8,10 +8,10 @@ use std::process::{Command, Stdio};
 use tokio::sync::watch;
 use tracing::warn;
 
-use super::containerd::{BRIDGE, Runtime, remove_cgroups};
+use super::containerd::{Runtime, remove_cgroups};
 use super::cri::{Client, POD_UID};
 use super::namespace::SCOPE;
-use super::{Error, Settings, spec};
+use super::{Error, Settings, proxy, spec};
 use crate::files::{remove_tree, unmount_own};
 
 /// Directories that other software can use as well. They are only removed if they are empty.
@@ -79,16 +79,13 @@ async fn remove_pods(runtime: &Runtime) -> Result<(), Error> {
 }
 
 fn remove_network(runtime: &Runtime) -> io::Result<()> {
-    if Path::new("/sys/class/net").join(BRIDGE).exists() {
-        run("ip", &["link", "delete", BRIDGE])?;
-    }
+    proxy::remove_settings()?;
     let nft = runtime.program("nft");
     let nft = nft.to_string_lossy();
     let tables = output(&nft, &["list", "tables"])?;
     for (table, chains) in [
         ("ip konex", &[][..]),
         ("ip nat", &[]),
-        ("inet cni_plugins_masquerade", &["masq_checks"]),
         ("ip cni_hostport", &["hostports", "hostip_hostports"]),
     ] {
         if !tables.lines().any(|line| line == format!("table {table}")) {

@@ -11,7 +11,7 @@ installation must not depend on packages of the host, and versions must fit toge
 ## Decision
 
 - **Contents.** Release binaries contain `containerd`, `containerd-shim-runc-v2`, `ctr`, `runc`, and
-  the CNI plugins `bridge`, `host-local`, `loopback`, and `portmap`, with their licenses. All are the
+  the CNI plugins `ptp`, `host-local`, `loopback`, and `portmap`, with their licenses. All are the
   static binaries of the upstream releases. The `pause` image is included, so that Pods with local
   images start without a network.
 - **nft.** The CNI plugins need the `nft` program for outgoing connections and host ports, and not

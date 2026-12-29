@@ -136,7 +136,7 @@ build() {
     tar --extract --gzip --file "$downloads/$containerd_archive" --directory "$tree" \
         bin/containerd bin/containerd-shim-runc-v2 bin/ctr
     tar --extract --gzip --file "$downloads/$cni_archive" --directory "$tree/bin" \
-        ./bridge ./host-local ./loopback ./portmap
+        ./host-local ./loopback ./portmap ./ptp
     cp "$downloads/runc-$runc-$arch" "$tree/bin/runc"
     cp "$downloads/slirp4netns-$slirp4netns-$arch" "$tree/bin/slirp4netns"
     for component in "containerd-$containerd" "runc-$runc" "cni-plugins-$cni"; do

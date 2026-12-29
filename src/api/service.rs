@@ -12,10 +12,13 @@ use super::error::Cause;
 use super::validation::{is_dns_label, is_dns_subdomain, labels, one_of};
 
 /// Services have addresses from 10.43.0.0/16. The numbers here are offsets in this network.
-const NETWORK: u32 = u32::from_be_bytes([10, 43, 0, 0]);
+pub(crate) const NETWORK: u32 = u32::from_be_bytes([10, 43, 0, 0]);
+pub(crate) const NETWORK_PREFIX: u8 = 16;
+/// Where Pods find the API server.
+pub(crate) const API_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 43, 0, 1);
 const ADDRESSES: RangeInclusive<u32> = 1..=65534;
-/// Reserved for the API server.
-const API_ADDRESS: u32 = 1;
+/// The offset of [`API_ADDRESS`], which is reserved.
+const API_OFFSET: u32 = 1;
 /// Services that do not ask for a certain address get one outside of this range first, so that users
 /// can choose numbers from it without conflicts.
 const CHOSEN_ADDRESSES: RangeInclusive<u32> = 1..=255;
@@ -136,7 +139,7 @@ fn allocate_address(
     let addresses = addresses.filter_map(|other| offset(text(other, &["clusterIP"])));
     let mut used: HashSet<_> = addresses.collect();
     if !is_api {
-        used.insert(API_ADDRESS);
+        used.insert(API_OFFSET);
     }
     let requested = text(spec, &["clusterIP"]);
     if requested.is_empty() {
@@ -527,7 +530,7 @@ pub(super) fn validate_endpoints(endpoints: &Value, causes: &mut Vec<Cause>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADDRESSES, API_ADDRESS, CHOSEN_ADDRESSES, find_free, offset};
+    use super::{ADDRESSES, API_OFFSET, CHOSEN_ADDRESSES, find_free, offset};
 
     #[test]
     fn numbers_for_users_are_allocated_last() {
@@ -546,7 +549,7 @@ mod tests {
 
     #[test]
     fn only_host_addresses_of_the_network_are_valid() {
-        assert_eq!(offset("10.43.0.1"), Some(API_ADDRESS));
+        assert_eq!(offset("10.43.0.1"), Some(API_OFFSET));
         assert_eq!(offset("10.43.0.255"), Some(*CHOSEN_ADDRESSES.end()));
         assert_eq!(offset("10.43.255.254"), Some(*ADDRESSES.end()));
         for address in [

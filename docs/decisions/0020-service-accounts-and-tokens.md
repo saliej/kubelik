@@ -38,8 +38,3 @@ prove it. What an identity may do is the subject of RBAC, which is a separate de
   `TokenReview`.
 - Replacing the key makes all tokens invalid. Those in volumes and Secrets are issued again.
 - Files with tokens can be read by every user in the container.
-
-## Not possible yet
-
-- The Service `kubernetes` and its environment variables do not exist before Phase 3, so that
-  client libraries in Pods do not find the API server.
