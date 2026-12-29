@@ -504,6 +504,30 @@ MANIFEST
         admin wait --for=delete pod --selector 'app in (numbered, everywhere)' --timeout 30s
 }
 
+# debugging_works: attach a container for debugging to a Pod whose image lacks the tools, and use a
+# RuntimeClass, a dry run, and commands of kubectl that send Protobuf.
+debugging_works() {
+    local image=registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+    local state='jsonpath={.status.ephemeralContainerStatuses[0].state.terminated.exitCode}'
+    admin create -f - <<<'{apiVersion: node.k8s.io/v1, kind: RuntimeClass, metadata: {name: plain},
+        handler: runc}' &&
+        admin create namespace debugging &&
+        admin create -f - <<<"{apiVersion: v1, kind: Pod, metadata: {name: quiet, namespace: debugging},
+            spec: {runtimeClassName: plain, terminationGracePeriodSeconds: 0,
+            containers: [{name: main, image: '$image', command: [sleep, '1000']}]}}" &&
+        admin wait pod/quiet --namespace debugging --for=condition=Ready --timeout 30s &&
+        admin debug pod/quiet --namespace debugging --image "$image" --target main --container tools \
+            --attach=false -- sh -c 'ps | grep "[s]leep 1000" && exit 3' &&
+        admin wait pod/quiet --namespace debugging --for="$state=3" --timeout 20s &&
+        admin logs pod/quiet --namespace debugging --container tools | grep 'sleep 1000' &&
+        admin delete namespace debugging --dry-run=server &&
+        admin get namespace debugging --output 'jsonpath={.status.phase}' | grep Active &&
+        admin delete namespace debugging --timeout 60s &&
+        admin delete runtimeclass plain && return
+    admin get pods --namespace debugging --output yaml
+    return 1
+}
+
 # services_work: check that a Service lists the ready Pods of the Deployment `two`.
 services_work() {
     local ports='jsonpath={.items[0].ports[0].port} {.items[0].endpoints[*].conditions.ready}'
@@ -605,7 +629,13 @@ spec:
         requests:
           cpu: 1500m
 MANIFEST
-        admin wait --for=condition=Ready "pod/$pod" --timeout 30s || return 1
+        admin wait --for=condition=Ready "pod/$pod" --timeout 30s && continue
+        admin describe nodes
+        admin get pods --all-namespaces --output wide
+        admin get pod "$pod" --output yaml
+        admin get events --all-namespaces | tail -n 20
+        journalctl --unit konex.service --output cat | tail -n 20
+        return 1
     done
     ! admin get pod low &&
         admin get events | grep Preempted &&
@@ -824,6 +854,7 @@ check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
 check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
+check "containers for debugging work" debugging_works
 check "important Pods replace others" priorities_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)

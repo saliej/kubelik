@@ -30,7 +30,5 @@ Upstream caches these objects in the kubelet and updates files with a delay of u
 - **Secrets are not encrypted.** They are stored in the datastore and its snapshots, and as files of
   running Pods in `$dataDir/agent/pods/`. Only the user that runs Konex can read these directories.
   Upstream keeps the files in memory. Encryption at rest is part of Phase 8.
-- `kubectl create configmap` and `kubectl create secret` send Protobuf, which is refused (ADR 0009).
-  This works instead: `kubectl create secret generic NAME --from-literal=KEY=VALUE
-  --dry-run=client -o yaml | kubectl apply -f -`. Note that `apply` also stores the values in an
-  annotation of the object, as with upstream Kubernetes.
+- `kubectl apply` also stores the values of a Secret in an annotation of the object, as with upstream
+  Kubernetes. `kubectl create secret` does not.

@@ -43,5 +43,3 @@
 - Pods that the controller stops itself, for example for `suspend`, do not count as failed.
 - Schedules of the form `@every 1h` are refused.
 - `concurrencyPolicy: Forbid` delays a start without an event.
-- `kubectl create job` and `kubectl create cronjob` do not work, because they send Protobuf (ADR
-  0009).

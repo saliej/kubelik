@@ -30,8 +30,7 @@ prove it. What an identity may do is the subject of RBAC, which is a separate de
 - **Requests.** A client certificate takes precedence over a token. An invalid token is refused even
   for public paths, so that the mistake is visible.
 - **Reviews.** `TokenReview`, `SelfSubjectReview` (`kubectl auth whoami`), and `TokenRequest`
-  (`kubectl create token`) are answered without storing anything. kubectl sends the last one as
-  Protobuf, which is why the API decodes this format for these three types.
+  (`kubectl create token`) are answered without storing anything.
 
 ## Differences from upstream
 

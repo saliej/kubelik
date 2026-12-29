@@ -47,10 +47,8 @@ describes how requests are handled.
 These were tried with kubectl 1.37.4 and do not work yet. Each fails with a clear message, except
 `kubectl explain`, which prints a template error:
 
-- `kubectl create namespace` and similar commands that build an object themselves, because they send
-  Protobuf. `kubectl apply` and `kubectl create -f` work.
 - `kubectl apply --server-side`.
 - `kubectl explain`, because there are no schemas.
-- `kubectl scale`, because there is no `scale` subresource. Changing `spec.replicas` works.
+- `kubectl autoscale`, because there is no autoscaler.
 
 Lists are always complete: `limit` is ignored, which the API permits.

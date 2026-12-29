@@ -28,7 +28,6 @@ objects. The data plane is part of Phase 3.
 - The names of slices are not random.
 - Endpoints are deleted together with their Service by garbage collection. Those that a user wrote
   stay.
-- `kubectl expose` and `kubectl create service` do not work, because they send Protobuf (ADR 0009).
 
 ## Not possible yet
 

@@ -59,8 +59,8 @@ upstream. It keeps field names and types aligned; Konex must implement the rest.
   of an upstream 1.37 API server.
 - Unknown fields in requests follow the upstream `fieldValidation` modes (`Ignore`, `Warn`,
   `Strict`) and are never lost silently.
-- Only JSON is served in Phase 1. Protobuf requests are refused with `415`; clients that list
-  JSON as an alternative in `Accept` receive JSON.
+- Only JSON is served. Clients that list JSON as an alternative in `Accept` receive JSON. Bodies of
+  requests can also be Protobuf (ADR 0026).
 
 ### Phase 1 API subset
 
