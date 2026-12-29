@@ -6,22 +6,22 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 /// Follow object keys. Returns null if anything on the way is missing.
-pub(super) fn at<'a>(document: &'a Value, path: &[&str]) -> &'a Value {
+pub(crate) fn at<'a>(document: &'a Value, path: &[&str]) -> &'a Value {
     path.iter().fold(document, |value, key| {
         value.get(key).unwrap_or(&Value::Null)
     })
 }
 
-pub(super) fn text<'a>(document: &'a Value, path: &[&str]) -> &'a str {
+pub(crate) fn text<'a>(document: &'a Value, path: &[&str]) -> &'a str {
     at(document, path).as_str().unwrap_or_default()
 }
 
-pub(super) fn items(value: &Value) -> &[Value] {
+pub(crate) fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
 /// The object under `key`, created if it is missing. `None` if the types do not fit.
-pub(super) fn object_mut<'a>(
+pub(crate) fn object_mut<'a>(
     document: &'a mut Value,
     key: &str,
 ) -> Option<&'a mut Map<String, Value>> {
@@ -36,7 +36,7 @@ pub(super) fn object_mut<'a>(
 }
 
 /// Set a field unless it has a value.
-pub(super) fn set_default(document: &mut Value, key: &str, value: impl Into<Value>) {
+pub(crate) fn set_default(document: &mut Value, key: &str, value: impl Into<Value>) {
     if let Some(object) = document.as_object_mut()
         && object.get(key).is_none_or(Value::is_null)
     {
@@ -44,32 +44,32 @@ pub(super) fn set_default(document: &mut Value, key: &str, value: impl Into<Valu
     }
 }
 
-pub(super) fn set_metadata(document: &mut Value, key: &str, value: impl Into<Value>) {
+pub(crate) fn set_metadata(document: &mut Value, key: &str, value: impl Into<Value>) {
     if let Some(metadata) = object_mut(document, "metadata") {
         metadata.insert(key.to_owned(), value.into());
     }
 }
 
-pub(super) fn remove_metadata(document: &mut Value, key: &str) {
+pub(crate) fn remove_metadata(document: &mut Value, key: &str) {
     if let Some(metadata) = document.get_mut("metadata").and_then(Value::as_object_mut) {
         metadata.remove(key);
     }
 }
 
-pub(super) fn name(document: &Value) -> &str {
+pub(crate) fn name(document: &Value) -> &str {
     text(document, &["metadata", "name"])
 }
 
-pub(super) fn is_deleting(document: &Value) -> bool {
+pub(crate) fn is_deleting(document: &Value) -> bool {
     !at(document, &["metadata", "deletionTimestamp"]).is_null()
 }
 
-pub(super) fn has_finalizers(document: &Value) -> bool {
+pub(crate) fn has_finalizers(document: &Value) -> bool {
     !items(at(document, &["metadata", "finalizers"])).is_empty()
 }
 
 /// The current time plus an offset, in the format of Kubernetes timestamps.
-pub(super) fn timestamp(offset: Duration) -> String {
+pub(crate) fn timestamp(offset: Duration) -> String {
     let time = OffsetDateTime::now_utc() + offset;
     time.replace_nanosecond(0)
         .unwrap_or(time)
@@ -77,16 +77,20 @@ pub(super) fn timestamp(offset: Duration) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn parse_timestamp(text: &str) -> Option<OffsetDateTime> {
+pub(crate) fn now_timestamp() -> String {
+    timestamp(Duration::ZERO)
+}
+
+pub(crate) fn parse_timestamp(text: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(text, &Rfc3339).ok()
 }
 
-pub(super) fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     Uuid::new_v4().to_string()
 }
 
 /// Five random characters, without vowels and digits that look like them.
-pub(super) fn random_suffix() -> String {
+pub(crate) fn random_suffix() -> String {
     const ALPHABET: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
     Uuid::new_v4().as_bytes()[..5]
         .iter()
@@ -95,7 +99,7 @@ pub(super) fn random_suffix() -> String {
 }
 
 /// List the paths of fields in `input` that `known` does not have.
-pub(super) fn unknown_fields(input: &Value, known: &Value) -> Vec<String> {
+pub(crate) fn unknown_fields(input: &Value, known: &Value) -> Vec<String> {
     let mut unknown = Vec::new();
     collect_unknown(input, known, "", &mut unknown);
     unknown

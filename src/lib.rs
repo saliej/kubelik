@@ -7,6 +7,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod controllers;
 pub mod datastore;
 mod files;
 pub mod kubeconfig;

@@ -2,7 +2,7 @@
 //!
 //! All calls block, like those of the datastore.
 
-mod document;
+pub(crate) mod document;
 mod error;
 mod event;
 mod lease;
@@ -28,13 +28,15 @@ pub use resource::{
     Resource,
 };
 pub use selector::Filter;
+pub(crate) use selector::matches_labels;
 pub use table::{RowObject, table};
-pub(crate) use validation::is_dns_subdomain;
+pub(crate) use validation::{is_dns_subdomain, quantity};
+pub(crate) use workload::share;
 
 use crate::datastore::{Object, ResourceKey, Revision, Selector, Store, StoreError, Watch};
 use document::{
-    at, has_finalizers, is_deleting, name, new_uid, object_mut, random_suffix, remove_metadata,
-    set_metadata, text, timestamp, unknown_fields,
+    at, has_finalizers, is_deleting, items, name, new_uid, now_timestamp, object_mut,
+    random_suffix, remove_metadata, set_metadata, text, timestamp, unknown_fields,
 };
 
 /// How often a generated name is replaced when it is already taken.
@@ -53,7 +55,7 @@ impl Scope {
         ResourceKey::new(self.resource.group, self.resource.plural, namespace, name)
     }
 
-    fn selector(&self) -> Selector {
+    pub(crate) fn selector(&self) -> Selector {
         Selector::new(
             self.resource.group,
             self.resource.plural,
@@ -72,6 +74,8 @@ pub enum FieldValidation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchType {
+    /// A list of operations (RFC 6902).
+    Json,
     Merge,
     Strategic,
 }
@@ -91,8 +95,26 @@ pub struct Written {
     pub warnings: Vec<String>,
 }
 
+/// Keeps an object until its dependents are gone.
+pub(crate) const FOREGROUND_FINALIZER: &str = "foregroundDeletion";
+/// Keeps an object until its dependents no longer refer to it.
+pub(crate) const ORPHAN_FINALIZER: &str = "orphan";
+
+/// What happens to the objects that belong to a deleted object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Propagation {
+    /// They are deleted afterwards.
+    #[default]
+    Background,
+    /// They are deleted first.
+    Foreground,
+    /// They stay.
+    Orphan,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DeleteOptions {
+    pub propagation: Propagation,
     pub grace_period_seconds: Option<i64>,
     pub uid: Option<String>,
     pub resource_version: Option<String>,
@@ -190,11 +212,7 @@ impl Registry {
             remove_metadata(&mut document, key);
         }
         set_metadata(&mut document, "uid", new_uid());
-        set_metadata(
-            &mut document,
-            "creationTimestamp",
-            timestamp(Duration::ZERO),
-        );
+        set_metadata(&mut document, "creationTimestamp", now_timestamp());
         if resource.has_generation {
             set_metadata(&mut document, "generation", 1);
         }
@@ -264,13 +282,15 @@ impl Registry {
         patch: &Value,
         validation: FieldValidation,
     ) -> Result<Written, ApiError> {
-        if !patch.is_object() {
-            return Err(ApiError::bad_request("the patch must be an object"));
-        }
         self.modify(scope, name, part, validation, |old| {
             let mut new = old.clone();
             match patch_type {
-                PatchType::Merge => patch::merge(&mut new, patch),
+                PatchType::Merge if patch.is_object() => patch::merge(&mut new, patch),
+                PatchType::Merge => {
+                    return Err(ApiError::bad_request("the patch must be an object"));
+                }
+                PatchType::Json => patch::json(&mut new, patch)
+                    .map_err(|error| ApiError::new(422, "Invalid", error))?,
                 PatchType::Strategic => patch::strategic(&mut new, patch)
                     .map_err(|error| ApiError::bad_request(format!("invalid patch: {error}")))?,
             }
@@ -303,7 +323,7 @@ impl Registry {
                 "type": "PodScheduled",
                 "status": "True",
                 "lastProbeTime": null,
-                "lastTransitionTime": timestamp(Duration::ZERO),
+                "lastTransitionTime": now_timestamp(),
             }]}});
             patch::strategic(&mut pod, &conditions).map_err(ApiError::bad_request)?;
             match self.store.update(&object.key, object.revision, pod) {
@@ -375,6 +395,22 @@ impl Registry {
             {
                 let detail = "the precondition of the request does not match the object";
                 return Err(ApiError::conflict(resource, name, detail));
+            }
+
+            let finalizer = match options.propagation {
+                Propagation::Background => None,
+                Propagation::Foreground => Some(FOREGROUND_FINALIZER),
+                Propagation::Orphan => Some(ORPHAN_FINALIZER),
+            };
+            // Later requests cannot change how a deletion treats the dependents.
+            if let Some(finalizer) = finalizer
+                && !is_deleting(&document)
+            {
+                let mut finalizers = items(at(&document, &["metadata", "finalizers"])).to_vec();
+                if !finalizers.iter().any(|entry| entry == finalizer) {
+                    finalizers.push(finalizer.into());
+                    set_metadata(&mut document, "finalizers", finalizers);
+                }
             }
 
             let is_pod = resource.kind == "Pod";

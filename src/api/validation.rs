@@ -178,7 +178,7 @@ pub(super) fn unique_names<'a>(
 }
 
 /// Parse a Kubernetes quantity such as `100m`, `1.5Gi` or `1e3`.
-pub(super) fn quantity(value: &Value) -> Option<f64> {
+pub(crate) fn quantity(value: &Value) -> Option<f64> {
     if let Some(number) = value.as_f64() {
         return Some(number);
     }

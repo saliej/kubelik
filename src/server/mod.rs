@@ -35,8 +35,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::api::{ApiError, Registry, is_dns_subdomain};
 use crate::config::{EffectiveConfig, LogLevel, Mode};
 use crate::datastore::{Store, StoreError};
-use crate::kubeconfig;
 use crate::pki::{self, PkiError};
+use crate::{controllers, kubeconfig};
 
 /// How long a client may take for the TLS handshake or to send request headers.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,11 +121,13 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             );
             notify::send("READY=1");
 
-            let compaction = tokio::spawn(clean_regularly(registry.clone()));
+            let cleaning = tokio::spawn(clean_regularly(registry.clone()));
+            let controllers = tokio::spawn(controllers::run(registry.clone()));
             let stopping = watch_channel::Sender::new(false);
             let router = http::router(registry, stopping.subscribe());
             serve(listener, tls, router, &mut signals, &stopping).await;
-            compaction.abort();
+            cleaning.abort();
+            controllers.abort();
             info!("stopped");
             Ok(())
         })

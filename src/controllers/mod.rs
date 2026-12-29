@@ -1,0 +1,239 @@
+//! Controllers and the scheduler.
+//!
+//! Every controller is a pass over the current objects that moves them closer to the desired state.
+//! Passes do not keep state, so that they can be repeated at any time. A pass that has nothing to
+//! do does not write, which ends the sequence of passes that a change causes.
+
+mod deployment;
+mod garbage;
+mod recorder;
+mod replica_set;
+mod scheduler;
+
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
+use tokio::time::sleep;
+use tracing::{error, warn};
+
+pub(crate) use recorder::{EventKind, record};
+
+use crate::api::document::{at, items, name, parse_timestamp, text};
+use crate::api::{
+    ApiError, DEPLOYMENTS, FieldValidation, Filter, NAMESPACES, NODES, PODS, Part, PatchType,
+    REPLICA_SETS, Registry, Resource, Scope,
+};
+use crate::datastore::{Revision, StoreError, Watch};
+
+/// Time until a failed operation is tried again if nothing else happens.
+const RETRY: Duration = Duration::seconds(5);
+/// Changes of these types can require action.
+const WATCHED: [&Resource; 5] = [&PODS, &REPLICA_SETS, &DEPLOYMENTS, &NODES, &NAMESPACES];
+
+/// Collects when the next pass is necessary even if nothing changes.
+pub struct Pass<'a> {
+    registry: &'a Registry,
+    now: OffsetDateTime,
+    wake: Option<OffsetDateTime>,
+}
+
+impl Pass<'_> {
+    fn wake_at(&mut self, time: OffsetDateTime) {
+        self.wake = Some(self.wake.map_or(time, |wake| wake.min(time)));
+    }
+
+    /// Log a failure and try again later. Conflicts and missing objects are normal: somebody else
+    /// changed the object, which causes another pass anyway.
+    fn check(&mut self, object: &Value, result: Result<(), ApiError>) {
+        if let Err(error) = result {
+            if ![404, 409].contains(&error.code) {
+                let kind = text(object, &["kind"]);
+                warn!(
+                    "{kind} {}/{}: {}",
+                    namespace(object),
+                    name(object),
+                    error.message
+                );
+            }
+            self.wake_at(self.now + RETRY);
+        }
+    }
+
+    fn list(&self, resource: &'static Resource) -> Result<Vec<Value>, ApiError> {
+        let scope = Scope {
+            resource,
+            namespace: None,
+        };
+        Ok(self.registry.list(&scope, &Filter::default())?.0)
+    }
+
+    /// Apply a JSON merge patch if the object is still the same one.
+    fn patch(
+        &self,
+        resource: &'static Resource,
+        object: &Value,
+        part: Part,
+        mut patch: Value,
+    ) -> Result<Value, ApiError> {
+        patch["metadata"]["uid"] = object["metadata"]["uid"].clone();
+        let written = self.registry.patch(
+            &scope_of(resource, object),
+            name(object),
+            part,
+            PatchType::Merge,
+            &patch,
+            FieldValidation::Ignore,
+        )?;
+        Ok(written.object)
+    }
+}
+
+/// Run every controller once. Returns when to run them again even if nothing changes.
+pub fn reconcile(
+    registry: &Registry,
+    now: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, ApiError> {
+    let mut pass = Pass {
+        registry,
+        now,
+        wake: None,
+    };
+    garbage::collect(&mut pass)?;
+    deployment::reconcile(&mut pass)?;
+    replica_set::reconcile(&mut pass)?;
+    scheduler::schedule(&mut pass)?;
+    Ok(pass.wake)
+}
+
+/// Run the controllers whenever something changes.
+pub async fn run(registry: Arc<Registry>) {
+    let mut revisions = registry.store().revisions();
+    let mut position = *revisions.borrow_and_update();
+    loop {
+        let worker = registry.clone();
+        let result =
+            tokio::task::spawn_blocking(move || reconcile(&worker, OffsetDateTime::now_utc()))
+                .await;
+        let wake = match result {
+            Ok(Ok(wake)) => wake,
+            Ok(Err(error)) => {
+                error!("controllers failed: {}", error.message);
+                Some(OffsetDateTime::now_utc() + RETRY)
+            }
+            Err(error) => {
+                error!("controllers failed: {error}");
+                Some(OffsetDateTime::now_utc() + RETRY)
+            }
+        };
+        let delay = wake.map(|wake| wake - OffsetDateTime::now_utc());
+        let delay = delay.map(|delay| StdDuration::try_from(delay).unwrap_or_default());
+        let timer = async {
+            match delay {
+                Some(delay) => sleep(delay).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(timer);
+        loop {
+            let registry = registry.clone();
+            let after = position;
+            let check = move || changed_since(&registry, after);
+            match tokio::task::spawn_blocking(check).await {
+                Ok(Ok((is_relevant, current))) => {
+                    position = current;
+                    if is_relevant {
+                        break;
+                    }
+                }
+                // A new pass looks at everything and does not need the history.
+                _ => {
+                    position = *revisions.borrow_and_update();
+                    break;
+                }
+            }
+            tokio::select! {
+                changed = revisions.changed() => if changed.is_err() {
+                    return;
+                },
+                () = &mut timer => break,
+            }
+        }
+    }
+}
+
+/// Whether an object that matters to the controllers changed, and the revision up to which this
+/// was checked.
+fn changed_since(registry: &Registry, after: Revision) -> Result<(bool, Revision), StoreError> {
+    let current = registry.store().revision();
+    for resource in WATCHED {
+        let scope = Scope {
+            resource,
+            namespace: None,
+        };
+        let mut watch: Watch = registry.store().watch(scope.selector(), after)?;
+        if watch.next(StdDuration::ZERO)?.is_some() {
+            return Ok((true, current));
+        }
+    }
+    Ok((false, current))
+}
+
+fn namespace(object: &Value) -> &str {
+    text(object, &["metadata", "namespace"])
+}
+
+fn uid(object: &Value) -> &str {
+    text(object, &["metadata", "uid"])
+}
+
+fn scope_of(resource: &'static Resource, object: &Value) -> Scope {
+    let namespace = resource.namespaced.then(|| namespace(object).to_owned());
+    Scope {
+        resource,
+        namespace,
+    }
+}
+
+fn number(object: &Value, path: &[&str]) -> i64 {
+    at(object, path).as_i64().unwrap_or(0)
+}
+
+/// The UID of the object that manages this one.
+fn controller_uid(object: &Value) -> Option<&str> {
+    items(at(object, &["metadata", "ownerReferences"]))
+        .iter()
+        .find(|owner| owner["controller"] == true)
+        .map(|owner| text(owner, &["uid"]))
+}
+
+fn owner_reference(owner: &Value) -> Value {
+    json!({
+        "apiVersion": owner["apiVersion"],
+        "kind": owner["kind"],
+        "name": owner["metadata"]["name"],
+        "uid": owner["metadata"]["uid"],
+        "controller": true,
+        "blockOwnerDeletion": true,
+    })
+}
+
+/// Find a condition by its type.
+fn condition<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
+    items(at(object, &["status", "conditions"]))
+        .iter()
+        .find(|condition| condition["type"] == kind)
+}
+
+fn is_ready(pod: &Value) -> bool {
+    condition(pod, "Ready").is_some_and(|condition| condition["status"] == "True")
+}
+
+/// When a Pod counts as available: after being ready for `min_ready_seconds`.
+fn available_at(pod: &Value, min_ready_seconds: i64) -> Option<OffsetDateTime> {
+    let ready = condition(pod, "Ready").filter(|condition| condition["status"] == "True")?;
+    let since = parse_timestamp(text(ready, &["lastTransitionTime"]));
+    let since = since.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    Some(since + Duration::seconds(min_ready_seconds))
+}

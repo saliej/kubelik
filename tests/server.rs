@@ -436,7 +436,11 @@ fn rootful_mode_requires_root() {
 fn pod(name: &str) -> Value {
     json!({
         "metadata": {"name": name, "labels": {"app": name}},
-        "spec": {"containers": [{"name": "main", "image": "nginx:1"}]},
+        // Without a scheduler nothing else changes the pod.
+        "spec": {
+            "schedulerName": "none",
+            "containers": [{"name": "main", "image": "nginx:1"}],
+        },
     })
 }
 
@@ -660,4 +664,30 @@ fn watches_follow_the_selected_objects() {
         "{PODS}?watch=1&timeoutSeconds=1&labelSelector=none"
     ));
     assert!(short.next().is_none());
+}
+
+#[test]
+fn controllers_act_on_changes() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let deployment = json!({
+        "metadata": {"name": "web"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app": "web"}},
+            "template": {"metadata": {"labels": {"app": "web"}}, "spec": pod("web")["spec"]},
+        },
+    });
+    let path = "/apis/apps/v1/namespaces/default/deployments";
+    let mut watch = server.watch(&format!("{PODS}?watch=1"));
+    assert_eq!(server.create(path, &deployment).status, 201);
+    for expected in ["ADDED", "ADDED"] {
+        assert_eq!(next(&mut watch)["type"], expected);
+    }
+    // Deletion of the deployment also deletes the pods.
+    let path = format!("{path}/web");
+    assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
+    for expected in ["DELETED", "DELETED"] {
+        assert_eq!(next(&mut watch)["type"], expected);
+    }
 }

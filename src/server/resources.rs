@@ -15,7 +15,7 @@ use super::http::{AppState, blocking};
 use super::watch;
 use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
-    Resource, RowObject, Scope, Written, table,
+    Propagation, Resource, RowObject, Scope, Written, table,
 };
 use crate::datastore::Revision;
 
@@ -333,6 +333,7 @@ fn parse_body(body: &[u8]) -> Result<Value, ApiError> {
 
 fn patch_type(headers: &HeaderMap) -> Result<PatchType, ApiError> {
     match media_type(headers) {
+        "application/json-patch+json" => Ok(PatchType::Json),
         "application/merge-patch+json" => Ok(PatchType::Merge),
         "application/strategic-merge-patch+json" => Ok(PatchType::Strategic),
         other if other.starts_with("application/apply-patch") => Err(ApiError::new(
@@ -342,7 +343,8 @@ fn patch_type(headers: &HeaderMap) -> Result<PatchType, ApiError> {
         )),
         other => Err(unsupported_media_type(
             other,
-            "application/merge-patch+json, application/strategic-merge-patch+json",
+            "application/json-patch+json, application/merge-patch+json, \
+             application/strategic-merge-patch+json",
         )),
     }
 }
@@ -387,8 +389,22 @@ fn delete_options(
             ApiError::bad_request(format!("gracePeriodSeconds {value} is not a number"))
         })?),
     };
+    let propagation = options["propagationPolicy"]
+        .as_str()
+        .or(parameters.get("propagationPolicy").map(String::as_str));
+    let propagation = match propagation {
+        None | Some("Background") => Propagation::Background,
+        Some("Foreground") => Propagation::Foreground,
+        Some("Orphan") => Propagation::Orphan,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "propagationPolicy {other:?} is not one of Background, Foreground, Orphan"
+            )));
+        }
+    };
     let precondition = |name: &str| options["preconditions"][name].as_str().map(str::to_owned);
     Ok(DeleteOptions {
+        propagation,
         grace_period_seconds,
         uid: precondition("uid"),
         resource_version: precondition("resourceVersion"),

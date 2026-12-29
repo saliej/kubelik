@@ -1,5 +1,6 @@
-//! JSON merge patch (RFC 7386) and Kubernetes strategic merge patch.
+//! JSON patch (RFC 6902), JSON merge patch (RFC 7386), and Kubernetes strategic merge patch.
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Apply a JSON merge patch: null removes a field, objects merge, everything else replaces.
@@ -20,6 +21,13 @@ pub(super) fn merge(target: &mut Value, patch: &Value) {
             }
         }
     }
+}
+
+/// Apply a list of operations. Either all of them succeed or the target is not changed.
+pub(super) fn json(target: &mut Value, patch: &Value) -> Result<(), String> {
+    let operations: json_patch::Patch =
+        Deserialize::deserialize(patch).map_err(|error| format!("invalid JSON patch: {error}"))?;
+    json_patch::patch(target, &operations).map_err(|error| error.to_string())
 }
 
 /// How a strategic merge patch combines a list.
@@ -378,6 +386,26 @@ mod tests {
             json!({"spec": {"containers": ["x"]}}),
         ] {
             assert!(strategic(&mut json!({}), &patch).is_err(), "{patch}");
+        }
+    }
+
+    #[test]
+    fn json_patches_are_applied_completely_or_not_at_all() {
+        let mut target = json!({"a": [1, 2]});
+        let patch = json!([
+            {"op": "test", "path": "/a/0", "value": 1},
+            {"op": "add", "path": "/a/-", "value": 3},
+        ]);
+        json(&mut target, &patch).expect("patch");
+        assert_eq!(target, json!({"a": [1, 2, 3]}));
+        for patch in [
+            json!([{"op": "remove", "path": "/a/0"}, {"op": "remove", "path": "/b"}]),
+            json!([{"op": "remove", "path": "/a/0"}, {"op": "test", "path": "/a", "value": 1}]),
+            json!([{"op": "unknown", "path": "/a"}]),
+            json!({"a": 1}),
+        ] {
+            assert!(json(&mut target, &patch).is_err(), "{patch}");
+            assert_eq!(target, json!({"a": [1, 2, 3]}));
         }
     }
 }

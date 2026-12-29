@@ -26,6 +26,8 @@ describes how requests are handled.
   interrupted deletion continues at the next start. `default` and `kube-system` cannot be deleted.
 - **Watches.** With a selector, an object that starts or stops matching appears as added or deleted.
   The event log contains the previous document for this purpose (ADR 0006).
+- **JSON patches** are supported in addition to the patch types in ADR 0004, because
+  `kubectl rollout undo` uses them.
 - **Events** are removed one hour after they last happened, as in upstream Kubernetes. This is
   checked every five minutes.
 - **OpenAPI.** kubectl 1.37 creates objects only if the OpenAPI v3 document says that the server
@@ -41,7 +43,7 @@ These were tried with kubectl 1.37.4 and do not work yet. Each fails with a clea
   Protobuf. `kubectl apply` and `kubectl create -f` work.
 - `kubectl diff` and `--dry-run=server`: a dry run is refused, because ignoring the option would
   change the cluster.
-- `kubectl patch --type=json` and `kubectl apply --server-side`.
+- `kubectl apply --server-side`.
 - `kubectl explain`, because there are no schemas.
 - `kubectl scale`, because there is no `scale` subresource. Changing `spec.replicas` works.
 
