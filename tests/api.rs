@@ -512,6 +512,32 @@ fn deletion_preconditions_are_checked() {
 }
 
 #[test]
+fn collections_are_deleted_by_selector() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let create = |name: &str, app: &str| {
+        let mut pod = pod(name);
+        pod["metadata"]["labels"] = json!({"app": app});
+        fixture.create(&pods("default"), pod);
+    };
+    create("a", "web");
+    create("b", "web");
+    create("c", "db");
+    let filter = |labels: &str| Filter::parse(pods("default").resource, labels, "").expect("parse");
+    let delete = |labels: &str, options: &DeleteOptions| {
+        registry.delete_all(&pods("default"), &filter(labels), options)
+    };
+    let mut wrong = grace(0);
+    wrong.uid = Some("other".to_owned());
+    assert_eq!(delete("app=web", &wrong).expect_err("uid").code, 409);
+    let (deleted, _) = delete("app=web", &grace(0)).expect("delete");
+    assert_eq!(deleted.len(), 2);
+    let (left, _) = registry.list(&pods("default"), &filter("")).expect("list");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["metadata"]["name"], "c");
+}
+
+#[test]
 fn finalizers_delay_a_deletion() {
     let fixture = Fixture::new();
     let nodes = scope("nodes", None);

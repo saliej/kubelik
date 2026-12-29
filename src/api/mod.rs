@@ -474,6 +474,31 @@ impl Registry {
         Ok(deleted)
     }
 
+    /// Delete all objects that match a filter. Returns them as they were before.
+    pub fn delete_all(
+        &self,
+        scope: &Scope,
+        filter: &Filter,
+        options: &DeleteOptions,
+    ) -> Result<(Vec<Value>, Revision), ApiError> {
+        let (objects, revision) = self.list(scope, filter)?;
+        let has_conditions = options.uid.is_some() || options.resource_version.is_some();
+        for object in &objects {
+            // A new object with the same name does not have to match the filter.
+            let uid = text(object, &["metadata", "uid"]).to_owned();
+            let options = DeleteOptions {
+                uid: options.uid.clone().or(Some(uid)),
+                ..options.clone()
+            };
+            match self.delete(scope, text(object, &["metadata", "name"]), &options) {
+                Ok(_) => {}
+                Err(error) if error.code == 404 || (error.code == 409 && !has_conditions) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((objects, revision))
+    }
+
     /// Remove events that happened more than an hour before `now`.
     pub fn expire_events(&self, now: OffsetDateTime) -> Result<(), ApiError> {
         let scope = Scope {

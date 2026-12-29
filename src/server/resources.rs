@@ -215,6 +215,18 @@ async fn handle_objects(
                     written,
                 ))
             }
+            // Like upstream, only in one namespace.
+            Method::DELETE
+                if scope.namespace.is_some() == scope.resource.namespaced
+                    && scope.resource.can_delete_all() =>
+            {
+                let resource = scope.resource;
+                let options = delete_options(&parameters, &headers, &body)?;
+                let filter = filter(resource, &parameters)?;
+                let (items, revision) =
+                    blocking(move || registry.delete_all(&scope, &filter, &options)).await?;
+                Ok(list_response(resource, format, &items, revision))
+            }
             _ => Err(ApiError::method_not_allowed()),
         };
     };
@@ -280,9 +292,18 @@ async fn list(
     let resource = scope.resource;
     let filter = filter(resource, parameters)?;
     let (items, revision) = blocking(move || state.registry.list(&scope, &filter)).await?;
+    Ok(list_response(resource, format, &items, revision))
+}
+
+fn list_response(
+    resource: &Resource,
+    format: Format,
+    items: &[Value],
+    revision: Revision,
+) -> Response {
     let metadata = json!({"resourceVersion": revision.to_string()});
-    Ok(Json(match format {
-        Format::Table(row_object) => table(resource, &items, metadata, row_object),
+    Json(match format {
+        Format::Table(row_object) => table(resource, items, metadata, row_object),
         Format::Object => json!({
             "kind": resource.list_kind(),
             "apiVersion": resource.api_version(),
@@ -290,7 +311,7 @@ async fn list(
             "items": items,
         }),
     })
-    .into_response())
+    .into_response()
 }
 
 /// Split a path like `/api/v1/namespaces/default/pods/web`. `None` if it does not refer to a known

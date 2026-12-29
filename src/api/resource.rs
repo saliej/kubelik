@@ -543,14 +543,25 @@ impl Resource {
         }
     }
 
+    /// Whether one request can delete all objects. This would be too dangerous for namespaces.
+    pub fn can_delete_all(&self) -> bool {
+        self.kind != "Namespace"
+    }
+
     /// Entries for the discovery document of the group.
     pub fn discovery(&self) -> Vec<Value> {
+        let mut verbs = vec![
+            "create", "delete", "get", "list", "patch", "update", "watch",
+        ];
+        if self.can_delete_all() {
+            verbs.insert(2, "deletecollection");
+        }
         let mut main = json!({
             "name": self.plural,
             "singularName": self.singular,
             "namespaced": self.namespaced,
             "kind": self.kind,
-            "verbs": ["create", "delete", "get", "list", "patch", "update", "watch"],
+            "verbs": verbs,
         });
         for (key, values) in [
             ("shortNames", self.short_names),

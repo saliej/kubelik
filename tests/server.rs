@@ -581,7 +581,8 @@ fn unsupported_requests_are_refused_clearly() {
         ("POST", PODS, JSON, "{", 400),
         ("POST", PODS, JSON, &large, 413),
         ("POST", "/api/v1/pods", JSON, &body, 405),
-        ("DELETE", PODS, "", "", 405),
+        ("DELETE", "/api/v1/pods", "", "", 405),
+        ("DELETE", "/api/v1/namespaces", "", "", 405),
         ("POST", &format!("{PODS}?dryRun=All"), JSON, &body, 400),
         (
             "POST",

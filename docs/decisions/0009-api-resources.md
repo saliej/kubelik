@@ -24,6 +24,8 @@ describes how requests are handled.
 - **Deletion.** Pods with a node are marked and wait for the agent, which confirms with a grace
   period of zero. Finalizers are respected. A namespace is emptied by the server itself, and an
   interrupted deletion continues at the next start. `default` and `kube-system` cannot be deleted.
+- **Collections.** One request can delete all objects in a namespace that match a selector, but not
+  all namespaces, as in upstream.
 - **Watches.** With a selector, an object that starts or stops matching appears as added or deleted.
   The event log contains the previous document for this purpose (ADR 0006).
 - **JSON patches** are supported in addition to the patch types in ADR 0004, because
