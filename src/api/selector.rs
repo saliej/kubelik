@@ -1,6 +1,8 @@
 //! Label and field selectors.
 
-use serde_json::Value;
+use std::borrow::Cow;
+
+use serde_json::{Value, json};
 
 use super::ApiError;
 use super::document::{at, items, text};
@@ -84,6 +86,16 @@ impl Filter {
             };
             (actual == requirement.value) == requirement.equal
         })
+    }
+}
+
+/// The selector of a workload. In ReplicationControllers, it consists only of labels.
+pub(crate) fn selector_of(workload: &Value) -> Cow<'_, Value> {
+    let selector = at(workload, &["spec", "selector"]);
+    if workload["kind"] == "ReplicationController" {
+        Cow::Owned(json!({"matchLabels": selector}))
+    } else {
+        Cow::Borrowed(selector)
     }
 }
 

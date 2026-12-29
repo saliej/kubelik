@@ -3,8 +3,8 @@
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
     DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS,
-    PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, Registry, Resource, SECRETS,
-    SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
+    PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
+    Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::controllers::reconcile;
@@ -472,6 +472,42 @@ fn old_versions_are_limited() {
     }
     assert_eq!(cluster.list(&REPLICA_SETS).len(), 3);
     assert_eq!(cluster.images(), ["nginx:4"]);
+}
+
+#[test]
+fn replication_controllers_work_like_replica_sets() {
+    let cluster = Cluster::new();
+    let template = json!({
+        "metadata": {"labels": {"app": "web"}},
+        "spec": {"containers": [{"name": "main", "image": "nginx:1"}]},
+    });
+    let controller = json!({
+        "metadata": {"name": "web"},
+        "spec": {"replicas": 2, "template": template},
+    });
+    let created = cluster.create(&REPLICATION_CONTROLLERS, controller);
+    assert_eq!(created["spec"]["selector"], json!({"app": "web"}));
+    assert_eq!(created["metadata"]["labels"], json!({"app": "web"}));
+    cluster.run(|_| {});
+    let status = cluster.get(&REPLICATION_CONTROLLERS, "web")["status"].clone();
+    assert_eq!(
+        (&status["readyReplicas"], &status["observedGeneration"]),
+        (&json!(2), &json!(1))
+    );
+
+    let pod = name(&cluster.list(&PODS)[0]).to_owned();
+    let labels = json!({"metadata": {"labels": {"app": "debug"}}});
+    cluster.patch(&PODS, &pod, Part::Main, labels);
+    cluster.run(|_| {});
+    assert_eq!(cluster.list(&PODS).len(), 3);
+    assert_eq!(
+        cluster.get(&PODS, &pod)["metadata"]["ownerReferences"],
+        json!([])
+    );
+
+    cluster.delete(&REPLICATION_CONTROLLERS, "web", Propagation::Background);
+    cluster.run(|_| {});
+    assert_eq!(cluster.names(), [pod]);
 }
 
 #[test]

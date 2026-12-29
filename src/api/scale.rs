@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::document::{at, text};
-use super::selector::format_selector;
+use super::selector::{format_selector, selector_of};
 use super::{ApiError, FieldValidation, Guard, Part, PatchType, Registry, Resource, Scope, patch};
 
 /// How to change a scale.
@@ -21,7 +21,7 @@ fn describe(object: &Value) -> Value {
         "spec": {"replicas": at(object, &["spec", "replicas"]).as_i64().unwrap_or(0)},
         "status": {
             "replicas": at(object, &["status", "replicas"]).as_i64().unwrap_or(0),
-            "selector": format_selector(at(object, &["spec", "selector"])),
+            "selector": format_selector(&selector_of(object)),
         },
     });
     for key in [

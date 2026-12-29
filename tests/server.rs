@@ -362,6 +362,7 @@ fn discovery_lists_the_resources() {
             "namespaces",
             "nodes",
             "pods",
+            "replicationcontrollers",
             "secrets",
             "serviceaccounts",
             "services"

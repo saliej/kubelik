@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::document::{at, items, object_mut, set_default, text};
 use super::error::Cause;
 use super::pod;
-use super::selector::matches_labels;
+use super::selector::{matches_labels, selector_of};
 use super::validation::{labels, not_negative, one_of};
 
 const TEMPLATE: &str = "spec.template";
@@ -16,6 +16,20 @@ pub(super) fn set_defaults(workload: &mut Value) {
     };
     set_default(spec, "replicas", 1);
     set_template_defaults(spec);
+}
+
+pub(super) fn set_replication_controller_defaults(controller: &mut Value) {
+    set_defaults(controller);
+    let labels = at(controller, &["spec", "template", "metadata", "labels"]).clone();
+    if labels.as_object().is_none_or(serde_json::Map::is_empty) {
+        return;
+    }
+    if let Some(spec) = controller.get_mut("spec") {
+        set_default(spec, "selector", labels.clone());
+    }
+    if let Some(metadata) = controller.get_mut("metadata") {
+        set_default(metadata, "labels", labels);
+    }
 }
 
 fn set_template_defaults(spec: &mut Value) {
@@ -81,18 +95,18 @@ pub(super) fn set_deployment_defaults(deployment: &mut Value) {
 
 pub(super) fn validate(workload: &Value, causes: &mut Vec<Cause>) {
     let spec = at(workload, &["spec"]);
-    validate_spec(spec, at(spec, &["template", "spec"]), causes);
+    let pod_spec = at(spec, &["template", "spec"]);
+    validate_spec(spec, &selector_of(workload), pod_spec, causes);
 }
 
 /// Check what all workloads have in common.
-fn validate_spec(spec: &Value, pod_spec: &Value, causes: &mut Vec<Cause>) {
+fn validate_spec(spec: &Value, selector: &Value, pod_spec: &Value, causes: &mut Vec<Cause>) {
     for key in ["replicas", "minReadySeconds", "revisionHistoryLimit"] {
         not_negative(spec, key, "spec", causes);
     }
 
     let template_labels = at(spec, &["template", "metadata", "labels"]);
     labels(template_labels, "spec.template.metadata.labels", causes);
-    let selector = at(spec, &["selector"]);
     let is_empty = selector["matchLabels"]
         .as_object()
         .is_none_or(|labels| labels.is_empty())
@@ -168,7 +182,7 @@ pub(super) fn validate_deployment(deployment: &Value, causes: &mut Vec<Cause>) {
 pub(super) fn validate_stateful_set(set: &Value, causes: &mut Vec<Cause>) {
     let spec = at(set, &["spec"]);
     let pod_spec = with_claims(spec, at(spec, &["template", "spec"]), "0");
-    validate_spec(spec, &pod_spec, causes);
+    validate_spec(spec, at(spec, &["selector"]), &pod_spec, causes);
     one_of(
         spec,
         &["podManagementPolicy"],

@@ -34,12 +34,13 @@ pub use error::{ApiError, Cause};
 pub use resource::{
     API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
     CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
-    NAMESPACES, NODES, PODS, PRIORITY_CLASSES, REPLICA_SETS, RESOURCES, REVIEWS, ROLE_BINDINGS,
-    ROLES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
+    NAMESPACES, NODES, PODS, PRIORITY_CLASSES, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCES,
+    REVIEWS, ROLE_BINDINGS, ROLES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES,
+    STATEFUL_SETS,
 };
 pub(crate) use scale::Change as ScaleChange;
 pub use selector::Filter;
-pub(crate) use selector::matches_labels;
+pub(crate) use selector::{matches_labels, selector_of};
 pub use table::{RowObject, table};
 pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity};
 pub(crate) use workload::{share, with_claims};

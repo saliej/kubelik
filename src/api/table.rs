@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use super::configuration::count;
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
 use super::resource::Resource;
-use super::selector::format_selector;
+use super::selector::{format_selector, selector_of};
 use super::workload::containers;
 
 /// What each row carries besides its cells.
@@ -63,7 +63,7 @@ pub fn table(
             ("Images", "string", 1),
             ("Selector", "string", 1),
         ],
-        "ReplicaSet" => &[
+        "ReplicaSet" | "ReplicationController" => &[
             ("Name", "string", 0),
             ("Desired", "integer", 0),
             ("Current", "integer", 0),
@@ -193,7 +193,9 @@ pub fn table(
             let age = age(text(object, &["metadata", "creationTimestamp"]), now);
             let cells = match resource.kind {
                 "Event" => event_cells(object, now),
-                "Deployment" | "ReplicaSet" => workload_cells(resource, object, age),
+                "Deployment" | "ReplicaSet" | "ReplicationController" => {
+                    workload_cells(resource, object, age)
+                }
                 "Service" => service_cells(object, age),
                 "Endpoints" => json!([name(object), endpoints_cell(object), age]),
                 "EndpointSlice" => slice_cells(object, age),
@@ -389,7 +391,7 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
     let status = |key: &str| at(workload, &["status", key]).as_i64().unwrap_or(0);
     let desired = at(workload, &["spec", "replicas"]).as_i64().unwrap_or(0);
     let [names, images] = containers(workload);
-    let selector = format_selector(at(workload, &["spec", "selector"]));
+    let selector = format_selector(&selector_of(workload));
     let name = name(workload);
     let ready = status("readyReplicas");
     if resource.kind == "Deployment" {

@@ -8,7 +8,9 @@ use super::{
     EventKind, Pass, controller_uid, is_ready, namespace, owner_reference, record, scope_of, uid,
 };
 use crate::api::document::{at, is_deleting, items, name, text};
-use crate::api::{ApiError, DeleteOptions, FieldValidation, PODS, Part, matches_labels};
+use crate::api::{
+    ApiError, DeleteOptions, FieldValidation, PODS, Part, matches_labels, selector_of,
+};
 
 /// Limits the work of one pass. The next pass continues.
 pub(super) const BATCH: usize = 50;
@@ -41,10 +43,10 @@ pub(super) fn claim<'a>(
     all: &'a [Value],
     is_welcome: impl Fn(&Value) -> bool,
 ) -> Result<Vec<&'a Value>, ApiError> {
-    let selector = at(owner, &["spec", "selector"]);
+    let selector = selector_of(owner);
     let mut own = Vec::new();
     for pod in all.iter().filter(|pod| namespace(pod) == namespace(owner)) {
-        let matches = matches_labels(selector, at(pod, &["metadata", "labels"])).unwrap_or(false);
+        let matches = matches_labels(&selector, at(pod, &["metadata", "labels"])).unwrap_or(false);
         let references = items(at(pod, &["metadata", "ownerReferences"])).iter();
         match controller_uid(pod) {
             Some(controller) if controller == uid(owner) && matches => own.push(pod),

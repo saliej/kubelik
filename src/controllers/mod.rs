@@ -35,7 +35,8 @@ use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
     ApiError, CLUSTER_ROLES, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
     ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PODS, Part, PatchType,
-    REPLICA_SETS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
+    REPLICA_SETS, REPLICATION_CONTROLLERS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES,
+    STATEFUL_SETS, Scope,
 };
 use crate::auth::Authority;
 use crate::datastore::{Revision, StoreError, Watch};
@@ -43,9 +44,10 @@ use crate::datastore::{Revision, StoreError, Watch};
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 16] = [
+const WATCHED: [&Resource; 17] = [
     &PODS,
     &REPLICA_SETS,
+    &REPLICATION_CONTROLLERS,
     &DEPLOYMENTS,
     &STATEFUL_SETS,
     &DAEMON_SETS,

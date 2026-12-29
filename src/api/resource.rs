@@ -6,7 +6,8 @@ use k8s_openapi::api::apps::v1::{
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Endpoints, Event, Namespace, Node, Pod, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Event, Namespace, Node, Pod, ReplicationController, Secret, Service,
+    ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
@@ -249,6 +250,22 @@ pub static DEPLOYMENTS: Resource = Resource {
     ..BASE
 };
 
+/// The predecessor of ReplicaSets.
+pub static REPLICATION_CONTROLLERS: Resource = Resource {
+    kind: "ReplicationController",
+    plural: "replicationcontrollers",
+    singular: "replicationcontroller",
+    short_names: &["rc"],
+    categories: &["all"],
+    decode: decode::<ReplicationController>,
+    prepare: |set| set["status"] = json!({"replicas": 0}),
+    set_defaults: workload::set_replication_controller_defaults,
+    validate: workload::validate,
+    selectable_fields: &["status.replicas"],
+    has_generation: true,
+    ..BASE
+};
+
 pub static REPLICA_SETS: Resource = Resource {
     group: "apps",
     kind: "ReplicaSet",
@@ -403,13 +420,14 @@ pub static PRIORITY_CLASSES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 23] = [
+pub static RESOURCES: [&Resource; 24] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
     &NAMESPACES,
     &NODES,
     &PODS,
+    &REPLICATION_CONTROLLERS,
     &SECRETS,
     &SERVICE_ACCOUNTS,
     &SERVICES,
@@ -550,7 +568,13 @@ impl Resource {
 
     /// Whether the objects have the subresource `scale`.
     pub fn is_scalable(&self) -> bool {
-        ["Deployment", "ReplicaSet", "StatefulSet"].contains(&self.kind)
+        [
+            "Deployment",
+            "ReplicaSet",
+            "ReplicationController",
+            "StatefulSet",
+        ]
+        .contains(&self.kind)
     }
 
     /// Entries for the discovery document of the group.

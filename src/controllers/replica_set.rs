@@ -1,25 +1,40 @@
-//! Keeps the wanted number of Pods for each ReplicaSet.
+//! Keeps the wanted number of Pods for each ReplicaSet and ReplicationController.
 
 use serde_json::{Value, json};
 
 use super::pods::{self, BATCH, is_active};
 use super::{Pass, is_available, is_ready, number};
 use crate::api::document::{at, is_deleting, now_timestamp};
-use crate::api::{ApiError, PODS, Part, REPLICA_SETS};
+use crate::api::{ApiError, PODS, Part, REPLICA_SETS, REPLICATION_CONTROLLERS, Resource};
 
-const COMPONENT: &str = "replicaset-controller";
+/// The types with their names in events.
+const TYPES: [(&Resource, &str); 2] = [
+    (&REPLICA_SETS, "replicaset-controller"),
+    (&REPLICATION_CONTROLLERS, "replication-controller"),
+];
 
 pub(super) fn reconcile(pass: &mut Pass) -> Result<(), ApiError> {
-    let sets = pass.list(&REPLICA_SETS)?;
-    let all = pass.list(&PODS)?;
-    for set in sets.iter().filter(|set| !is_deleting(set)) {
-        let result = reconcile_one(pass, set, &all);
-        pass.check(set, result);
+    for (resource, component) in TYPES {
+        let sets = pass.list(resource)?;
+        if sets.is_empty() {
+            continue;
+        }
+        let all = pass.list(&PODS)?;
+        for set in sets.iter().filter(|set| !is_deleting(set)) {
+            let result = reconcile_one(pass, resource, component, set, &all);
+            pass.check(set, result);
+        }
     }
     Ok(())
 }
 
-fn reconcile_one(pass: &mut Pass, set: &Value, all: &[Value]) -> Result<(), ApiError> {
+fn reconcile_one(
+    pass: &mut Pass,
+    resource: &'static Resource,
+    component: &str,
+    set: &Value,
+    all: &[Value],
+) -> Result<(), ApiError> {
     let mut own = pods::claim(pass, set, all, |_| true)?;
     own.retain(|pod| is_active(pod));
 
@@ -28,7 +43,7 @@ fn reconcile_one(pass: &mut Pass, set: &Value, all: &[Value]) -> Result<(), ApiE
     if own.len() < wanted {
         for _ in 0..(wanted - own.len()).min(BATCH) {
             let pod = pods::from_template(set);
-            if let Err(error) = pods::create(pass, set, COMPONENT, pod) {
+            if let Err(error) = pods::create(pass, set, component, pod) {
                 failure = Some(error);
                 break;
             }
@@ -38,16 +53,17 @@ fn reconcile_one(pass: &mut Pass, set: &Value, all: &[Value]) -> Result<(), ApiE
         let mut candidates = own.clone();
         candidates.sort_by_key(|pod| pods::usefulness(pod));
         for pod in candidates.iter().take((own.len() - wanted).min(BATCH)) {
-            pods::delete(pass, set, COMPONENT, pod)?;
+            pods::delete(pass, set, component, pod)?;
         }
     }
-    update_status(pass, set, &own, failure.as_ref())?;
+    update_status(pass, resource, set, &own, failure.as_ref())?;
     failure.map_or(Ok(()), Err)
 }
 
 /// Report the Pods that existed at the start of the pass. New ones cause another pass.
 fn update_status(
     pass: &mut Pass,
+    resource: &'static Resource,
     set: &Value,
     pods: &[&Value],
     failure: Option<&ApiError>,
@@ -83,6 +99,6 @@ fn update_status(
         "observedGeneration": set["metadata"]["generation"],
         "conditions": conditions,
     });
-    pass.patch(&REPLICA_SETS, set, Part::Status, json!({"status": status}))?;
+    pass.patch(resource, set, Part::Status, json!({"status": status}))?;
     Ok(())
 }
