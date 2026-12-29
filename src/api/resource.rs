@@ -760,6 +760,11 @@ impl Resource {
                 "verbs": ["create"],
             }));
             for (name, kind, verbs) in [
+                (
+                    "ephemeralcontainers",
+                    "Pod",
+                    &["get", "patch", "update"][..],
+                ),
                 ("attach", "PodAttachOptions", &["create", "get"][..]),
                 ("exec", "PodExecOptions", &["create", "get"]),
                 ("log", "Pod", &["get"]),

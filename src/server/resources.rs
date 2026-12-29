@@ -176,6 +176,7 @@ async fn handle_objects(
     let part = match subresource.as_deref() {
         None => Part::Main,
         Some("status") if scope.resource.has_status => Part::Status,
+        Some("ephemeralcontainers") if scope.resource.kind == "Pod" => Part::EphemeralContainers,
         Some("binding") if scope.resource.kind == "Pod" => {
             let name = name.unwrap_or_default();
             if method != Method::POST {

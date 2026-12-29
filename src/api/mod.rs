@@ -103,9 +103,11 @@ pub enum PatchType {
 /// Which part of an object a request changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
-    /// Everything except the status.
+    /// Everything except the status and the containers for debugging.
     Main,
     Status,
+    /// The containers for debugging in a Pod.
+    EphemeralContainers,
 }
 
 /// A stored object and warnings for the client.
@@ -366,6 +368,9 @@ impl Registry {
             let mut causes = self.allocate(resource, &mut document, None)?;
             validation::metadata(resource, &document, &mut causes);
             (resource.validate)(&document, &mut causes);
+            if resource.kind == PODS.kind {
+                pod::validate_new(at(&document, &["spec"]), "spec", &mut causes);
+            }
             let name = name(&document).to_owned();
             if !causes.is_empty() {
                 // The message should be the same in every attempt of a controller.
@@ -732,12 +737,16 @@ impl Registry {
             let mut new = combine(resource, part, &old, changed);
             let mut causes = match part {
                 Part::Main => self.allocate(resource, &mut new, Some(&old))?,
-                Part::Status => Vec::new(),
+                Part::Status | Part::EphemeralContainers => Vec::new(),
             };
             validation::metadata(resource, &new, &mut causes);
             (resource.validate)(&new, &mut causes);
-            if part == Part::Main {
-                (resource.validate_update)(&new, &old, &mut causes);
+            match part {
+                Part::Main => (resource.validate_update)(&new, &old, &mut causes),
+                Part::Status => {}
+                Part::EphemeralContainers => {
+                    pod::validate_ephemeral_update(&new, &old, &mut causes);
+                }
             }
             if !causes.is_empty() {
                 return Err(ApiError::invalid(resource, name, causes));
@@ -1019,6 +1028,13 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
                 Value::Null => remove_metadata(&mut new, key),
                 value => set_metadata(&mut new, key, value.clone()),
             }
+        }
+        return new;
+    }
+    if part == Part::EphemeralContainers {
+        let mut new = pod::with_ephemeral(old, &changed);
+        if new != *old {
+            increase_generation(&mut new);
         }
         return new;
     }

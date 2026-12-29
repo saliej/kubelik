@@ -115,6 +115,32 @@ pub(super) fn next_steps<'a>(
     observed: &Observed,
     health: &HealthMap,
 ) -> Vec<Step<'a>> {
+    let mut steps = regular_steps(pod, observed, health);
+    if observed.active().is_none() || steps.contains(&Step::Finish) {
+        return steps;
+    }
+    // These also help to find out why the others do not start. They run only once.
+    let reported = items(at(pod, &["status", "ephemeralContainerStatuses"]));
+    let debugging = items(at(pod, &["spec", "ephemeralContainers"]))
+        .iter()
+        .filter(|container| {
+            let has_run =
+                |old: &Value| old["name"] == container["name"] && old["containerID"] != "";
+            let is_new = match observed.latest(container) {
+                Some(latest) => latest.status.state() == ContainerState::ContainerCreated,
+                None => true,
+            };
+            is_new
+                && !reported
+                    .iter()
+                    .any(|old| has_run(old) && !old["containerID"].is_null())
+        });
+    steps.extend(debugging.map(Step::Start));
+    steps
+}
+
+/// The steps for everything except the containers for debugging.
+fn regular_steps<'a>(pod: &'a Value, observed: &Observed, health: &HealthMap) -> Vec<Step<'a>> {
     let main = items(at(pod, &["spec", "containers"]));
     let init = items(at(pod, &["spec", "initContainers"]));
 
@@ -344,6 +370,15 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     });
     if !init.is_empty() {
         status["initContainerStatuses"] = init_statuses.into();
+    }
+    let debugging = items(at(pod, &["spec", "ephemeralContainers"]));
+    if !debugging.is_empty() {
+        let mut statuses = list(debugging, "ephemeralContainerStatuses");
+        for status in &mut statuses {
+            // Nobody waits for them.
+            status["ready"] = false.into();
+        }
+        status["ephemeralContainerStatuses"] = statuses.into();
     }
     if !facts.pod_address.is_empty() {
         status["podIP"] = facts.pod_address.into();
@@ -815,5 +850,32 @@ mod tests {
         assert_eq!(delays, [0, 10, 20, 40, 80, 160, 300, 300]);
         assert_eq!(exit(600), 0);
         assert_eq!(exit(1), 10);
+    }
+
+    #[test]
+    fn containers_for_debugging_run_once() {
+        let mut pod = pod("Always", &[], &["main"]);
+        pod["spec"]["ephemeralContainers"] = json!([{"name": "debug", "image": "a:1"}]);
+        let start = [Step::Start(&pod["spec"]["ephemeralContainers"][0])];
+        let steps = |containers: Vec<Container>| {
+            let observed = observed(&containers);
+            next_steps(&pod, &observed, &HashMap::new())
+        };
+        let main = || container("main", 0, None);
+        assert_eq!(steps(vec![main()]), start);
+        assert_eq!(steps(vec![main(), container("debug", 0, None)]), []);
+        assert_eq!(steps(vec![main(), container("debug", 0, Some(1))]), []);
+        let containers = vec![main(), container("debug", 0, Some(1))];
+        let status = describe(&pod, &observed(&containers), &[]);
+        assert_eq!(status["phase"], "Running");
+        assert_eq!(status["containerStatuses"][0]["ready"], true);
+        let debug = &status["ephemeralContainerStatuses"][0];
+        assert_eq!(debug["state"]["terminated"]["exitCode"], 1);
+
+        // Its container can be gone after a restart.
+        let mut later = pod.clone();
+        later["status"] = status;
+        let observed = observed(&[main()]);
+        assert_eq!(next_steps(&later, &observed, &HashMap::new()), []);
     }
 }

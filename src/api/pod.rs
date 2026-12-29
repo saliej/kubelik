@@ -12,6 +12,23 @@ use super::validation::{
 };
 
 const CONTAINER_LISTS: [&str; 2] = ["initContainers", "containers"];
+/// Containers for debugging that are added while the Pod runs.
+const EPHEMERAL: &str = "ephemeralContainers";
+/// What ephemeral containers cannot have, because they get no guarantees.
+const NOT_EPHEMERAL: [&str; 6] = [
+    "lifecycle",
+    "livenessProbe",
+    "ports",
+    "readinessProbe",
+    "resources",
+    "startupProbe",
+];
+
+/// All containers of a Pod.
+pub(crate) fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
+    let lists = CONTAINER_LISTS.into_iter().chain([EPHEMERAL]);
+    lists.flat_map(|list| items(at(pod, &["spec", list])))
+}
 
 pub(super) fn prepare(pod: &mut Value) {
     pod["status"] = json!({"phase": "Pending", "qosClass": qos_class(pod)});
@@ -32,6 +49,14 @@ pub(super) fn set_defaults(pod: &mut Value) {
     for list in CONTAINER_LISTS {
         for container in list_mut(spec, list) {
             set_container_defaults(container, host_network);
+        }
+    }
+    for container in list_mut(spec, EPHEMERAL) {
+        set_container_defaults(container, false);
+        if let Some(fields) = container.as_object_mut()
+            && fields["resources"] == json!({})
+        {
+            fields.remove("resources");
         }
     }
     for volume in list_mut(spec, "volumes") {
@@ -215,6 +240,76 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
             validate_container(container, &field, &volumes, causes);
             let ends = list == "initContainers" && container["restartPolicy"] != "Always";
             validate_health(container, &field, ends, causes);
+        }
+    }
+    validate_ephemeral(spec, field, &mut names, &volumes, causes);
+}
+
+fn validate_ephemeral<'a>(
+    spec: &'a Value,
+    field: &str,
+    names: &mut HashSet<&'a str>,
+    volumes: &HashSet<&str>,
+    causes: &mut Vec<Cause>,
+) {
+    let field = format!("{field}.{EPHEMERAL}");
+    unique_names(&spec[EPHEMERAL], &field, names, causes);
+    for (index, container) in items(&spec[EPHEMERAL]).iter().enumerate() {
+        let field = format!("{field}[{index}]");
+        validate_container(container, &field, volumes, causes);
+        for key in NOT_EPHEMERAL {
+            if !container[key].is_null() {
+                let field = format!("{field}.{key}");
+                causes.push(Cause::forbidden(
+                    field,
+                    "not allowed in ephemeral containers",
+                ));
+            }
+        }
+        let target = &container["targetContainerName"];
+        let mut others = CONTAINER_LISTS.iter().flat_map(|list| items(&spec[*list]));
+        let is_known = others.any(|other| other["name"] == *target);
+        if target.as_str().is_some_and(|target| !target.is_empty()) && !is_known {
+            let field = format!("{field}.targetContainerName");
+            let detail = "must be the name of a container or an init container";
+            causes.push(Cause::invalid(field, target, detail));
+        }
+    }
+}
+
+/// Check that a new Pod or a template has no ephemeral containers.
+pub(super) fn validate_new(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
+    if !items(&spec[EPHEMERAL]).is_empty() {
+        let field = format!("{field}.{EPHEMERAL}");
+        causes.push(Cause::forbidden(field, "cannot be set on create"));
+    }
+}
+
+/// Take over only the ephemeral containers from a changed Pod.
+pub(super) fn with_ephemeral(old: &Value, changed: &Value) -> Value {
+    let mut new = old.clone();
+    new["spec"][EPHEMERAL] = at(changed, &["spec", EPHEMERAL]).clone();
+    if new["spec"][EPHEMERAL].is_null() {
+        new["spec"][EPHEMERAL] = json!([]);
+    }
+    set_defaults(&mut new);
+    if items(&new["spec"][EPHEMERAL]).is_empty()
+        && let Some(spec) = new["spec"].as_object_mut()
+    {
+        spec.remove(EPHEMERAL);
+    }
+    new
+}
+
+/// Check that a change only adds ephemeral containers.
+pub(super) fn validate_ephemeral_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    let new = items(at(new, &["spec", EPHEMERAL]));
+    for container in items(at(old, &["spec", EPHEMERAL])) {
+        if !new.contains(container) {
+            let name = text(container, &["name"]);
+            let detail =
+                format!("existing ephemeral container {name:?} may not be changed or removed");
+            causes.push(Cause::forbidden(format!("spec.{EPHEMERAL}"), &detail));
         }
     }
 }

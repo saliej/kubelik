@@ -1772,6 +1772,67 @@ fn runtime_classes_are_checked_and_applied() {
 }
 
 #[test]
+fn ephemeral_containers_can_only_be_added() {
+    let fixture = Fixture::new();
+    let scope = pods("default");
+    let debug = |name: &str| json!({"name": name, "image": "busybox"});
+    let with = |containers: Value| json!({"spec": {"ephemeralContainers": containers}});
+    let mut early = pod("early");
+    early["spec"]["ephemeralContainers"] = json!([debug("a")]);
+    let error = fixture.try_create(&scope, early).expect_err("too early");
+    assert_eq!(fields(&error), ["spec.ephemeralContainers"]);
+
+    fixture.create(&scope, pod("web"));
+    let patch = |part: Part, patch: &Value| {
+        let kind = PatchType::Strategic;
+        let validation = FieldValidation::Strict;
+        fixture
+            .registry
+            .patch(&scope, "web", part, kind, patch, validation)
+            .map(|written| written.object)
+    };
+    let part = Part::EphemeralContainers;
+    let changed = patch(part, &with(json!([debug("a")]))).expect("add");
+    let added = &changed["spec"]["ephemeralContainers"][0];
+    assert_eq!(added["imagePullPolicy"], "Always");
+    assert_eq!(changed["metadata"]["generation"], 2);
+    // Only these containers can change here, and nowhere else.
+    let other = json!({"metadata": {"labels": {"a": "b"}}, "spec": {"hostNetwork": true}});
+    let same = patch(part, &other).expect("ignored");
+    assert_eq!(same, changed);
+    assert!(patch(Part::Main, &with(json!([debug("b")]))).is_err());
+    let changed = patch(part, &with(json!([debug("b")]))).expect("add");
+    let list = changed["spec"]["ephemeralContainers"].as_array();
+    assert_eq!(list.map(Vec::len), Some(2));
+
+    let main = changed["spec"]["containers"][0]["name"].clone();
+    let mut wrong = vec![
+        json!({"name": "a", "image": "other"}),
+        json!({"name": main, "image": "busybox"}),
+    ];
+    for (key, value) in [
+        ("targetContainerName", json!("missing")),
+        ("ports", json!([{"containerPort": 80}])),
+        ("resources", json!({"limits": {"cpu": "1"}})),
+    ] {
+        let mut container = debug("c");
+        container[key] = value;
+        wrong.push(container);
+    }
+    for container in wrong {
+        let error = patch(part, &with(json!([container]))).expect_err("invalid");
+        assert_eq!(error.code, 422, "{container}");
+    }
+    let mut empty = changed.clone();
+    empty["spec"]["ephemeralContainers"] = json!([]);
+    let validation = FieldValidation::Strict;
+    let removed = fixture
+        .registry
+        .update(&scope, "web", part, &empty, validation);
+    assert_eq!(removed.expect_err("removed").code, 422);
+}
+
+#[test]
 fn pod_templates_get_defaults_and_are_checked() {
     let fixture = Fixture::new();
     let templates = Scope {

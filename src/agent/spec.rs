@@ -395,6 +395,22 @@ pub(super) fn container(
     })
 }
 
+/// Let a container see the processes of another one.
+pub(super) fn share_processes(config: &mut v1::ContainerConfig, target: &str) {
+    let security = config
+        .linux
+        .as_mut()
+        .and_then(|linux| linux.security_context.as_mut());
+    let options = security.and_then(|security| security.namespace_options.as_mut());
+    // In Pods that share all processes, they are visible anyway.
+    if let Some(options) = options
+        && options.pid() == NamespaceMode::Container
+    {
+        options.set_pid(NamespaceMode::Target);
+        target.clone_into(&mut options.target_id);
+    }
+}
+
 fn log_path(container: &str, attempt: u32) -> String {
     format!("{container}/{attempt}.log")
 }

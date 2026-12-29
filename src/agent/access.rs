@@ -23,6 +23,7 @@ use super::namespace::Namespace;
 use super::{Settings, probes, spec, state};
 use crate::api::ApiError;
 use crate::api::document::{at, items, name, text};
+use crate::api::pod::containers;
 
 /// How often to check whether a container still runs while a client follows its output.
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -217,11 +218,15 @@ impl Access {
             let message = if previous {
                 format!("previous terminated container {container:?} in pod {pod_name:?} not found")
             } else {
-                let reason = ["initContainerStatuses", "containerStatuses"]
-                    .into_iter()
-                    .flat_map(|list| items(at(pod, &["status", list])))
-                    .find(|status| status["name"] == container)
-                    .map_or("", |status| text(status, &["state", "waiting", "reason"]));
+                let reason = [
+                    "initContainerStatuses",
+                    "containerStatuses",
+                    "ephemeralContainerStatuses",
+                ]
+                .into_iter()
+                .flat_map(|list| items(at(pod, &["status", list])))
+                .find(|status| status["name"] == container)
+                .map_or("", |status| text(status, &["state", "waiting", "reason"]));
                 let reason = if reason.is_empty() { "Pending" } else { reason };
                 format!("container {container:?} in pod {pod_name:?} is waiting to start: {reason}")
             };
@@ -247,20 +252,22 @@ fn choose<'a>(pod: &'a Value, container: &str) -> Result<&'a str, ApiError> {
             .map(|container| text(container, &["name"]))
             .collect()
     };
-    let (regular, initial) = (names("containers"), names("initContainers"));
-    let pod = name(pod);
+    let regular = names("containers");
+    let pod_name = name(pod);
     if container.is_empty() {
         return match regular.as_slice() {
             [single] => Ok(single),
             several => Err(ApiError::bad_request(format!(
-                "a container name must be specified for pod {pod}, choose one of: [{}]",
+                "a container name must be specified for pod {pod_name}, choose one of: [{}]",
                 several.join(" ")
             ))),
         };
     }
-    let mut all = regular.into_iter().chain(initial);
-    all.find(|name| *name == container).ok_or_else(|| {
-        ApiError::bad_request(format!("container {container} is not valid for pod {pod}"))
+    let mut names = containers(pod).map(|container| text(container, &["name"]));
+    names.find(|name| *name == container).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "container {container} is not valid for pod {pod_name}"
+        ))
     })
 }
 
@@ -316,9 +323,11 @@ mod tests {
     fn containers_are_chosen_by_name() {
         let mut pod = json!({"metadata": {"name": "web"}, "spec": {
             "initContainers": [{"name": "init"}], "containers": [{"name": "a"}],
+            "ephemeralContainers": [{"name": "debug"}],
         }});
         assert_eq!(choose(&pod, ""), Ok("a"));
         assert_eq!(choose(&pod, "init"), Ok("init"));
+        assert_eq!(choose(&pod, "debug"), Ok("debug"));
         assert_eq!(choose(&pod, "b").map_err(|error| error.code), Err(400));
         pod["spec"]["containers"] = json!([{"name": "a"}, {"name": "b"}]);
         let error = choose(&pod, "").expect_err("ambiguous");

@@ -99,6 +99,7 @@ pub(super) fn validate_pod_template(object: &Value, causes: &mut Vec<Cause>) {
     let template_labels = at(template, &["metadata", "labels"]);
     labels(template_labels, "template.metadata.labels", causes);
     pod::validate_spec(at(template, &["spec"]), "template.spec", causes);
+    pod::validate_new(at(template, &["spec"]), "template.spec", causes);
 }
 
 pub(super) fn validate(workload: &Value, causes: &mut Vec<Cause>) {
@@ -134,6 +135,7 @@ fn validate_spec(spec: &Value, selector: &Value, pod_spec: &Value, causes: &mut 
     }
 
     pod::validate_spec(pod_spec, &format!("{TEMPLATE}.spec"), causes);
+    pod::validate_new(pod_spec, &format!("{TEMPLATE}.spec"), causes);
     let policy = text(spec, &["template", "spec", "restartPolicy"]);
     // Other values were already reported.
     if ["OnFailure", "Never"].contains(&policy) {

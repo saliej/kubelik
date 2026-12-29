@@ -21,6 +21,7 @@ use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
 use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
 use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
+use crate::api::pod::containers;
 use crate::api::{
     DeleteOptions, FieldValidation, PODS, Part, PatchType, RUNTIME_CLASSES, Registry, Scope,
 };
@@ -101,13 +102,6 @@ pub(super) struct Worker {
     monitors: HashMap<String, Monitor>,
     /// Containers whose hook for their end was already run.
     ending: Mutex<HashSet<String>>,
-}
-
-/// All containers of a Pod.
-fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
-    ["initContainers", "containers"]
-        .into_iter()
-        .flat_map(|list| items(at(pod, &["spec", list])))
 }
 
 /// The seconds that containers get to stop.
@@ -834,8 +828,18 @@ impl Worker {
         let attempt = observed
             .latest(container)
             .map_or(0, |latest| state::attempt(&latest.status) + 1);
-        let config = spec::container(&context, container, attempt, image)
+        let mut config = spec::container(&context, container, attempt, image)
             .map_err(|error| (CONFIGURATION_ERROR, error))?;
+        let target = text(container, &["targetContainerName"]);
+        if !target.is_empty() {
+            let target = observed.latest(&json!({"name": target}));
+            let target = target.filter(|target| state::is_running(&target.status));
+            let target = target.ok_or_else(|| {
+                let message = "the target container does not run".to_owned();
+                ("CreateContainerError", message)
+            })?;
+            spec::share_processes(&mut config, &target.status.id);
+        }
         spec::create_message_file(&context.directory, container_name)
             .map_err(|error| ("CreateContainerError", error.to_string()))?;
         let attempt = sandbox
@@ -960,13 +964,10 @@ impl Worker {
         };
         let printed = || {
             let name = &container.status.metadata.as_ref()?.name;
-            let uses_output = ["initContainers", "containers"]
-                .into_iter()
-                .flat_map(|list| items(at(pod, &["spec", list])))
-                .any(|container| {
-                    container["name"] == name.as_str()
-                        && container["terminationMessagePolicy"] == "FallbackToLogsOnError"
-                });
+            let uses_output = containers(pod).any(|container| {
+                container["name"] == name.as_str()
+                    && container["terminationMessagePolicy"] == "FallbackToLogsOnError"
+            });
             if !uses_output || container.status.exit_code == 0 {
                 return None;
             }

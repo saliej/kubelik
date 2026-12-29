@@ -17,6 +17,7 @@ use time::{Duration, OffsetDateTime};
 use super::spec::{self, Context};
 use crate::api::configuration::{entries, entry};
 use crate::api::document::{at, items, text};
+use crate::api::pod::containers;
 use crate::api::{
     ApiError, CONFIG_MAPS, NODES, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, Scope,
 };
@@ -124,10 +125,7 @@ fn references(pod: &Value) -> impl Iterator<Item = (&'static Resource, String)> 
         maps.insert(text(source, &[map, "name"]).to_owned());
         secrets.insert(text(source, &[secret, "name"]).to_owned());
     };
-    for container in ["initContainers", "containers"]
-        .into_iter()
-        .flat_map(|list| items(at(pod, &["spec", list])))
-    {
+    for container in containers(pod) {
         for source in items(&container["envFrom"]) {
             add(source, "configMapRef", "secretRef");
         }
