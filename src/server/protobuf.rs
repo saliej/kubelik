@@ -67,6 +67,63 @@ struct TokenReviewSpec {
     audiences: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct AccessReview {
+    #[prost(message, optional, tag = "2")]
+    spec: Option<AccessReviewSpec>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct AccessReviewSpec {
+    #[prost(message, optional, tag = "1")]
+    resource: Option<ResourceAttributes>,
+    #[prost(message, optional, tag = "2")]
+    path: Option<PathAttributes>,
+    /// The other fields do not exist if users ask about themselves.
+    #[prost(string, tag = "3")]
+    user: String,
+    #[prost(string, repeated, tag = "4")]
+    groups: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ResourceAttributes {
+    #[prost(string, tag = "1")]
+    namespace: String,
+    #[prost(string, tag = "2")]
+    verb: String,
+    #[prost(string, tag = "3")]
+    group: String,
+    #[prost(string, tag = "4")]
+    version: String,
+    #[prost(string, tag = "5")]
+    resource: String,
+    #[prost(string, tag = "6")]
+    subresource: String,
+    #[prost(string, tag = "7")]
+    name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PathAttributes {
+    #[prost(string, tag = "1")]
+    path: String,
+    #[prost(string, tag = "2")]
+    verb: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RulesReview {
+    #[prost(message, optional, tag = "2")]
+    spec: Option<RulesReviewSpec>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RulesReviewSpec {
+    #[prost(string, tag = "1")]
+    namespace: String,
+}
+
 /// Convert a body to the JSON form of the object.
 pub(super) fn decode(body: &[u8], kind: &str) -> Result<Value, ApiError> {
     let invalid = |error: &dyn std::fmt::Display| {
@@ -103,6 +160,34 @@ pub(super) fn decode(body: &[u8], kind: &str) -> Result<Value, ApiError> {
             let review = TokenReview::decode(raw).map_err(|error| invalid(&error))?;
             let spec = review.spec.unwrap_or_default();
             json!({"spec": {"token": spec.token, "audiences": spec.audiences}})
+        }
+        "SelfSubjectRulesReview" => {
+            let review = RulesReview::decode(raw).map_err(|error| invalid(&error))?;
+            json!({"spec": {"namespace": review.spec.unwrap_or_default().namespace}})
+        }
+        "SelfSubjectAccessReview" | "SubjectAccessReview" | "LocalSubjectAccessReview" => {
+            let review = AccessReview::decode(raw).map_err(|error| invalid(&error))?;
+            let spec = review.spec.unwrap_or_default();
+            let mut json = json!({});
+            if let Some(resource) = spec.resource {
+                json["resourceAttributes"] = json!({
+                    "namespace": resource.namespace,
+                    "verb": resource.verb,
+                    "group": resource.group,
+                    "version": resource.version,
+                    "resource": resource.resource,
+                    "subresource": resource.subresource,
+                    "name": resource.name,
+                });
+            }
+            if let Some(path) = spec.path {
+                json["nonResourceAttributes"] = json!({"path": path.path, "verb": path.verb});
+            }
+            if kind != "SelfSubjectAccessReview" {
+                json["user"] = spec.user.into();
+                json["groups"] = spec.groups.into();
+            }
+            json!({"spec": json})
         }
         // There is nothing to ask besides the kind.
         _ => json!({}),

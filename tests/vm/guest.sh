@@ -532,6 +532,41 @@ tokens_work() {
         ! admin create token missing
 }
 
+# roles_work: check that a role gives a ServiceAccount exactly its permissions.
+roles_work() {
+    local bot="--as=system:serviceaccount:default:bot"
+    admin apply -f - <<'MANIFEST' || return 1
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: reader
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: reader
+subjects:
+  - kind: ServiceAccount
+    name: bot
+    namespace: default
+MANIFEST
+    admin get pods "$bot" &&
+        admin auth can-i list pods "$bot" &&
+        ! admin auth can-i delete pods "$bot" &&
+        ! admin exec web "$bot" -- true &&
+        ! admin get secrets "$bot" &&
+        admin delete role/reader rolebinding/bot &&
+        ! admin get pods "$bot"
+}
+
 containers() {
     admin get pods --output \
         'jsonpath={range .items[*]}{.status.containerStatuses[0].containerID}{"\n"}{end}'
@@ -662,6 +697,7 @@ check "Jobs and CronJobs work" jobs_work
 check "StatefulSets and DaemonSets work" sets_work
 check "Services list their Pods" services_work
 check "tokens identify Pods" tokens_work
+check "roles limit access" roles_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service

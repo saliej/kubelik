@@ -68,7 +68,13 @@ fn document(group: &str) -> Value {
     }
     for review in Review::in_group(group) {
         let post = operation(group, review.kind, "post");
-        paths.insert(format!("{root}/{}", review.plural), json!({"post": post}));
+        let prefix = if review.namespaced {
+            "/namespaces/{namespace}"
+        } else {
+            ""
+        };
+        let path = format!("{root}{prefix}/{}", review.plural);
+        paths.insert(path, json!({"post": post}));
     }
     json!({
         "openapi": "3.0.0",

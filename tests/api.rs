@@ -4,7 +4,7 @@ use std::thread;
 
 use konex::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, PODS, Part, PatchType, RESOURCES,
-    Registry, RowObject, Scope, table,
+    Registry, Resource, RowObject, Scope, table,
 };
 use konex::datastore::Store;
 use serde_json::{Value, json};
@@ -1503,4 +1503,121 @@ fn token_volumes_are_checked() {
         let error = create("bad", token).expect_err("invalid");
         assert_eq!(fields(&error), [format!("{field}.{name}")]);
     }
+}
+
+const RBAC: &str = "rbac.authorization.k8s.io";
+
+fn policy(plural: &str, namespace: Option<&str>) -> Scope {
+    Scope {
+        resource: Resource::find(RBAC, plural).expect("resource"),
+        namespace: namespace.map(str::to_owned),
+    }
+}
+
+#[test]
+fn default_roles_are_repaired_unless_turned_off() {
+    let fixture = Fixture::new();
+    let roles = policy("clusterroles", None);
+    let rules = |fixture: &Fixture, name: &str| {
+        let role = fixture.registry.get(&roles, name).expect("role");
+        role["rules"].as_array().expect("rules").len()
+    };
+    let count = rules(&fixture, "system:basic-user");
+    assert!(count > 1);
+    let patch = json!({"rules": [{"apiGroups": [""], "resources": ["x"], "verbs": ["get"]}]});
+    fixture
+        .merge(&roles, "system:basic-user", &patch)
+        .expect("patch");
+    let mut patch = json!({"rules": []});
+    patch["metadata"]["annotations"]["rbac.authorization.kubernetes.io/autoupdate"] =
+        "false".into();
+    fixture
+        .merge(&roles, "system:discovery", &patch)
+        .expect("patch");
+    let fixture = fixture.restart();
+    // The additional rule stays.
+    assert_eq!(rules(&fixture, "system:basic-user"), count + 1);
+    assert_eq!(rules(&fixture, "system:discovery"), 0);
+    let revision = fixture.registry.store().revision();
+    let fixture = fixture.restart();
+    assert_eq!(fixture.registry.store().revision(), revision);
+}
+
+#[test]
+fn roles_and_bindings_are_checked() {
+    let fixture = Fixture::new();
+    let roles = policy("roles", Some("default"));
+    let bindings = policy("rolebindings", Some("default"));
+    let rule = json!({"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]});
+    let role = |name: &str, rule: Value| json!({"metadata": {"name": name}, "rules": [rule]});
+    let created = fixture.create(&roles, role("Team:reader", rule));
+    assert_eq!(created["metadata"]["name"], "Team:reader");
+    for (name, rule, field) in [
+        (
+            "a/b",
+            json!({"apiGroups": [""], "resources": ["x"], "verbs": ["get"]}),
+            "metadata.name",
+        ),
+        (
+            "a",
+            json!({"apiGroups": [""], "resources": ["x"]}),
+            "rules[0].verbs",
+        ),
+        (
+            "a",
+            json!({"resources": ["x"], "verbs": ["get"]}),
+            "rules[0].apiGroups",
+        ),
+        (
+            "a",
+            json!({"nonResourceURLs": ["/x"], "verbs": ["get"]}),
+            "rules[0].nonResourceURLs",
+        ),
+    ] {
+        let error = fixture
+            .try_create(&roles, role(name, rule))
+            .expect_err("invalid");
+        assert_eq!(fields(&error), [field]);
+    }
+
+    let binding = |kind: &str, subject: Value| {
+        json!({
+            "metadata": {"name": "team"},
+            "roleRef": {"kind": kind, "name": "Team:reader"},
+            "subjects": [subject],
+        })
+    };
+    for (kind, subject, field) in [
+        (
+            "Other",
+            json!({"kind": "User", "name": "jane"}),
+            "roleRef.kind",
+        ),
+        (
+            "Role",
+            json!({"kind": "ServiceAccount", "name": "a"}),
+            "subjects[0].namespace",
+        ),
+        (
+            "Role",
+            json!({"kind": "Robot", "name": "a"}),
+            "subjects[0].kind",
+        ),
+    ] {
+        let error = fixture
+            .try_create(&bindings, binding(kind, subject))
+            .expect_err("invalid");
+        assert_eq!(fields(&error), [field]);
+    }
+    let created = fixture.create(
+        &bindings,
+        binding("Role", json!({"kind": "User", "name": "j"})),
+    );
+    assert_eq!(created["roleRef"]["apiGroup"], RBAC);
+    assert_eq!(created["subjects"][0]["apiGroup"], RBAC);
+    let patch = json!({"roleRef": {"name": "other"}});
+    let error = fixture
+        .merge(&bindings, "team", &patch)
+        .expect_err("immutable");
+    assert_eq!(fields(&error), ["roleRef"]);
 }

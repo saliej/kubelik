@@ -13,6 +13,7 @@ mod namespace;
 mod node;
 mod patch;
 pub(crate) mod pod;
+pub(crate) mod rbac;
 mod resource;
 mod selector;
 mod service;
@@ -29,9 +30,10 @@ use time::{Duration, OffsetDateTime};
 
 pub use error::{ApiError, Cause};
 pub use resource::{
-    API_VERSION, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
-    ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES, NAMESPACES, NODES, PODS, REPLICA_SETS,
-    RESOURCES, REVIEWS, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
+    API_VERSION, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
+    CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, JOBS, LEASES,
+    NAMESPACES, NODES, PODS, REPLICA_SETS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES, Resource,
+    Review, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
 };
 pub use selector::Filter;
 pub(crate) use selector::matches_labels;
@@ -134,6 +136,11 @@ pub enum Deleted {
     Terminating(Value),
 }
 
+/// Decides about the final form of an object before it is stored. Gets the new and the old version.
+pub(crate) type Guard<'a> = &'a dyn Fn(&Value, Option<&Value>) -> Result<(), ApiError>;
+
+const NO_GUARD: Guard = &|_, _| Ok(());
+
 /// Reads and writes API objects.
 pub struct Registry {
     store: Store,
@@ -163,10 +170,53 @@ impl Registry {
                 _ => {}
             }
         }
+        registry.ensure_policy()?;
         for namespace in registry.list(&scope, &Filter::default())?.0 {
             registry.finish_namespace(name(&namespace))?;
         }
         Ok(registry)
+    }
+
+    /// Create the default roles and bindings, and add what is missing in existing ones, unless the
+    /// administrator turned this off.
+    fn ensure_policy(&self) -> Result<(), ApiError> {
+        let roles = rbac::cluster_roles().into_iter();
+        let bindings = rbac::cluster_role_bindings().into_iter();
+        let roles = roles.map(|role| (&CLUSTER_ROLES, "rules", role));
+        let bindings = bindings.map(|binding| (&CLUSTER_ROLE_BINDINGS, "subjects", binding));
+        for (resource, list, wanted) in roles.chain(bindings) {
+            let scope = Scope {
+                resource,
+                namespace: None,
+            };
+            let name = name(&wanted).to_owned();
+            let Some(object) = self.store.get(&scope.key(&name))? else {
+                self.create(&scope, wanted, FieldValidation::Strict)?;
+                continue;
+            };
+            let auto_update = ["metadata", "annotations", rbac::AUTO_UPDATE];
+            // The controller fills combined roles.
+            if text(&object.value, &auto_update) != "true" || !wanted["aggregationRule"].is_null() {
+                continue;
+            }
+            let mut entries = items(&object.value[list]).to_vec();
+            for entry in items(&wanted[list]) {
+                if !entries.contains(entry) {
+                    entries.push(entry.clone());
+                }
+            }
+            let patch = json!({list: entries});
+            let validation = FieldValidation::Ignore;
+            self.patch(
+                &scope,
+                &name,
+                Part::Main,
+                PatchType::Merge,
+                &patch,
+                validation,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn store(&self) -> &Store {
@@ -196,8 +246,18 @@ impl Registry {
     pub fn create(
         &self,
         scope: &Scope,
+        document: Value,
+        validation: FieldValidation,
+    ) -> Result<Written, ApiError> {
+        self.create_if(scope, document, validation, NO_GUARD)
+    }
+
+    pub(crate) fn create_if(
+        &self,
+        scope: &Scope,
         mut document: Value,
         validation: FieldValidation,
+        guard: Guard,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
         set_identity(scope, &mut document)?;
@@ -254,6 +314,7 @@ impl Registry {
                 return Err(ApiError::invalid(resource, &name, causes));
             }
             self.check_namespace(scope, &name)?;
+            guard(&document, None)?;
             match self.store.create(&scope.key(&name), document.clone()) {
                 Ok(object) => {
                     return Ok(Written {
@@ -280,7 +341,19 @@ impl Registry {
         document: &Value,
         validation: FieldValidation,
     ) -> Result<Written, ApiError> {
-        self.modify(scope, name, part, validation, |_| {
+        self.update_if(scope, name, part, document, validation, NO_GUARD)
+    }
+
+    pub(crate) fn update_if(
+        &self,
+        scope: &Scope,
+        name: &str,
+        part: Part,
+        document: &Value,
+        validation: FieldValidation,
+        guard: Guard,
+    ) -> Result<Written, ApiError> {
+        self.modify(scope, name, part, validation, guard, |_| {
             let mut new = document.clone();
             set_identity(scope, &mut new)?;
             Ok(new)
@@ -296,7 +369,19 @@ impl Registry {
         patch: &Value,
         validation: FieldValidation,
     ) -> Result<Written, ApiError> {
-        self.modify(scope, name, part, validation, |old| {
+        self.patch_if(scope, name, part, (patch_type, patch), validation, NO_GUARD)
+    }
+
+    pub(crate) fn patch_if(
+        &self,
+        scope: &Scope,
+        name: &str,
+        part: Part,
+        (patch_type, patch): (PatchType, &Value),
+        validation: FieldValidation,
+        guard: Guard,
+    ) -> Result<Written, ApiError> {
+        self.modify(scope, name, part, validation, guard, |old| {
             let mut new = old.clone();
             match patch_type {
                 PatchType::Merge if patch.is_object() => patch::merge(&mut new, patch),
@@ -528,6 +613,7 @@ impl Registry {
         name: &str,
         part: Part,
         validation: FieldValidation,
+        guard: Guard,
         change: impl Fn(&Value) -> Result<Value, ApiError>,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
@@ -575,6 +661,7 @@ impl Registry {
                     warnings,
                 });
             }
+            guard(&new, Some(&old))?;
 
             remove_metadata(&mut new, "resourceVersion");
             // Removing the last finalizer completes a deletion.

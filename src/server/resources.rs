@@ -1,8 +1,8 @@
 //! Requests for resources: `/api/v1/...` and `/apis/...`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Query, Request, State};
@@ -10,6 +10,7 @@ use axum::handler::Handler;
 use axum::http::header::{ACCEPT, CONTENT_TYPE, WARNING};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
@@ -18,6 +19,8 @@ use crate::api::{
     API_VERSION, ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Part, PatchType,
     Propagation, Resource, RowObject, Scope, Written, table,
 };
+use crate::auth::Identity;
+use crate::auth::access::{self as auth, Action};
 use crate::datastore::Revision;
 
 type Parameters = HashMap<String, String>;
@@ -40,8 +43,8 @@ pub(super) async fn handle(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    if let Some(review) = reviews::find(request.uri().path()) {
-        return reviews::respond(state, review, request).await;
+    if let Some((review, namespace)) = reviews::find(request.uri().path()) {
+        return reviews::respond(state, review, namespace, request).await;
     }
     // These need the connection itself.
     if let Some(Target {
@@ -57,8 +60,81 @@ pub(super) async fn handle(
     Ok(Handler::call(handle_objects, request, state).await)
 }
 
+/// What a request does, as far as permissions are concerned.
+pub(super) fn action(method: &Method, uri: &Uri) -> Action {
+    let path = uri.path();
+    let lower = method.as_str().to_ascii_lowercase();
+    if let Some((review, namespace)) = reviews::find(path) {
+        return Action {
+            verb: if method == Method::POST {
+                "create".to_owned()
+            } else {
+                lower
+            },
+            target: auth::Target::Resource {
+                group: review.group.to_owned(),
+                resource: review.plural.to_owned(),
+                namespace,
+                name: String::new(),
+            },
+        };
+    }
+    let Some(target) = parse_path(path) else {
+        let target = auth::Target::Path(path.to_owned());
+        return Action {
+            verb: lower,
+            target,
+        };
+    };
+    let resource = target.scope.resource;
+    // Invalid parameters are refused later.
+    let parameters = Query::<Parameters>::try_from_uri(uri).map(|Query(all)| all);
+    let parameters = parameters.unwrap_or_default();
+    let subresource = target.subresource.as_deref();
+    let is_session = resource.kind == "Pod"
+        && subresource.is_some_and(|name| ["attach", "exec", "portforward"].contains(&name));
+    let is_read = [Method::GET, Method::HEAD].contains(method);
+    let mut name = target.name.unwrap_or_default();
+    let verb = match lower.as_str() {
+        // Reading is not enough to run commands, although some clients use GET for it.
+        _ if is_session => "create",
+        _ if is_read && !name.is_empty() => "get",
+        _ if is_read => {
+            if let Ok(filter) = filter(resource, &parameters) {
+                filter.name().unwrap_or_default().clone_into(&mut name);
+            }
+            if is_true(&parameters, "watch") {
+                "watch"
+            } else {
+                "list"
+            }
+        }
+        "post" => "create",
+        "put" => "update",
+        "delete" if name.is_empty() => "deletecollection",
+        other => other,
+    };
+    let namespace = if resource.kind == "Namespace" {
+        // Roles in a namespace can allow to use the namespace itself.
+        name.clone()
+    } else {
+        target.scope.namespace.unwrap_or_default()
+    };
+    let plural = resource.plural;
+    Action {
+        verb: verb.to_owned(),
+        target: auth::Target::Resource {
+            group: resource.group.to_owned(),
+            resource: subresource.map_or(plural.to_owned(), |name| format!("{plural}/{name}")),
+            namespace,
+            name,
+        },
+    }
+}
+
 async fn handle_objects(
     State(state): State<AppState>,
+    Extension(identity): Extension<Arc<Identity>>,
     uri: Uri,
     Query(parameters): Query<Parameters>,
     method: Method,
@@ -110,6 +186,14 @@ async fn handle_objects(
         Some(_) => return Err(ApiError::unknown_path()),
     };
 
+    let registry = state.registry.clone();
+    let authorizer = state.authorizer.clone();
+    let guard = {
+        let registry = registry.clone();
+        move |new: &Value, old: Option<&Value>| {
+            authorizer.check_escalation(&registry, &identity, new, old)
+        }
+    };
     let Some(name) = name else {
         return match method {
             Method::GET if is_true(&parameters, "watch") => {
@@ -122,7 +206,8 @@ async fn handle_objects(
                 let validation = field_validation(&parameters)?;
                 let resource = scope.resource;
                 let written =
-                    blocking(move || state.registry.create(&scope, document, validation)).await?;
+                    blocking(move || registry.create_if(&scope, document, validation, &guard))
+                        .await?;
                 Ok(written_response(
                     StatusCode::CREATED,
                     resource,
@@ -144,9 +229,7 @@ async fn handle_objects(
             let document = parse_json(&headers, &body)?;
             let validation = field_validation(&parameters)?;
             let written = blocking(move || {
-                state
-                    .registry
-                    .update(&scope, &name, part, &document, validation)
+                registry.update_if(&scope, &name, part, &document, validation, &guard)
             })
             .await?;
             Ok(written_response(StatusCode::OK, resource, format, written))
@@ -156,9 +239,8 @@ async fn handle_objects(
             let patch = parse_body(&body)?;
             let validation = field_validation(&parameters)?;
             let written = blocking(move || {
-                state
-                    .registry
-                    .patch(&scope, &name, part, patch_type, &patch, validation)
+                let patch = (patch_type, &patch);
+                registry.patch_if(&scope, &name, part, patch, validation, &guard)
             })
             .await?;
             Ok(written_response(StatusCode::OK, resource, format, written))

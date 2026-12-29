@@ -4,6 +4,7 @@
 //! Passes do not keep state, so that they can be repeated at any time. A pass that has nothing to
 //! do does not write, which ends the sequence of passes that a change causes.
 
+mod cluster_role;
 mod cron_job;
 mod daemon_set;
 mod deployment;
@@ -31,9 +32,9 @@ pub(crate) use recorder::{EventKind, record};
 
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS,
-    FieldValidation, Filter, JOBS, NAMESPACES, NODES, PODS, Part, PatchType, REPLICA_SETS,
-    Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
+    ApiError, CLUSTER_ROLES, CONFIG_MAPS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
+    ENDPOINTS, FieldValidation, Filter, JOBS, NAMESPACES, NODES, PODS, Part, PatchType,
+    REPLICA_SETS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, Scope,
 };
 use crate::auth::Authority;
 use crate::datastore::{Revision, StoreError, Watch};
@@ -41,7 +42,7 @@ use crate::datastore::{Revision, StoreError, Watch};
 /// Time until a failed operation is tried again if nothing else happens.
 const RETRY: Duration = Duration::seconds(5);
 /// Changes of these types can require action.
-const WATCHED: [&Resource; 15] = [
+const WATCHED: [&Resource; 16] = [
     &PODS,
     &REPLICA_SETS,
     &DEPLOYMENTS,
@@ -57,6 +58,7 @@ const WATCHED: [&Resource; 15] = [
     &SERVICE_ACCOUNTS,
     &CONFIG_MAPS,
     &SECRETS,
+    &CLUSTER_ROLES,
 ];
 
 /// Collects when the next pass is necessary even if nothing changes.
@@ -131,6 +133,7 @@ pub fn reconcile(
     garbage::collect(&mut pass)?;
     // Before Pods can start, because they need the certificate authority.
     service_account::reconcile(&mut pass, authority)?;
+    cluster_role::reconcile(&mut pass)?;
     cron_job::reconcile(&mut pass)?;
     job::reconcile(&mut pass)?;
     deployment::reconcile(&mut pass)?;

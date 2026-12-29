@@ -16,42 +16,60 @@ use crate::api::document::{is_deleting, items, now_timestamp, text, timestamp};
 use crate::api::pod::validate_lifetime;
 use crate::api::{ApiError, Cause, NODES, PODS, Review, SECRETS, SERVICE_ACCOUNTS, Scope};
 use crate::auth::Identity;
+use crate::auth::access::{Action, Target};
 use crate::auth::tokens::{Grant, ISSUER};
 
-/// Every authenticated client may ask who it is.
-pub(super) const WHO_AM_I: &str = "/apis/authentication.k8s.io/v1/selfsubjectreviews";
 const DEFAULT_LIFETIME: i64 = 3600;
 
-pub(super) fn find(path: &str) -> Option<&'static Review> {
-    let (group, plural) = path.strip_prefix("/apis/")?.split_once("/v1/")?;
-    Review::in_group(group).find(|review| review.plural == plural)
+/// The type of review at a path, and the namespace if it has one.
+pub(super) fn find(path: &str) -> Option<(&'static Review, String)> {
+    let (group, rest) = path.strip_prefix("/apis/")?.split_once("/v1/")?;
+    let (namespace, plural) = match rest.strip_prefix("namespaces/") {
+        Some(rest) => rest.split_once('/').filter(|(name, _)| !name.is_empty())?,
+        None => ("", rest),
+    };
+    Review::in_group(group)
+        .find(|review| review.plural == plural && review.namespaced != namespace.is_empty())
+        .map(|review| (review, namespace.to_owned()))
 }
 
 pub(super) async fn respond(
     state: AppState,
     review: &'static Review,
+    namespace: String,
     request: Request,
 ) -> Result<Response, ApiError> {
     if request.method() != Method::POST {
         return Err(ApiError::method_not_allowed());
     }
     let identity = request.extensions().get::<Arc<Identity>>().cloned();
+    // The middleware always sets it. Without it, nobody has any permissions.
+    let identity = identity.unwrap_or_else(|| Arc::new(Identity::anonymous()));
     let headers = request.headers().clone();
     let body = Bytes::from_request(request, &state)
         .await
         .map_err(|error| ApiError::bad_request(error.body_text()))?;
     let document = parse(&headers, &body, review.kind)?;
-    let (spec, status) = match review.kind {
-        "TokenReview" => {
-            let spec = document["spec"].clone();
-            let status = blocking(move || check_token(&state, &document["spec"])).await?;
-            (spec, status)
+    let spec = document["spec"].clone();
+    let status = blocking(move || {
+        let spec = &document["spec"];
+        match review.kind {
+            "TokenReview" => check_token(&state, spec),
+            "SelfSubjectReview" => Ok(json!({"userInfo": identity.to_json()})),
+            "SelfSubjectRulesReview" => list_rules(&state, &identity, spec),
+            "SelfSubjectAccessReview" => check_access(&state, &identity, spec),
+            kind => {
+                let requested = text(spec, &["resourceAttributes", "namespace"]);
+                if kind == "LocalSubjectAccessReview" && requested != namespace {
+                    return Err(ApiError::bad_request(
+                        "spec.resourceAttributes.namespace must match the namespace of the request",
+                    ));
+                }
+                check_access(&state, &subject(spec)?, spec)
+            }
         }
-        _ => {
-            let user = identity.map(|identity| identity.to_json());
-            (Value::Null, json!({"userInfo": user}))
-        }
-    };
+    })
+    .await?;
     let mut answer = json!({
         "kind": review.kind,
         "apiVersion": format!("{}/v1", review.group),
@@ -62,6 +80,67 @@ pub(super) async fn respond(
         answer["spec"] = spec;
     }
     Ok((StatusCode::CREATED, Json(answer)).into_response())
+}
+
+/// The user that somebody asks about.
+fn subject(spec: &Value) -> Result<Identity, ApiError> {
+    let user = text(spec, &["user"]);
+    let groups = items(&spec["groups"]).iter().filter_map(Value::as_str);
+    let groups: Vec<_> = groups.map(str::to_owned).collect();
+    if user.is_empty() && groups.is_empty() {
+        let detail = "at least one of spec.user and spec.groups is required";
+        return Err(ApiError::bad_request(detail));
+    }
+    Ok(Identity::new(user.to_owned(), groups))
+}
+
+/// Answer whether a user may do something.
+fn check_access(state: &AppState, identity: &Identity, spec: &Value) -> Result<Value, ApiError> {
+    let (resource, path) = (&spec["resourceAttributes"], &spec["nonResourceAttributes"]);
+    let field = |attributes: &Value, key: &str| text(attributes, &[key]).to_owned();
+    let action = match (resource.is_object(), path.is_object()) {
+        (true, false) => {
+            let mut plural = field(resource, "resource");
+            let subresource = text(resource, &["subresource"]);
+            if !subresource.is_empty() {
+                plural = format!("{plural}/{subresource}");
+            }
+            Action {
+                verb: field(resource, "verb"),
+                target: Target::Resource {
+                    group: field(resource, "group"),
+                    resource: plural,
+                    namespace: field(resource, "namespace"),
+                    name: field(resource, "name"),
+                },
+            }
+        }
+        (false, true) => Action {
+            verb: field(path, "verb"),
+            target: Target::Path(field(path, "path")),
+        },
+        _ => {
+            return Err(ApiError::bad_request(
+                "exactly one of resourceAttributes and nonResourceAttributes is required",
+            ));
+        }
+    };
+    let allowed = state
+        .authorizer
+        .is_allowed(&state.registry, identity, &action)?;
+    Ok(json!({"allowed": allowed}))
+}
+
+/// List what a user may do in a namespace.
+fn list_rules(state: &AppState, identity: &Identity, spec: &Value) -> Result<Value, ApiError> {
+    let namespace = text(spec, &["namespace"]);
+    if namespace.is_empty() {
+        return Err(ApiError::bad_request("no namespace on request"));
+    }
+    let (resources, paths) = state
+        .authorizer
+        .rules(&state.registry, identity, namespace)?;
+    Ok(json!({"resourceRules": resources, "nonResourceRules": paths, "incomplete": false}))
 }
 
 fn audiences(spec: &Value) -> Vec<String> {

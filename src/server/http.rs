@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, HeaderName};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -14,9 +14,10 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
-use super::{openapi, resources, reviews};
+use super::{openapi, resources};
 use crate::agent::Access;
 use crate::api::{API_VERSION, ApiError, Registry, Resource, Review};
+use crate::auth::access::{Action, Authorizer, impersonate};
 use crate::auth::tokens::ISSUER;
 use crate::auth::{Authority, Identity};
 use crate::datastore::ResourceKey;
@@ -31,6 +32,7 @@ const MAX_BODY: usize = 3 * 1024 * 1024;
 pub(super) struct AppState {
     pub(super) registry: Arc<Registry>,
     pub(super) authority: Authority,
+    pub(super) authorizer: Arc<Authorizer>,
     /// Becomes true when the server stops.
     pub(super) stopping: watch::Receiver<bool>,
     /// Missing if this server does not run Pods.
@@ -70,7 +72,7 @@ async fn authorize(
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     // A client certificate takes precedence over a token.
-    let identity = match bearer_token(&request) {
+    let mut identity = match bearer_token(&request) {
         Some(token) if identity.is_anonymous() => match identify(&state, token).await {
             Ok(Some(identity)) => Arc::new(identity),
             Ok(None) => {
@@ -81,17 +83,20 @@ async fn authorize(
         },
         _ => identity,
     };
-    request.extensions_mut().insert(identity.clone());
-    let response = if is_allowed(&identity, &path) {
-        next.run(request).await
-    } else if !identity.is_anonymous() {
-        let message = format!(
-            "forbidden: user {:?} cannot use path {path:?}",
-            identity.user
-        );
-        ApiError::new(403, "Forbidden", message).into_response()
-    } else {
-        unauthorized()
+    let allowed = check(
+        &state,
+        identity.clone(),
+        &method,
+        request.uri().clone(),
+        request.headers(),
+    );
+    let response = match allowed.await {
+        Ok(user) => {
+            identity = user.clone();
+            request.extensions_mut().insert(user);
+            next.run(request).await
+        }
+        Err(error) => error.into_response(),
     };
     debug!(
         user = identity.user,
@@ -124,22 +129,67 @@ async fn identify(state: &AppState, token: String) -> Result<Option<Identity>, A
     .await
 }
 
-/// Fixed rules until RBAC is implemented.
-fn is_allowed(identity: &Identity, path: &str) -> bool {
-    PUBLIC_PATHS.contains(&path)
-        || identity.is_in("system:masters")
-        || (!identity.is_anonymous() && (is_discovery(path) || path == reviews::WHO_AM_I))
+/// Check whether a request is allowed. Returns the user that it acts for.
+async fn check(
+    state: &AppState,
+    identity: Arc<Identity>,
+    method: &Method,
+    uri: Uri,
+    headers: &HeaderMap,
+) -> Result<Arc<Identity>, ApiError> {
+    let impersonated = impersonated(headers)?;
+    if impersonated.is_none() && PUBLIC_PATHS.contains(&uri.path()) {
+        return Ok(identity);
+    }
+    let action = resources::action(method, &uri);
+    let (registry, authorizer) = (state.registry.clone(), state.authorizer.clone());
+    blocking(move || {
+        let is_anonymous = identity.is_anonymous();
+        let refuse = |error: ApiError| {
+            // The client probably forgot its credentials.
+            if error.code == 403 && is_anonymous {
+                return ApiError::new(401, "Unauthorized", "Unauthorized");
+            }
+            error
+        };
+        let mut user = identity;
+        if let Some((impersonated, needed)) = impersonated {
+            for action in needed {
+                let result = authorizer.check(&registry, &user, &action);
+                result.map_err(refuse)?;
+            }
+            user = Arc::new(impersonated);
+        }
+        let result = authorizer.check(&registry, &user, &action);
+        result.map_err(refuse)?;
+        Ok(user)
+    })
+    .await
 }
 
-/// Every authenticated client may find out what the server offers.
-fn is_discovery(path: &str) -> bool {
-    let segments: Vec<_> = path.split('/').skip(1).collect();
-    match segments.as_slice() {
-        ["api"] | ["api", _] | ["apis"] | ["apis", _] | ["apis", _, _] => {
-            segments.iter().all(|segment| !segment.is_empty())
+/// The user that a client wants to act for (`kubectl --as`), and the permissions this needs.
+fn impersonated(headers: &HeaderMap) -> Result<Option<(Identity, Vec<Action>)>, ApiError> {
+    let invalid = |detail: &str| ApiError::bad_request(format!("impersonation: {detail}"));
+    let all = |name: &str| {
+        let values = headers.get_all(name).iter().map(|value| value.to_str());
+        let values = values.map(|value| value.map(str::to_owned));
+        values
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid("the headers must be text"))
+    };
+    let (users, uids) = (all("impersonate-user")?, all("impersonate-uid")?);
+    let groups = all("impersonate-group")?;
+    let mut names = headers.keys().map(HeaderName::as_str);
+    if names.any(|name| name.starts_with("impersonate-extra-")) {
+        return Err(invalid("extra information is not supported"));
+    }
+    match (users.as_slice(), uids.as_slice()) {
+        ([], []) if groups.is_empty() => Ok(None),
+        ([user], uid) if !user.is_empty() && uid.len() <= 1 => {
+            let uid = uid.first().map_or("", String::as_str);
+            Ok(Some(impersonate(user, uid, groups)))
         }
-        ["openapi", "v3", ..] => true,
-        _ => false,
+        _ => Err(invalid("exactly one user is required")),
     }
 }
 

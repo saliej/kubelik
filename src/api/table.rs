@@ -157,6 +157,15 @@ pub fn table(
             ("Data", "integer", 0),
             ("Age", "string", 0),
         ],
+        "ClusterRole" | "Role" => &[("Name", "string", 0), ("Created At", "string", 0)],
+        "ClusterRoleBinding" | "RoleBinding" => &[
+            ("Name", "string", 0),
+            ("Role", "string", 0),
+            ("Age", "string", 0),
+            ("Users", "string", 1),
+            ("Groups", "string", 1),
+            ("ServiceAccounts", "string", 1),
+        ],
         "ServiceAccount" => &[
             ("Name", "string", 0),
             ("Secrets", "integer", 0),
@@ -201,6 +210,10 @@ pub fn table(
                     json!([name(object), text(object, &["status", "phase"]), age])
                 }
                 "ConfigMap" => json!([name(object), count(object), age]),
+                "ClusterRole" | "Role" => {
+                    json!([name(object), object["metadata"]["creationTimestamp"]])
+                }
+                "ClusterRoleBinding" | "RoleBinding" => binding_cells(object, age),
                 "ServiceAccount" => {
                     json!([name(object), items(&object["secrets"]).len(), age])
                 }
@@ -235,6 +248,30 @@ pub fn table(
             .collect::<Vec<_>>(),
         "rows": rows,
     })
+}
+
+fn binding_cells(binding: &Value, age: String) -> Value {
+    let role = &binding["roleRef"];
+    let role = format!("{}/{}", text(role, &["kind"]), text(role, &["name"]));
+    let subjects = |kind: &str| {
+        let subjects = items(&binding["subjects"]).iter();
+        let subjects = subjects.filter(|subject| subject["kind"] == kind);
+        let names: Vec<_> = subjects
+            .map(|subject| match text(subject, &["namespace"]) {
+                "" => text(subject, &["name"]).to_owned(),
+                namespace => format!("{namespace}/{}", text(subject, &["name"])),
+            })
+            .collect();
+        names.join(", ")
+    };
+    json!([
+        name(binding),
+        role,
+        age,
+        subjects("User"),
+        subjects("Group"),
+        subjects("ServiceAccount"),
+    ])
 }
 
 fn or_none(text: &str) -> &str {

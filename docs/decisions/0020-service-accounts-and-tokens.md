@@ -41,6 +41,5 @@ prove it. What an identity may do is the subject of RBAC, which is a separate de
 
 ## Not possible yet
 
-- Until RBAC exists, a token only gives access to discovery.
 - The Service `kubernetes` and its environment variables do not exist before Phase 3, so that
   client libraries in Pods do not find the API server.

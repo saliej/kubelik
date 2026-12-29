@@ -292,7 +292,8 @@ fn access_depends_on_the_client_certificate() {
         (Some("node"), "/api/v1/pods", 403),
         (None, "/api/v1/pods", 401),
         (Some("admin"), "/api/v1/pods", 200),
-        (Some("node"), "/apis/", 403),
+        (Some("node"), "/apis/", 404),
+        (Some("node"), "/missing", 403),
         (Some("node"), "/apis/apps/v1", 200),
         (Some("node"), "/apis/apps/v1/deployments", 403),
         (Some("admin"), "/apis/apps/v1/deployments", 200),
@@ -378,9 +379,11 @@ fn discovery_lists_the_resources() {
     let groups = get("/apis")["groups"].clone();
     assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
     assert_eq!(groups[1]["name"], "authentication.k8s.io");
-    assert_eq!(groups[2]["name"], "batch");
-    assert_eq!(groups[3]["name"], "coordination.k8s.io");
-    assert_eq!(groups[4]["name"], "discovery.k8s.io");
+    assert_eq!(groups[2]["name"], "authorization.k8s.io");
+    assert_eq!(groups[3]["name"], "batch");
+    assert_eq!(groups[4]["name"], "coordination.k8s.io");
+    assert_eq!(groups[5]["name"], "discovery.k8s.io");
+    assert_eq!(groups[6]["name"], "rbac.authorization.k8s.io");
     assert_eq!(get("/apis/apps")["name"], "apps");
     assert_eq!(
         get("/apis/apps/v1")["resources"][0]["name"],
@@ -895,4 +898,153 @@ fn tokens_identify_service_accounts() {
         assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
         assert_eq!(server.send(None, "GET", "/api", &headers, "").status, 401);
     }
+}
+
+#[test]
+fn roles_decide_what_users_can_do() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let rbac = "/apis/rbac.authorization.k8s.io/v1";
+    let roles = format!("{rbac}/namespaces/default/roles");
+    let bindings = format!("{rbac}/namespaces/default/rolebindings");
+    let as_user = |user: &str, method: &str, path: &str, body: &str| {
+        let headers = format!("{JSON}Impersonate-User: {user}\r\n");
+        server.send(Some("admin"), method, path, &headers, body)
+    };
+    let status = |user: &str, method: &str, path: &str| as_user(user, method, path, "{}").status;
+    let role = |name: &str, resources: Value, verbs: Value| {
+        let rule = json!({"apiGroups": [""], "resources": resources, "verbs": verbs});
+        json!({"metadata": {"name": name}, "rules": [rule]})
+    };
+    let binding = |name: &str, kind: &str, role: &str, user: &str| {
+        json!({
+            "metadata": {"name": name},
+            "roleRef": {"kind": kind, "name": role},
+            "subjects": [{"kind": "User", "name": user}],
+        })
+    };
+
+    let response = as_user("jane", "GET", PODS, "");
+    assert_eq!(response.status, 403);
+    let message = "pods is forbidden: User \"jane\" cannot list resource \"pods\" in API group \
+                   \"\" in the namespace \"default\"";
+    assert_eq!(response.json()["message"], message);
+    let reader = role(
+        "reader",
+        json!(["pods", "pods/exec"]),
+        json!(["get", "list"]),
+    );
+    assert_eq!(server.create(&roles, &reader).status, 201);
+    let jane = binding("jane", "Role", "reader", "jane");
+    assert_eq!(server.create(&bindings, &jane).status, 201);
+    for (method, path, expected) in [
+        ("GET", PODS.to_owned(), 200),
+        ("GET", format!("{PODS}?watch=true&timeoutSeconds=1"), 403),
+        ("GET", format!("{PODS}/web"), 404),
+        ("GET", format!("{PODS}/web/log"), 403),
+        // Reading is not enough to run commands.
+        ("GET", format!("{PODS}/web/exec?command=id"), 403),
+        ("DELETE", format!("{PODS}/web"), 403),
+        ("DELETE", PODS.to_owned(), 403),
+        ("POST", PODS.to_owned(), 403),
+        ("GET", "/api/v1/pods".to_owned(), 403),
+        ("GET", "/api/v1/namespaces/kube-system/pods".to_owned(), 403),
+        ("GET", "/api/v1/namespaces/default/secrets".to_owned(), 403),
+        ("GET", "/api".to_owned(), 200),
+        ("GET", "/version".to_owned(), 200),
+        ("GET", "/other".to_owned(), 403),
+    ] {
+        assert_eq!(status("jane", method, &path), expected, "{method} {path}");
+    }
+
+    // Administrators of a namespace cannot give away more than they have.
+    let admin = binding("sam", "ClusterRole", "admin", "sam");
+    assert_eq!(server.create(&bindings, &admin).status, 201);
+    let deadline = Instant::now() + LIMIT;
+    while status("sam", "GET", &roles) != 200 {
+        assert!(Instant::now() < deadline, "the role admin has no rules");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let post = |path: &str, body: &Value| as_user("sam", "POST", path, &body.to_string()).status;
+    let writer = role("writer", json!(["pods"]), json!(["get", "create"]));
+    assert_eq!(post(&roles, &writer), 201);
+    assert_eq!(
+        post(&roles, &role("nodes", json!(["nodes"]), json!(["get"]))),
+        403
+    );
+    assert_eq!(
+        post(&roles, &role("all", json!(["pods"]), json!(["*"]))),
+        403
+    );
+    assert_eq!(post(&bindings, &binding("a", "Role", "writer", "kim")), 201);
+    assert_eq!(
+        post(
+            &bindings,
+            &binding("b", "ClusterRole", "cluster-admin", "sam")
+        ),
+        403
+    );
+    assert_eq!(
+        post(&bindings, &binding("c", "ClusterRole", "view", "kim")),
+        201
+    );
+    let more = json!({"rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]});
+    let headers = "Content-Type: application/merge-patch+json\r\nImpersonate-User: sam\r\n";
+    let path = format!("{roles}/writer");
+    let response = server.send(Some("admin"), "PATCH", &path, headers, &more.to_string());
+    assert_eq!(response.status, 403, "{}", response.body);
+
+    // Acting for others is a permission as well, and takes away all others.
+    let headers = "Impersonate-User: jane\r\n";
+    let response = server.send(Some("node"), "GET", "/api", headers, "");
+    assert_eq!(response.status, 403, "{}", response.body);
+    assert_eq!(
+        server.send(None, "GET", "/version", headers, "").status,
+        401
+    );
+    let headers = "Impersonate-Group: system:masters\r\n";
+    assert_eq!(
+        server.send(Some("admin"), "GET", PODS, headers, "").status,
+        400
+    );
+    let headers = "Impersonate-User: jane\r\nImpersonate-Extra-scopes: view\r\n";
+    assert_eq!(
+        server.send(Some("admin"), "GET", PODS, headers, "").status,
+        400
+    );
+
+    let reviews = "/apis/authorization.k8s.io/v1";
+    let ask = |user: &str, verb: &str, namespace: &str| {
+        let attributes = json!({"verb": verb, "resource": "pods", "namespace": namespace});
+        let review = json!({"spec": {"resourceAttributes": attributes}}).to_string();
+        let path = format!("{reviews}/selfsubjectaccessreviews");
+        as_user(user, "POST", &path, &review).json()["status"]["allowed"].clone()
+    };
+    assert_eq!(ask("jane", "list", "default"), true);
+    assert_eq!(ask("jane", "list", "kube-system"), false);
+    assert_eq!(ask("jane", "create", "default"), false);
+    let attributes = json!({"verb": "list", "resource": "pods", "namespace": "default"});
+    let review = json!({"spec": {"user": "jane", "resourceAttributes": attributes}});
+    let path = format!("{reviews}/subjectaccessreviews");
+    assert_eq!(
+        server.create(&path, &review).json()["status"]["allowed"],
+        true
+    );
+    assert_eq!(post(&path, &review), 403);
+    let local = |namespace: &str| {
+        let path = format!("{reviews}/namespaces/{namespace}/localsubjectaccessreviews");
+        post(&path, &review)
+    };
+    assert_eq!(local("default"), 201);
+    assert_eq!(local("kube-system"), 403);
+    let review = json!({"spec": {"namespace": "default"}}).to_string();
+    let path = format!("{reviews}/selfsubjectrulesreviews");
+    let rules = as_user("jane", "POST", &path, &review).json()["status"].clone();
+    let rules = rules["resourceRules"].as_array().expect("rules").clone();
+    assert!(rules.iter().any(|rule| rule["resources"][0] == "pods"));
+
+    // Changes count at once.
+    let path = format!("{bindings}/jane");
+    assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
+    assert_eq!(status("jane", "GET", PODS), 403);
 }

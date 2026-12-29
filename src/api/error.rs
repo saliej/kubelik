@@ -104,7 +104,7 @@ impl ApiError {
         Self::new(500, "InternalError", "internal error; see the server log")
     }
 
-    pub(super) fn not_found(resource: &Resource, name: &str) -> Self {
+    pub(crate) fn not_found(resource: &Resource, name: &str) -> Self {
         Self::about(resource, name, 404, "NotFound", "not found")
     }
 
@@ -130,7 +130,7 @@ impl ApiError {
         )
     }
 
-    pub(super) fn forbidden(resource: &Resource, name: &str, detail: &str) -> Self {
+    pub(crate) fn forbidden(resource: &Resource, name: &str, detail: &str) -> Self {
         let mut error = Self::about(resource, name, 403, "Forbidden", "");
         error.message = format!(
             "{} {name:?} is forbidden: {detail}",

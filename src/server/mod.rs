@@ -158,6 +158,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             let router = http::router(http::AppState {
                 registry,
                 authority,
+                authorizer: Arc::default(),
                 stopping: stopping.subscribe(),
                 access,
             });

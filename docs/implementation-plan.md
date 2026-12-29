@@ -11,8 +11,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 67 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 33 API, 40 controller,
-  and 18 server tests; CI workflow (format, clippy, tests).
+- 71 unit, 19 configuration resolution, 18 CLI, 19 datastore, 12 certificate, 35 API, 41 controller,
+  and 19 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
@@ -32,7 +32,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Probes, lifecycle hooks, and active deadlines (ADR 0016).
 - Jobs and CronJobs (ADR 0017), StatefulSets and DaemonSets (ADR 0018).
 - Services, Endpoints, and EndpointSlices as objects (ADR 0019).
-- ServiceAccounts and their tokens (ADR 0020).
+- ServiceAccounts and their tokens (ADR 0020), and role-based access control (ADR 0021).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
 **Not yet implemented:** the other API resources and controllers, connections to Services, cluster DNS, storage, add-ons, security, and lifecycle commands.
@@ -197,7 +197,7 @@ Units, in this order:
 6. Done: StatefulSets and DaemonSets (ADR 0018). Volume claims are part of Phase 4.
 7. Done: Services, Endpoints, and EndpointSlices as objects (ADR 0019). The data plane, the Service
    `kubernetes`, and the environment variables for Services are part of Phase 3.
-8. Done: ServiceAccounts and tokens (ADR 0020). Next: basic RBAC.
+8. Done: ServiceAccounts and tokens (ADR 0020), and RBAC (ADR 0021).
 9. Priority classes, preferred affinity, and graceful shutdown of the node.
 
 Scope:

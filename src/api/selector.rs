@@ -56,6 +56,13 @@ impl Filter {
         })
     }
 
+    /// The name, if only the object with this name can match.
+    pub(crate) fn name(&self) -> Option<&str> {
+        let mut fields = self.fields.iter();
+        let field = fields.find(|field| field.equal && field.path == ["metadata", "name"]);
+        field.map(|field| field.value.as_str())
+    }
+
     pub fn matches(&self, document: &Value) -> bool {
         let labels = at(document, &["metadata", "labels"]);
         self.labels.iter().all(|requirement| {

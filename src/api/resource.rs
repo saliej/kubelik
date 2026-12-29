@@ -9,12 +9,13 @@ use k8s_openapi::api::core::v1::{
     ConfigMap, Endpoints, Event, Namespace, Node, Pod, Secret, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::error::Cause;
-use super::{batch, configuration, event, lease, namespace, node, pod, service, workload};
+use super::{batch, configuration, event, lease, namespace, node, pod, rbac, service, workload};
 
 /// The only version of all groups so far.
 pub const API_VERSION: &str = "v1";
@@ -331,8 +332,60 @@ pub static ENDPOINT_SLICES: Resource = Resource {
     ..BASE
 };
 
+pub static CLUSTER_ROLE_BINDINGS: Resource = Resource {
+    group: rbac::GROUP,
+    kind: "ClusterRoleBinding",
+    plural: "clusterrolebindings",
+    singular: "clusterrolebinding",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<ClusterRoleBinding>,
+    set_defaults: rbac::set_binding_defaults,
+    validate: rbac::validate_binding,
+    validate_update: rbac::validate_binding_update,
+    ..BASE
+};
+
+pub static CLUSTER_ROLES: Resource = Resource {
+    group: rbac::GROUP,
+    kind: "ClusterRole",
+    plural: "clusterroles",
+    singular: "clusterrole",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<ClusterRole>,
+    set_defaults: rbac::set_role_defaults,
+    validate: rbac::validate_cluster_role,
+    ..BASE
+};
+
+pub static ROLE_BINDINGS: Resource = Resource {
+    group: rbac::GROUP,
+    kind: "RoleBinding",
+    plural: "rolebindings",
+    singular: "rolebinding",
+    has_status: false,
+    decode: decode::<RoleBinding>,
+    set_defaults: rbac::set_binding_defaults,
+    validate: rbac::validate_binding,
+    validate_update: rbac::validate_binding_update,
+    ..BASE
+};
+
+pub static ROLES: Resource = Resource {
+    group: rbac::GROUP,
+    kind: "Role",
+    plural: "roles",
+    singular: "role",
+    has_status: false,
+    decode: decode::<Role>,
+    set_defaults: rbac::set_role_defaults,
+    validate: rbac::validate_role,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 18] = [
+pub static RESOURCES: [&Resource; 22] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -351,6 +404,10 @@ pub static RESOURCES: [&Resource; 18] = [
     &JOBS,
     &LEASES,
     &ENDPOINT_SLICES,
+    &CLUSTER_ROLE_BINDINGS,
+    &CLUSTER_ROLES,
+    &ROLE_BINDINGS,
+    &ROLES,
 ];
 
 /// A question to the server. It is answered immediately and not stored.
@@ -358,18 +415,45 @@ pub struct Review {
     pub group: &'static str,
     pub kind: &'static str,
     pub plural: &'static str,
+    pub namespaced: bool,
 }
 
-pub static REVIEWS: [Review; 2] = [
+pub static REVIEWS: [Review; 6] = [
+    Review {
+        group: "authorization.k8s.io",
+        kind: "LocalSubjectAccessReview",
+        plural: "localsubjectaccessreviews",
+        namespaced: true,
+    },
+    Review {
+        group: "authorization.k8s.io",
+        kind: "SelfSubjectAccessReview",
+        plural: "selfsubjectaccessreviews",
+        namespaced: false,
+    },
+    Review {
+        group: "authorization.k8s.io",
+        kind: "SelfSubjectRulesReview",
+        plural: "selfsubjectrulesreviews",
+        namespaced: false,
+    },
+    Review {
+        group: "authorization.k8s.io",
+        kind: "SubjectAccessReview",
+        plural: "subjectaccessreviews",
+        namespaced: false,
+    },
     Review {
         group: "authentication.k8s.io",
         kind: "SelfSubjectReview",
         plural: "selfsubjectreviews",
+        namespaced: false,
     },
     Review {
         group: "authentication.k8s.io",
         kind: "TokenReview",
         plural: "tokenreviews",
+        namespaced: false,
     },
 ];
 
@@ -383,7 +467,7 @@ impl Review {
         json!({
             "name": self.plural,
             "singularName": self.kind.to_lowercase(),
-            "namespaced": false,
+            "namespaced": self.namespaced,
             "kind": self.kind,
             "verbs": ["create"],
         })

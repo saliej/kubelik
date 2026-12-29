@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::document::{at, items, text};
 use super::error::Cause;
+use super::rbac;
 use super::resource::Resource;
 
 const LABEL_RULE: &str = "must consist of at most 63 lower case alphanumeric characters or '-', \
@@ -73,6 +74,12 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
         )),
         text if resource.kind == "Namespace" && !is_dns_label(text) => {
             causes.push(Cause::invalid("metadata.name", name, LABEL_RULE));
+        }
+        text if resource.group == rbac::GROUP => {
+            if !rbac::is_name(text) {
+                let detail = "must be at most 253 characters without '/' and '%'";
+                causes.push(Cause::invalid("metadata.name", name, detail));
+            }
         }
         text if !is_dns_subdomain(text) => {
             causes.push(Cause::invalid("metadata.name", name, SUBDOMAIN_RULE));

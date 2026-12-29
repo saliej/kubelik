@@ -1,10 +1,10 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
 use konex::api::{
-    CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions,
-    ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS, Part,
-    PatchType, Propagation, REPLICA_SETS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES,
-    STATEFUL_SETS, Scope,
+    CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
+    DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, JOBS, NODES, PODS,
+    Part, PatchType, Propagation, REPLICA_SETS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS,
+    SERVICES, STATEFUL_SETS, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::controllers::reconcile;
@@ -1592,4 +1592,44 @@ fn secrets_get_tokens_and_end_with_their_account() {
     cluster.create(&SERVICE_ACCOUNTS, account);
     cluster.settle();
     assert!(cluster.list(&SECRETS).is_empty());
+}
+
+#[test]
+fn combined_roles_follow_their_parts() {
+    let cluster = Cluster::new();
+    cluster.settle();
+    let resources = |name: &str| -> Vec<String> {
+        let role = cluster.get(&CLUSTER_ROLES, name);
+        let rules = role["rules"].as_array().expect("rules").iter();
+        let resources = rules.flat_map(|rule| rule["resources"].as_array().expect("resources"));
+        resources
+            .map(|name| name.as_str().expect("name").to_owned())
+            .collect()
+    };
+    let has = |role: &str, resource: &str| resources(role).iter().any(|name| name == resource);
+    assert!(has("view", "pods") && !has("view", "secrets"));
+    assert!(has("edit", "pods") && has("edit", "secrets") && !has("edit", "roles"));
+    assert!(has("admin", "pods") && has("admin", "secrets") && has("admin", "roles"));
+
+    let extension = json!({
+        "metadata": {
+            "name": "widgets",
+            "labels": {"rbac.authorization.k8s.io/aggregate-to-view": "true"},
+        },
+        "rules": [{"apiGroups": ["example.com"], "resources": ["widgets"], "verbs": ["get"]}],
+    });
+    cluster.create(&CLUSTER_ROLES, extension);
+    cluster.settle();
+    assert!(
+        ["view", "edit", "admin"]
+            .iter()
+            .all(|role| has(role, "widgets"))
+    );
+    cluster.delete(&CLUSTER_ROLES, "widgets", Propagation::Background);
+    cluster.settle();
+    assert!(
+        !["view", "edit", "admin"]
+            .iter()
+            .any(|role| has(role, "widgets"))
+    );
 }
