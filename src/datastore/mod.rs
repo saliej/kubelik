@@ -1,0 +1,20 @@
+//! Embedded, revisioned resource store on SQLite.
+//!
+//! The store keeps Kubernetes objects as JSON documents. Every write gets a new revision from a
+//! single counter and is recorded in an event log, which watches read from. The store does not
+//! interpret documents: the API layer handles `metadata`, defaulting, and validation.
+//!
+//! All calls block. Async code must run them on a blocking thread.
+
+mod error;
+mod snapshot;
+mod store;
+mod watch;
+
+pub use error::StoreError;
+pub use snapshot::{RESTORE_REVISION_GAP, restore};
+pub use store::{Object, ObjectList, ResourceKey, Selector, Store};
+pub use watch::{Event, EventType, Watch};
+
+/// Position in the store's history. Later writes have higher revisions.
+pub type Revision = i64;

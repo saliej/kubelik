@@ -1,0 +1,587 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use konex::datastore::{
+    EventType, RESTORE_REVISION_GAP, ResourceKey, Selector, Store, StoreError, Watch, restore,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Upper limit for events that must arrive. Tests do not wait this long unless they fail.
+const ARRIVES: Duration = Duration::from_secs(30);
+const NOW: Duration = Duration::ZERO;
+
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("create temp directory"),
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn database(&self) -> PathBuf {
+        self.file("state/konex.db")
+    }
+
+    fn open(&self) -> Store {
+        Store::open(&self.database()).expect("open datastore")
+    }
+}
+
+fn pod(namespace: &str, name: &str) -> ResourceKey {
+    ResourceKey::new("", "pods", namespace, name)
+}
+
+fn pods(namespace: Option<&str>) -> Selector {
+    Selector::new("", "pods", namespace)
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+/// Drain the available events as `(type, name, revision)`.
+fn drain(watch: &mut Watch) -> Vec<(EventType, String, i64)> {
+    std::iter::from_fn(|| watch.next(NOW).expect("read watch"))
+        .map(|event| {
+            (
+                event.event_type,
+                event.object.key.name,
+                event.object.revision,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn objects_can_be_created_read_updated_and_deleted() {
+    let store = Fixture::new().open();
+    let key = pod("default", "web");
+    assert_eq!(store.revision(), 0);
+    assert_eq!(store.get(&key).expect("get"), None);
+
+    let document = json!({"spec": {"unknownField": [1, 2.5, null]}});
+    let created = store.create(&key, document.clone()).expect("create");
+    assert_eq!((created.revision, &created.value), (1, &document));
+    assert_eq!(store.get(&key).expect("get"), Some(created));
+
+    let updated = store.update(&key, 1, json!({"v": 2})).expect("update");
+    assert_eq!(updated.revision, 2);
+    assert_eq!(store.get(&key).expect("get"), Some(updated));
+
+    let deleted = store.delete(&key, Some(2)).expect("delete");
+    assert_eq!((deleted.revision, deleted.value), (3, json!({"v": 2})));
+    assert_eq!(store.get(&key).expect("get"), None);
+    assert_eq!(store.revision(), 3);
+}
+
+#[test]
+fn rejected_writes_change_nothing() {
+    let store = Fixture::new().open();
+    let key = pod("default", "web");
+    let missing = pod("default", "missing");
+    let stored = store.create(&key, json!({"v": 1})).expect("create");
+
+    assert!(matches!(
+        store.create(&key, json!({})),
+        Err(StoreError::AlreadyExists(found)) if found == key
+    ));
+    assert!(matches!(
+        store.update(&key, 7, json!({})),
+        Err(StoreError::Conflict {
+            expected: 7,
+            current: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.delete(&key, Some(7)),
+        Err(StoreError::Conflict { .. })
+    ));
+    assert!(matches!(
+        store.update(&missing, 1, json!({})),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.delete(&missing, None),
+        Err(StoreError::NotFound(_))
+    ));
+
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.get(&key).expect("get"), Some(stored));
+    let mut watch = store.watch(pods(None), 0).expect("watch");
+    assert_eq!(drain(&mut watch).len(), 1);
+}
+
+#[test]
+fn lists_select_by_type_and_namespace_in_a_stable_order() {
+    let store = Fixture::new().open();
+    for key in [
+        pod("b", "one"),
+        pod("a", "two"),
+        pod("a", "one"),
+        ResourceKey::new("apps", "pods", "a", "other-group"),
+        ResourceKey::new("", "nodes", "", "node"),
+    ] {
+        store.create(&key, json!({})).expect("create");
+    }
+    let names = |selector| {
+        let list = store.list(&selector).expect("list");
+        assert_eq!(list.revision, 5);
+        list.items
+            .into_iter()
+            .map(|object| format!("{}/{}", object.key.namespace, object.key.name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(pods(None)), ["a/one", "a/two", "b/one"]);
+    assert_eq!(names(pods(Some("a"))), ["a/one", "a/two"]);
+    assert_eq!(names(pods(Some("none"))), [""; 0]);
+    assert_eq!(names(Selector::new("", "nodes", None)), ["/node"]);
+}
+
+#[test]
+fn a_watch_continues_from_a_list_and_filters_other_objects() {
+    let store = Fixture::new().open();
+    store.create(&pod("a", "old"), json!({})).expect("create");
+    let list = store.list(&pods(Some("a"))).expect("list");
+
+    let web = pod("a", "web");
+    store.create(&web, json!({"v": 1})).expect("create");
+    store.create(&pod("b", "web"), json!({})).expect("create");
+    store.update(&web, 2, json!({"v": 2})).expect("update");
+    store.delete(&web, None).expect("delete");
+
+    let mut watch = store.watch(pods(Some("a")), list.revision).expect("watch");
+    let mut events = Vec::new();
+    while let Some(event) = watch.next(NOW).expect("read watch") {
+        events.push((
+            event.event_type,
+            event.object.revision,
+            event.object.value["v"].clone(),
+        ));
+    }
+    assert_eq!(
+        events,
+        [
+            (EventType::Added, 2, json!(1)),
+            (EventType::Modified, 4, json!(2)),
+            (EventType::Deleted, 5, json!(2)),
+        ]
+    );
+}
+
+#[test]
+fn a_waiting_watch_wakes_up_for_a_write() {
+    let store = Fixture::new().open();
+    let mut watch = store.watch(pods(None), 0).expect("watch");
+    let reader = thread::spawn(move || watch.next(ARRIVES).expect("read watch"));
+    // Not matching: must neither end the wait nor be returned.
+    store
+        .create(&ResourceKey::new("", "nodes", "", "node"), json!({}))
+        .expect("create");
+    store.create(&pod("a", "web"), json!({})).expect("create");
+    let event = reader.join().expect("join").expect("event arrives");
+    assert_eq!(event.object.key, pod("a", "web"));
+}
+
+#[test]
+fn a_slow_watch_receives_every_event_in_order() {
+    let store = Fixture::new().open();
+    let mut watch = store.watch(pods(None), 0).expect("watch");
+    let key = pod("a", "web");
+    store.create(&key, json!({})).expect("create");
+    for revision in 1..350 {
+        store.update(&key, revision, json!({})).expect("update");
+    }
+    let revisions: Vec<_> = drain(&mut watch).into_iter().map(|event| event.2).collect();
+    assert_eq!(revisions, (1..=350).collect::<Vec<_>>());
+}
+
+#[test]
+fn compaction_ends_watches_that_fall_behind_but_keeps_objects() {
+    let store = Fixture::new().open();
+    let mut behind = store.watch(pods(None), 0).expect("watch");
+    for name in ["one", "two", "three"] {
+        store.create(&pod("a", name), json!({})).expect("create");
+    }
+    store.compact(2).expect("compact");
+    // Compacting to an older revision has no effect.
+    store.compact(1).expect("compact");
+
+    assert!(matches!(
+        behind.next(NOW),
+        Err(StoreError::Compacted {
+            requested: 0,
+            compacted: 2
+        })
+    ));
+    assert!(matches!(
+        store.watch(pods(None), 1),
+        Err(StoreError::Compacted { .. })
+    ));
+    let mut current = store.watch(pods(None), 2).expect("watch");
+    assert_eq!(
+        drain(&mut current),
+        [(EventType::Added, "three".to_owned(), 3)]
+    );
+    assert_eq!(store.list(&pods(None)).expect("list").items.len(), 3);
+
+    assert!(matches!(
+        store.watch(pods(None), 4),
+        Err(StoreError::FutureRevision {
+            requested: 4,
+            current: 3
+        })
+    ));
+    assert!(matches!(
+        store.compact(4),
+        Err(StoreError::FutureRevision { .. })
+    ));
+}
+
+#[test]
+fn concurrent_updates_are_never_lost() {
+    const THREADS: i64 = 4;
+    const UPDATES: i64 = 25;
+    let store = Fixture::new().open();
+    let key = pod("a", "counter");
+    store.create(&key, json!(0)).expect("create");
+
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                let mut done = 0;
+                while done < UPDATES {
+                    let object = store.get(&key).expect("get").expect("exists");
+                    let next = json!(object.value.as_i64().expect("number") + 1);
+                    match store.update(&key, object.revision, next) {
+                        Ok(_) => done += 1,
+                        Err(StoreError::Conflict { .. }) => {}
+                        Err(error) => panic!("unexpected error: {error}"),
+                    }
+                }
+            });
+        }
+    });
+
+    let object = store.get(&key).expect("get").expect("exists");
+    assert_eq!(object.value, json!(THREADS * UPDATES));
+    assert_eq!(object.revision, THREADS * UPDATES + 1);
+}
+
+#[test]
+fn data_survives_reopening_in_private_files() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let object = store.create(&pod("a", "web"), json!({})).expect("create");
+    let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+    let database = fixture.database();
+    assert_eq!(mode(database.parent().expect("parent")), 0o700);
+    for file in [
+        database.clone(),
+        suffixed(&database, "-wal"),
+        suffixed(&database, ".lock"),
+    ] {
+        assert_eq!(mode(&file), 0o600, "{}", file.display());
+    }
+    drop(store);
+
+    let store = fixture.open();
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.get(&object.key).expect("get"), Some(object));
+    let mut watch = store.watch(pods(None), 0).expect("watch");
+    assert_eq!(drain(&mut watch).len(), 1);
+}
+
+#[test]
+fn an_open_datastore_is_locked() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let snapshot = fixture.file("snapshot.db");
+    store.snapshot(&snapshot).expect("snapshot");
+    assert!(matches!(
+        Store::open(&fixture.database()),
+        Err(StoreError::InUse(_))
+    ));
+    assert!(matches!(
+        restore(&snapshot, &fixture.database()),
+        Err(StoreError::InUse(_))
+    ));
+}
+
+#[test]
+fn foreign_and_newer_files_are_rejected_unchanged() {
+    let fixture = Fixture::new();
+    let path = fixture.file("other.db");
+    let connection = rusqlite::Connection::open(&path).expect("open");
+    connection
+        .execute_batch("CREATE TABLE other (id INTEGER)")
+        .expect("create table");
+    let before = fs::read(&path).expect("read");
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::NotADatastore(_))
+    ));
+    assert_eq!(fs::read(&path).expect("read"), before);
+
+    drop(fixture.open());
+    rusqlite::Connection::open(fixture.database())
+        .expect("open")
+        .pragma_update(None, "user_version", 99)
+        .expect("set version");
+    assert!(matches!(
+        Store::open(&fixture.database()),
+        Err(StoreError::UnsupportedSchema { found: 99, .. })
+    ));
+}
+
+/// Overwrite everything after the first page, which holds the header.
+fn corrupt_pages(path: &Path) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open file");
+    let length = file.metadata().expect("metadata").len();
+    assert!(length > 4096);
+    file.write_all_at(&vec![0xa5; (length - 4096) as usize], 4096)
+        .expect("overwrite pages");
+}
+
+#[test]
+fn corruption_is_detected_when_opening() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    store.create(&pod("a", "web"), json!({})).expect("create");
+    drop(store);
+    corrupt_pages(&fixture.database());
+    assert!(matches!(
+        Store::open(&fixture.database()),
+        Err(StoreError::Corrupt { .. })
+    ));
+
+    let garbage = fixture.file("garbage.db");
+    fs::write(&garbage, "not a database".repeat(1000)).expect("write");
+    assert!(matches!(
+        Store::open(&garbage),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn a_snapshot_is_a_consistent_copy_taken_during_writes() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let key = pod("a", "counter");
+    store.create(&key, json!(1)).expect("create");
+    let snapshot = fixture.file("snapshot.db");
+
+    let revision = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for revision in 1..100 {
+                store
+                    .update(&key, revision, json!(revision + 1))
+                    .expect("update");
+            }
+        });
+        let revision = store.snapshot(&snapshot).expect("snapshot");
+        writer.join().expect("join");
+        revision
+    });
+
+    assert_eq!(
+        fs::metadata(&snapshot)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!suffixed(&snapshot, ".partial").exists());
+    // The document always equals its revision, so a torn copy would not match.
+    let copy = Store::open(&snapshot).expect("open snapshot");
+    let object = copy.get(&key).expect("get").expect("exists");
+    assert_eq!(copy.revision(), revision);
+    assert_eq!((object.revision, object.value), (revision, json!(revision)));
+
+    let before = fs::read(&snapshot).expect("read");
+    assert!(matches!(
+        store.snapshot(&snapshot),
+        Err(StoreError::Io { .. })
+    ));
+    assert_eq!(fs::read(&snapshot).expect("read"), before);
+}
+
+#[test]
+fn restore_brings_back_the_snapshot_and_keeps_the_previous_files() {
+    let fixture = Fixture::new();
+    let database = fixture.database();
+    let snapshot = fixture.file("snapshot.db");
+    let store = fixture.open();
+    store.create(&pod("a", "kept"), json!({})).expect("create");
+    store.snapshot(&snapshot).expect("snapshot");
+    store.create(&pod("a", "later"), json!({})).expect("create");
+    drop(store);
+    corrupt_pages(&database);
+
+    let previous = restore(&snapshot, &database)
+        .expect("restore")
+        .expect("previous files are kept");
+    assert!(previous.exists());
+
+    let store = fixture.open();
+    assert_eq!(store.revision(), 1 + RESTORE_REVISION_GAP);
+    let list = store.list(&pods(None)).expect("list");
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].key.name, "kept");
+    // Revisions from before the restore must not look valid.
+    assert!(matches!(
+        store.watch(pods(None), 2),
+        Err(StoreError::Compacted { .. })
+    ));
+    store.watch(pods(None), list.revision).expect("watch");
+    drop(store);
+
+    let second = restore(&snapshot, &database).expect("restore again");
+    assert_ne!(second.expect("previous files are kept"), previous);
+}
+
+#[test]
+fn restore_works_without_an_existing_datastore() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.file("snapshot.db");
+    fixture.open().snapshot(&snapshot).expect("snapshot");
+    let target = fixture.file("new.db");
+    assert_eq!(restore(&snapshot, &target).expect("restore"), None);
+    assert_eq!(
+        Store::open(&target).expect("open").revision(),
+        RESTORE_REVISION_GAP
+    );
+}
+
+#[test]
+fn a_bad_snapshot_does_not_replace_the_datastore() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let object = store.create(&pod("a", "web"), json!({})).expect("create");
+    let snapshot = fixture.file("snapshot.db");
+    store.snapshot(&snapshot).expect("snapshot");
+    drop(store);
+    corrupt_pages(&snapshot);
+
+    assert!(matches!(
+        restore(&snapshot, &fixture.database()),
+        Err(StoreError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        restore(&fixture.file("missing.db"), &fixture.database()),
+        Err(StoreError::Io { .. })
+    ));
+    let store = fixture.open();
+    assert_eq!(store.get(&object.key).expect("get"), Some(object));
+}
+
+#[test]
+fn opening_completes_an_interrupted_restore() {
+    // The restore can stop before or after the previous files were moved away.
+    for (wal_moved, database_moved) in [(false, false), (true, false), (true, true)] {
+        let fixture = Fixture::new();
+        let database = fixture.database();
+        let wal = suffixed(&database, "-wal");
+        let previous = suffixed(&database, ".replaced-1");
+        let previous_wal = suffixed(&previous, "-wal");
+        let store = fixture.open();
+        store.create(&pod("a", "kept"), json!({})).expect("create");
+        store
+            .snapshot(&suffixed(&database, ".restore"))
+            .expect("snapshot");
+        store.create(&pod("a", "later"), json!({})).expect("create");
+        drop(store);
+        fs::write(&wal, "previous log").expect("write");
+        if wal_moved {
+            fs::rename(&wal, &previous_wal).expect("move log");
+        }
+        if database_moved {
+            fs::rename(&database, &previous).expect("move database");
+        }
+
+        let store = fixture.open();
+        let items = store.list(&pods(None)).expect("list").items;
+        assert_eq!(items.len(), 1, "{wal_moved} {database_moved}");
+        assert_eq!(items[0].key.name, "kept");
+        assert!(previous.exists());
+        assert_eq!(
+            fs::read_to_string(&previous_wal).expect("read"),
+            "previous log"
+        );
+    }
+}
+
+const WRITER_PATH: &str = "KONEX_TEST_WRITER_PATH";
+
+/// Not a test by itself: `committed_writes_survive_kill` runs it in a separate process.
+#[test]
+#[ignore = "helper process"]
+fn helper_writer() {
+    let path = std::env::var_os(WRITER_PATH).expect("run by committed_writes_survive_kill");
+    let store = Store::open(Path::new(&path)).expect("open");
+    let mut output = std::io::stderr();
+    for number in 0..=i64::MAX {
+        let object = store
+            .create(&pod("a", &format!("pod-{number}")), json!({"n": number}))
+            .expect("create");
+        writeln!(output, "committed {}", object.revision).expect("report");
+    }
+}
+
+#[test]
+fn committed_writes_survive_kill() {
+    let fixture = Fixture::new();
+    let mut writer = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "helper_writer", "--ignored", "--nocapture"])
+        .env(WRITER_PATH, fixture.database())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start writer");
+    let mut lines = BufReader::new(writer.stderr.take().expect("stderr")).lines();
+    let mut committed = 0;
+    let mut read = |line: std::io::Result<String>| {
+        if let Some(revision) = line.expect("read").strip_prefix("committed ") {
+            committed = revision.parse::<i64>().expect("revision");
+        }
+        committed
+    };
+    while read(lines.next().expect("writer is running")) < 50 {}
+    writer.kill().expect("kill -9");
+    writer.wait().expect("wait");
+    // Everything reported before the kill counts as committed.
+    lines.for_each(|line| {
+        read(line);
+    });
+
+    let store = fixture.open();
+    let revision = store.revision();
+    assert!(
+        revision == committed || revision == committed + 1,
+        "reported {committed}, found {revision}"
+    );
+    let items = store.list(&pods(None)).expect("list").items;
+    assert_eq!(items.len() as i64, revision);
+    for object in items {
+        assert_eq!(object.value["n"], Value::from(object.revision - 1));
+    }
+    let mut watch = store.watch(pods(None), 0).expect("watch");
+    assert_eq!(drain(&mut watch).len() as i64, revision);
+}

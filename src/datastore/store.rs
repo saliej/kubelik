@@ -1,0 +1,548 @@
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, params};
+use serde_json::Value;
+
+use super::snapshot;
+use super::watch::{EventType, Watch};
+use super::{Revision, StoreError};
+
+/// Marks the file as a Konex datastore ("KNEX").
+const APPLICATION_ID: i64 = 0x4b4e_4558;
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+    CREATE TABLE state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL,
+        compacted INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO state (id, revision, compacted) VALUES (1, 0, 0);
+
+    CREATE TABLE objects (
+        api_group TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        name TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (api_group, resource, namespace, name)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE events (
+        revision INTEGER PRIMARY KEY,
+        type TEXT NOT NULL,
+        api_group TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        name TEXT NOT NULL,
+        value TEXT NOT NULL
+    ) STRICT;
+";
+
+/// Identifies one object. The core API group and the namespace of cluster-scoped objects are
+/// empty strings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ResourceKey {
+    pub group: String,
+    pub resource: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ResourceKey {
+    pub fn new(group: &str, resource: &str, namespace: &str, name: &str) -> Self {
+        Self {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ResourceKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.resource)?;
+        if !self.group.is_empty() {
+            write!(formatter, ".{}", self.group)?;
+        }
+        if !self.namespace.is_empty() {
+            write!(formatter, " {}/{}", self.namespace, self.name)
+        } else {
+            write!(formatter, " {}", self.name)
+        }
+    }
+}
+
+/// Selects the objects of one resource type, in one namespace or in all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector {
+    pub group: String,
+    pub resource: String,
+    pub namespace: Option<String>,
+}
+
+impl Selector {
+    pub fn new(group: &str, resource: &str, namespace: Option<&str>) -> Self {
+        Self {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+        }
+    }
+}
+
+/// A stored document and the revision that last changed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub key: ResourceKey,
+    pub revision: Revision,
+    pub value: Value,
+}
+
+/// Matching objects, ordered by namespace and name, as of `revision`. Watching from `revision`
+/// continues without gaps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectList {
+    pub revision: Revision,
+    pub items: Vec<Object>,
+}
+
+/// Handle to the open datastore. Clones share the same connection.
+#[derive(Clone)]
+pub struct Store {
+    pub(super) inner: Arc<Inner>,
+}
+
+pub(super) struct Inner {
+    pub(super) path: PathBuf,
+    connection: Mutex<Connection>,
+    /// Latest committed revision, for waking watches.
+    head: Mutex<Revision>,
+    changed: Condvar,
+    /// Held for the lifetime of the store so that no other process opens it.
+    _lock: File,
+}
+
+impl Store {
+    /// Open the datastore at `path`, creating it if it does not exist.
+    ///
+    /// Takes an exclusive lock, completes an interrupted restore, and checks integrity.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(StoreError::io(parent))?;
+        }
+        let lock = lock(path)?;
+        snapshot::finish_restore(path)?;
+        create_private_file(path)?;
+
+        let mut connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        initialize(&mut connection, path).map_err(|error| corruption(error, path))?;
+        check(&connection, path)?;
+        let head = current_revision(&connection)?;
+
+        Ok(Self {
+            inner: Arc::new(Inner {
+                path: path.to_path_buf(),
+                connection: Mutex::new(connection),
+                head: Mutex::new(head),
+                changed: Condvar::new(),
+                _lock: lock,
+            }),
+        })
+    }
+
+    /// Latest committed revision. Zero means that nothing was ever written.
+    pub fn revision(&self) -> Revision {
+        *guard(&self.inner.head)
+    }
+
+    /// Store a new object. Fails if the key exists.
+    pub fn create(&self, key: &ResourceKey, value: Value) -> Result<Object, StoreError> {
+        self.write(|transaction, revision| {
+            if find(transaction, key)?.is_some() {
+                return Err(StoreError::AlreadyExists(key.clone()));
+            }
+            transaction
+                .prepare_cached(
+                    "INSERT INTO objects (api_group, resource, namespace, name, revision, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    key.group,
+                    key.resource,
+                    key.namespace,
+                    key.name,
+                    revision,
+                    value.to_string()
+                ])?;
+            record(transaction, EventType::Added, key, revision, &value)?;
+            Ok(Object {
+                key: key.clone(),
+                revision,
+                value,
+            })
+        })
+    }
+
+    /// Replace an object that is still at revision `expected`.
+    ///
+    /// On [`StoreError::Conflict`], read the object again and reapply the change.
+    pub fn update(
+        &self,
+        key: &ResourceKey,
+        expected: Revision,
+        value: Value,
+    ) -> Result<Object, StoreError> {
+        self.write(|transaction, revision| {
+            find_at(transaction, key, Some(expected))?;
+            transaction
+                .prepare_cached(
+                    "UPDATE objects SET revision = ?5, value = ?6
+                     WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4",
+                )?
+                .execute(params![
+                    key.group,
+                    key.resource,
+                    key.namespace,
+                    key.name,
+                    revision,
+                    value.to_string()
+                ])?;
+            record(transaction, EventType::Modified, key, revision, &value)?;
+            Ok(Object {
+                key: key.clone(),
+                revision,
+                value,
+            })
+        })
+    }
+
+    /// Delete an object, optionally only if it is still at revision `expected`.
+    ///
+    /// Returns the last document with the revision of the deletion.
+    pub fn delete(
+        &self,
+        key: &ResourceKey,
+        expected: Option<Revision>,
+    ) -> Result<Object, StoreError> {
+        self.write(|transaction, revision| {
+            let object = find_at(transaction, key, expected)?;
+            transaction
+                .prepare_cached(
+                    "DELETE FROM objects
+                     WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4",
+                )?
+                .execute(params![key.group, key.resource, key.namespace, key.name])?;
+            record(
+                transaction,
+                EventType::Deleted,
+                key,
+                revision,
+                &object.value,
+            )?;
+            Ok(Object { revision, ..object })
+        })
+    }
+
+    pub fn get(&self, key: &ResourceKey) -> Result<Option<Object>, StoreError> {
+        find(&self.connection(), key)
+    }
+
+    pub fn list(&self, selector: &Selector) -> Result<ObjectList, StoreError> {
+        // The connection is locked for both reads, so they see the same revision.
+        let connection = self.connection();
+        let items = connection
+            .prepare_cached(
+                "SELECT api_group, resource, namespace, name, revision, value FROM objects
+                 WHERE api_group = ?1 AND resource = ?2 AND (?3 IS NULL OR namespace = ?3)
+                 ORDER BY namespace, name",
+            )?
+            .query_and_then(
+                params![selector.group, selector.resource, selector.namespace],
+                read_object,
+            )?
+            .collect::<Result<_, _>>()?;
+        Ok(ObjectList {
+            revision: current_revision(&connection)?,
+            items,
+        })
+    }
+
+    /// Watch matching changes made after revision `after`.
+    pub fn watch(&self, selector: Selector, after: Revision) -> Result<Watch, StoreError> {
+        Watch::new(self.clone(), selector, after)
+    }
+
+    /// Forget the events up to and including `revision`. Stored objects are not affected.
+    pub fn compact(&self, revision: Revision) -> Result<(), StoreError> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = current_revision(&transaction)?;
+        if revision > current {
+            return Err(StoreError::FutureRevision {
+                requested: revision,
+                current,
+            });
+        }
+        transaction.execute("DELETE FROM events WHERE revision <= ?1", [revision])?;
+        transaction.execute(
+            "UPDATE state SET compacted = max(compacted, ?1)",
+            [revision],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Write a verified copy of the datastore to `destination`, which must not exist.
+    ///
+    /// Other callers can keep reading and writing meanwhile.
+    pub fn snapshot(&self, destination: &Path) -> Result<Revision, StoreError> {
+        snapshot::create(&self.inner.path, destination)
+    }
+
+    pub(super) fn connection(&self) -> MutexGuard<'_, Connection> {
+        guard(&self.inner.connection)
+    }
+
+    /// Wait until the head passes `revision` or the timeout ends.
+    pub(super) fn wait_past(&self, revision: Revision, timeout: std::time::Duration) {
+        let head = guard(&self.inner.head);
+        drop(
+            self.inner
+                .changed
+                .wait_timeout_while(head, timeout, |head| *head <= revision),
+        );
+    }
+
+    /// Run `change` with the next revision, and commit only if it succeeds.
+    fn write<T>(
+        &self,
+        change: impl FnOnce(&Transaction<'_>, Revision) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = transaction
+            .prepare_cached("UPDATE state SET revision = revision + 1 RETURNING revision")?
+            .query_row([], |row| row.get(0))?;
+        let result = change(&transaction, revision)?;
+        transaction.commit()?;
+
+        // Updated while the connection is still locked, so the head never moves backwards.
+        *guard(&self.inner.head) = revision;
+        self.inner.changed.notify_all();
+        Ok(result)
+    }
+}
+
+/// Lock without regard to poisoning: an unfinished transaction rolls back when a panic unwinds,
+/// so the protected data stays consistent.
+fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) fn current_revision(connection: &Connection) -> Result<Revision, StoreError> {
+    Ok(connection
+        .prepare_cached("SELECT revision FROM state")?
+        .query_row([], |row| row.get(0))?)
+}
+
+fn find(connection: &Connection, key: &ResourceKey) -> Result<Option<Object>, StoreError> {
+    connection
+        .prepare_cached(
+            "SELECT api_group, resource, namespace, name, revision, value FROM objects
+             WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4",
+        )?
+        .query_and_then(
+            params![key.group, key.resource, key.namespace, key.name],
+            read_object,
+        )?
+        .next()
+        .transpose()
+}
+
+fn find_at(
+    connection: &Connection,
+    key: &ResourceKey,
+    expected: Option<Revision>,
+) -> Result<Object, StoreError> {
+    let object = find(connection, key)?.ok_or_else(|| StoreError::NotFound(key.clone()))?;
+    match expected {
+        Some(expected) if expected != object.revision => Err(StoreError::Conflict {
+            key: key.clone(),
+            expected,
+            current: object.revision,
+        }),
+        _ => Ok(object),
+    }
+}
+
+/// Read the columns `api_group, resource, namespace, name, revision, value`.
+pub(super) fn read_object(row: &Row<'_>) -> Result<Object, StoreError> {
+    Ok(Object {
+        key: ResourceKey {
+            group: row.get(0)?,
+            resource: row.get(1)?,
+            namespace: row.get(2)?,
+            name: row.get(3)?,
+        },
+        revision: row.get(4)?,
+        value: serde_json::from_str(row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?)?,
+    })
+}
+
+fn record(
+    transaction: &Transaction<'_>,
+    event_type: EventType,
+    key: &ResourceKey,
+    revision: Revision,
+    value: &Value,
+) -> Result<(), StoreError> {
+    transaction
+        .prepare_cached(
+            "INSERT INTO events (revision, type, api_group, resource, namespace, name, value)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            revision,
+            event_type.as_str(),
+            key.group,
+            key.resource,
+            key.namespace,
+            key.name,
+            value.to_string()
+        ])?;
+    Ok(())
+}
+
+/// Take the exclusive lock that protects the datastore at `path`.
+pub(super) fn lock(path: &Path) -> Result<File, StoreError> {
+    let lock_path = with_suffix(path, ".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(StoreError::io(&lock_path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StoreError::InUse(path.to_path_buf())),
+        Err(TryLockError::Error(source)) => Err(StoreError::io(&lock_path)(source)),
+    }
+}
+
+/// Append to the file name, as SQLite does for its `-wal` and `-shm` files.
+pub(super) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Create the file if necessary. SQLite gives its companion files the same permissions.
+fn create_private_file(path: &Path) -> Result<(), StoreError> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+        .map_err(StoreError::io(path))
+}
+
+fn initialize(connection: &mut Connection, path: &Path) -> Result<(), StoreError> {
+    let is_empty = fs::metadata(path).map_err(StoreError::io(path))?.len() == 0;
+    if !is_empty {
+        check_header(connection, path)?;
+    }
+    // FULL syncs the log on every commit, so committed writes survive a power failure.
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    // The file can also be empty because an earlier first start was interrupted.
+    if schema_version(connection)? == 0 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        transaction.execute_batch(SCHEMA)?;
+        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
+fn schema_version(connection: &Connection) -> Result<i64, StoreError> {
+    Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+/// Reject files that belong to another application or to another schema version.
+fn check_header(connection: &Connection, path: &Path) -> Result<(), StoreError> {
+    let application_id: i64 =
+        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let found = schema_version(connection)?;
+    let tables: i64 =
+        connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+    if application_id == 0 && found == 0 && tables == 0 {
+        // Interrupted between enabling the write-ahead log and creating the schema.
+        return Ok(());
+    }
+    if application_id != APPLICATION_ID {
+        return Err(StoreError::NotADatastore(path.to_path_buf()));
+    }
+    if found != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema {
+            path: path.to_path_buf(),
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+/// Check the header and the integrity of an open datastore.
+pub(super) fn verify(connection: &Connection, path: &Path) -> Result<Revision, StoreError> {
+    check_header(connection, path).map_err(|error| corruption(error, path))?;
+    check(connection, path)?;
+    current_revision(connection).map_err(|error| corruption(error, path))
+}
+
+fn check(connection: &Connection, path: &Path) -> Result<(), StoreError> {
+    let detail: String = connection
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .map_err(|error| corruption(error.into(), path))?;
+    if detail == "ok" {
+        Ok(())
+    } else {
+        Err(StoreError::Corrupt {
+            path: path.to_path_buf(),
+            detail,
+        })
+    }
+}
+
+/// Report SQLite's corruption errors as [`StoreError::Corrupt`].
+fn corruption(error: StoreError, path: &Path) -> StoreError {
+    match &error {
+        StoreError::Sqlite(source)
+            if matches!(
+                source.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ) || matches!(source, rusqlite::Error::QueryReturnedNoRows) =>
+        {
+            StoreError::Corrupt {
+                path: path.to_path_buf(),
+                detail: source.to_string(),
+            }
+        }
+        _ => error,
+    }
+}

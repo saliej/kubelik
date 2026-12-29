@@ -6,11 +6,11 @@ The name comes from **CONEX** (Container Express), the standardized steel contai
 
 The CLI is **`knx`** and configuration is **JSON** (schema version 1). See the [configuration reference](docs/configuration.md).
 
-**Status:** Phase 0 — foundation in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. The control plane, agent, datastore, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
+**Status:** Phase 1 in progress. The `knx` CLI, JSON configuration (profiles, precedence, validation, source tracking), tests, CI, and documentation are in place. A resource store library on SQLite exists, but no command uses it yet. The control plane, agent, networking, and storage are not implemented yet; see the [implementation plan](docs/implementation-plan.md).
 
 ## Build and test
 
-Requires `rustup`, which installs the Rust version pinned in `rust-toolchain.toml`.
+Requires a C compiler and `rustup`, which installs the Rust version pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo build --release

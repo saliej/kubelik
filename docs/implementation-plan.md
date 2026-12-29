@@ -1,22 +1,25 @@
 # Konex Implementation Plan
 
-**Status:** Phase 0 — foundation in progress · **Version:** 0.2 · **Date:** 2026-12-29
+**Status:** Phase 1 in progress · **Version:** 0.2 · **Date:** 2026-12-29
 
 Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
 The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 
-**Implemented so far (Phase 0):**
+**Implemented so far:**
 
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 19 configuration resolution tests and 18 CLI tests; CI workflow (format, clippy, tests).
+- 19 configuration resolution, 18 CLI, and 18 datastore tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd unit skeletons, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
 
-**Not yet implemented:** API server, datastore, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
+- Resource store library on SQLite (ADR 0006): revisions, watches, compaction, snapshots, and
+  restore. No command uses it yet.
+
+**Not yet implemented:** API server, scheduler, controllers, agent/runtime, networking, storage, add-ons, security, and lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden. The schedule must be re-baselined after Phase 1.
 
@@ -71,6 +74,7 @@ konex/
 │   │   ├── error.rs            # ConfigError
 │   │   ├── model.rs            # schema, enums, effective config, overrides
 │   │   └── resolve.rs          # discovery, precedence, validation
+│   ├── datastore/              # resource store: writes, watches, snapshots, restore
 │   └── lib.rs
 ├── tests/
 │   ├── cli_config.rs           # compiled-binary CLI behavior
@@ -92,7 +96,7 @@ konex/
 └── .github/workflows/          # ci, release-build, vm
 ```
 
-Planned modules under `src/` as phases land: `api/`, `datastore/`, `scheduler/`,
+Planned modules under `src/` as phases land: `api/`, `scheduler/`,
 `controllers/`, `agent/`, `net/`, `storage/`, `addons/`, `lifecycle/`, `diagnostics/`.
 The crate can be split into a Cargo workspace (`crates/*`) when build times or boundaries
 justify it.
@@ -140,7 +144,7 @@ release binary reports its version from a clean VM.
 
 - Bootstrap: generate CA, component certs, kubeconfig, and 0600 token files. State directories:
   rootless `$XDG_DATA_HOME/konex` (or `$HOME/.local/share/konex`), rootful `/var/lib/konex`.
-- SQLite resource store with resource versions, watch fan-out, WAL integrity check, snapshot and
+- Done: SQLite resource store with resource versions, watch fan-out, integrity check, snapshot and
   restore primitives (these are used by later phases).
 - API server subset: discovery, Nodes, Namespaces, Pods; kubeconfig authentication.
 - Minimal scheduler and pod controller; agent with containerd CRI (create/start/stop sandbox).
@@ -360,5 +364,5 @@ host-dependent discovery) are disallowed.
 
 1. Push to a remote repository and confirm that all CI workflows pass.
 2. Add install and uninstall scripts and cover them in the VM harness (Phase 1).
-3. Build the Phase 1 vertical slice: CA/cert/kubeconfig bootstrap, SQLite resource store, API server
+3. Build the Phase 1 vertical slice: CA/cert/kubeconfig bootstrap, API server
    subset, agent with CRI, `knx server`, and `knx agent`.
