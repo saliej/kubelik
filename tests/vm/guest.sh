@@ -1244,6 +1244,124 @@ certificates_are_renewed() {
     [ "$now" != "$before" ] && admin get nodes && return "$result"
 }
 
+# installed COMMAND...: the installed program, and not the one that these tests came with.
+installed() {
+    /usr/local/bin/knx "$@" --mode rootful --config /etc/konex/config.json
+}
+
+# runs VERSION: this version is installed, and the server uses it.
+runs() {
+    [ "$("$binary" version)" = "knx $1" ] || return 1
+    for _ in $(seq 60); do
+        admin get node -o jsonpath='{.items[0].status.nodeInfo.kubeletVersion}{"\n"}' |
+            grep -F "konex" | grep -F "$1" && return
+        sleep 1
+    done
+    return 1
+}
+
+# phase_is PHASE: wait until the last upgrade is there.
+phase_is() {
+    for _ in $(seq 90); do
+        grep -q "\"phase\": \"$1\"" "$data_dir/upgrade.json" && return
+        sleep 1
+    done
+    cat "$data_dir/upgrade.json"
+    return 1
+}
+
+# upgrade_works: install a newer version, and keep the containers.
+upgrade_works() {
+    installed upgrade && runs 9.0.0 && phase_is confirmed && admin create configmap after-upgrade &&
+        ! installed upgrade "$updates/9.0.0/knx-9.0.0-linux-amd64.tar.gz" &&
+        installed upgrade | grep 'is the latest version' && status_is_ok env KNX_MODE=rootful
+}
+
+rollback_works() {
+    installed rollback && runs "$(cat "$seed/version")" && admin get configmap after-upgrade &&
+        admin delete configmap after-upgrade && ! installed rollback &&
+        installed status | grep 'returned from 9.0.0' && status_is_ok env KNX_MODE=rootful
+}
+
+# publish_broken SERVER: create a release whose program is a script. SERVER is what it does as server.
+publish_broken() {
+    local directory
+    directory=$(mktemp -d)
+    mkdir "$directory/knx-9.9.0"
+    cat >"$directory/knx-9.9.0/knx" <<SCRIPT
+#!/bin/sh
+case "\$1" in
+version) sed 's/"9.0.0"/"9.9.0"/' /tmp/release.json ;;
+config) ;;
+*) $1 ;;
+esac
+SCRIPT
+    chmod +x "$directory/knx-9.9.0/knx"
+    tar -czf "$directory/broken.tar.gz" -C "$directory" knx-9.9.0
+    python3 "$seed/publish.py" "$updates" 9.9.0 "$directory/broken.tar.gz"
+    rm -r "$directory"
+}
+
+# broken_upgrade_ends: a version that does not start leads back to the present one.
+broken_upgrade_ends() {
+    publish_broken 'echo broken >&2; exit 1' && ! installed upgrade && runs "$(cat "$seed/version")" &&
+        phase_is reverted && grep 'it ended 3 times' "$data_dir/upgrade.json" &&
+        test ! -e /usr/local/bin/knx.previous && status_is_ok env KNX_MODE=rootful
+}
+
+# unhealthy_upgrade_ends: a version that is not healthy in time leads back to the present one.
+unhealthy_upgrade_ends() {
+    ! installed upgrade --health-timeout 1 "$updates/9.0.0/knx-9.0.0-linux-amd64.tar.gz" &&
+        runs "$(cat "$seed/version")" && phase_is reverted &&
+        grep 'after 1 seconds' "$data_dir/upgrade.json" && status_is_ok env KNX_MODE=rootful
+}
+
+# interrupt_upgrade ARCHIVE: kill knx upgrade as soon as the new program is in its place.
+interrupt_upgrade() {
+    local process
+    installed upgrade "$1" >/dev/null 2>&1 &
+    process=$!
+    for _ in $(seq 600); do
+        grep -q '"phase": "trial"' "$data_dir/upgrade.json" && [ ! -e /usr/local/bin/knx.next ] && break
+        sleep 0.05
+    done
+    kill -9 "$process"
+    # The service restarts later, for example because the machine was turned off.
+    systemctl reset-failed konex.service
+    systemctl restart --no-block konex.service
+}
+
+# interrupted_upgrades_end: without knx upgrade, the service itself decides.
+interrupted_upgrades_end() {
+    interrupt_upgrade "$updates/9.9.0/knx-9.9.0-linux-amd64.tar.gz" && phase_is reverted &&
+        runs "$(cat "$seed/version")" && status_is_ok env KNX_MODE=rootful &&
+        interrupt_upgrade "$updates/9.0.0/knx-9.0.0-linux-amd64.tar.gz" && phase_is confirmed &&
+        runs 9.0.0 && installed rollback && status_is_ok env KNX_MODE=rootful
+}
+
+# unsigned_files_are_refused: a changed archive or signature never becomes a program.
+unsigned_files_are_refused() {
+    local copy=/tmp/changed name=knx-9.0.0-linux-amd64.tar.gz
+    cp -R "$updates/9.0.0" "$copy" && echo x >>"$copy/$name" &&
+        ! installed upgrade "$copy/$name" && ! installed upgrade --allow-unsigned "$copy/$name" &&
+        (cd "$copy" && sha256sum "$name" >SHA256SUMS) && ! installed upgrade "$copy/$name" &&
+        rm "$copy/SHA256SUMS.minisig" && ! installed upgrade "$copy/$name" &&
+        test ! -e /usr/local/bin/knx.next && rm -r "$copy"
+}
+
+# automatic_upgrade_works: the server installs a version by itself.
+automatic_upgrade_works() {
+    for _ in $(seq 100); do
+        [ "$("$binary" version)" = "knx 9.0.0" ] && break
+        sleep 1
+    done
+    phase_is confirmed && runs 9.0.0 && status_is_ok as_tester
+}
+
+rootless_rollback_works() {
+    as_tester "$binary" rollback && runs "$(cat "$seed/version")" && status_is_ok as_tester
+}
+
 # writer NAME SIZE LIMIT: run a pod that writes megabytes to a volume with a limit.
 writer() {
     admin apply -f - <<MANIFEST
@@ -1505,7 +1623,15 @@ check "system unit rejects an invalid configuration" \
 systemctl stop konex.service
 
 echo "# uninstall as root"
-echo '{"datastore": {"snapshotIntervalMinutes": 1}}' >/etc/konex/config.json
+updates=/srv/updates
+key=$(python3 "$seed/publish.py" "$updates" 9.0.0 "$seed/knx-9.0.0-linux-amd64.tar.gz")
+cat >/etc/konex/config.json <<CONFIG
+{
+  "datastore": {"snapshotIntervalMinutes": 1},
+  "updates": {"source": "$updates", "publicKey": "$key"}
+}
+CONFIG
+binary=/usr/local/bin/knx
 # The checks started the unit more often than its limit allows.
 systemctl reset-failed konex.service
 systemctl start konex.service || journalctl -u konex.service -o cat -n 20
@@ -1519,6 +1645,16 @@ check "a damaged datastore returns to a snapshot" damage_is_repaired
 check "containers continue after damage" same_containers "$running"
 check "certificates are renewed while everything runs" certificates_are_renewed
 check "containers continue with new certificates" same_containers "$running"
+check "changed releases are refused" unsigned_files_are_refused
+check "an upgrade works" upgrade_works
+"$binary" version --json >/tmp/release.json
+check "a rollback works" rollback_works
+check "a new version that does not start is replaced" broken_upgrade_ends
+check "a new version that does not become healthy is replaced" unhealthy_upgrade_ends
+check "interrupted upgrades end" interrupted_upgrades_end
+check "containers continue with other versions" same_containers "$running"
+rm -r "$updates/9.9.0"
+echo 9.0.0 >"$updates/channels/stable"
 check "a pod that uses too much disk space ends" large_pods_end
 check "a full disk ends the pod that filled it" full_disk_is_cleaned
 check "the other containers continue" same_containers "$running"
@@ -1598,9 +1734,18 @@ check "rootless containers continue after a restart" same_containers "$running"
 check "a rootless pod still answers at its host port" host_port_answers
 check "Services of rootless pods continue after a restart" services_continue
 check "volumes of rootless Pods disappear with their claim" volumes_disappear
+as_tester mkdir -p /home/tester/.config/konex
+echo "{\"updates\": {\"source\": \"$updates\", \"publicKey\": \"$key\", \"automatic\": true}}" |
+    as_tester tee /home/tester/.config/konex/config.json >/dev/null
+binary=/home/tester/.local/bin/knx
+running=$(containers)
+as_tester systemctl --user restart konex.service
+check "an automatic upgrade works in rootless mode" automatic_upgrade_works
+check "rootless containers continue with another version" same_containers "$running"
+rm /home/tester/.config/konex/config.json
+check "a rollback works in rootless mode" rootless_rollback_works
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
-as_tester mkdir -p /home/tester/.config/konex
 check "add-ons can be disabled in rootless mode" \
     addons_can_be_disabled /home/tester/.config/konex/config.json \
     as_tester systemctl --user restart konex.service

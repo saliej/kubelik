@@ -2,18 +2,19 @@
 
 These tests boot a clean Debian 13 VM with systemd and check a release archive in it, both as
 root and as a regular user. They run the server as a systemd service and use it through `kubectl`.
-They also run Pods, and reboot the VM once. They take about one minute after the first run, which downloads a 330 MB
+They also run Pods, and reboot the VM once. They take about ten minutes after the first run, which downloads a 330 MB
 image, `kubectl`, a container image, and the package `uidmap`.
 
 ```sh
 scripts/build-release.sh amd64
+tests/vm/build-next.sh    # a version to upgrade to
 tests/vm/run.sh
 ```
 
 - QEMU and `genisoimage` are taken from the host if installed, otherwise from a Docker image
   built from the `Dockerfile` here.
 - KVM is used when `/dev/kvm` is accessible. Without it, emulation is much slower; raise
-  `VM_TIMEOUT` (seconds, default 360).
+  `VM_TIMEOUT` (seconds, default 900).
 - The Debian image is pinned by build and checksum in `run.sh` and stored in `target/vm/`. It is
   never modified.
 - The guest has no internet access, so tests also prove that Konex works offline.

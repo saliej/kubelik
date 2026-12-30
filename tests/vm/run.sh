@@ -3,14 +3,16 @@
 #
 # Usage: tests/vm/run.sh [ARCHIVE]    (default: dist/knx-VERSION-linux-amd64.tar.gz)
 #
+# The tests upgrade it to the archive of version 9.0.0, which build-next.sh creates.
+#
 # Uses QEMU from the host if it is installed, otherwise from a Docker image.
-# VM_TIMEOUT sets the time limit in seconds (default: 360).
+# VM_TIMEOUT sets the time limit in seconds (default: 900).
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$PWD
 work=$root/target/vm
-timeout=${VM_TIMEOUT:-360}
+timeout=${VM_TIMEOUT:-900}
 
 image_build=20261217-2695
 image=debian-13-genericcloud-amd64-$image_build.qcow2
@@ -44,6 +46,12 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
 if [ ! -f "$archive" ]; then
     echo "error: $archive not found; run scripts/build-release.sh amd64 first" >&2
+    exit 2
+fi
+
+next=$work/next/knx-9.0.0-linux-amd64.tar.gz
+if [ ! -f "$next" ]; then
+    echo "error: $next not found; run tests/vm/build-next.sh first" >&2
     exit 2
 fi
 
@@ -82,11 +90,12 @@ trap 'rm -rf "$run"' EXIT
 seed=$run/seed
 mkdir "$seed"
 cp "$archive" "$seed/knx.tar.gz"
+cp "$next" "$seed/"
 cp "$work/images/$kubectl" "$seed/kubectl"
 mkdir "$seed/images"
 cp "${archives[@]}" "$seed/images/"
 cp "$work/images/$uidmap" "$work/images/$libsubid" "$seed/"
-cp tests/vm/guest.sh tests/vm/registry.py "$seed/"
+cp tests/vm/guest.sh tests/vm/registry.py tests/vm/publish.py "$seed/"
 echo "$version" >"$seed/version"
 printf 'instance-id: konex-test\nlocal-hostname: konex-test\n' >"$seed/meta-data"
 cat >"$seed/user-data" <<'USERDATA'
