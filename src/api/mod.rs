@@ -28,6 +28,7 @@ mod node;
 mod page;
 mod patch;
 pub(crate) mod pod;
+mod pod_security;
 mod policies;
 mod priority;
 mod quota;

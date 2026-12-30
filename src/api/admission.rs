@@ -518,7 +518,8 @@ impl Registry {
 
     pub(super) fn has_validating(&self, request: &Attributes) -> bool {
         let hooks = self.hooks();
-        self.has_any(request, &hooks.validating)
+        self.has_pod_security(request)
+            || self.has_any(request, &hooks.validating)
             || self.has_policy(&hooks.validating_policies, request)
     }
 
@@ -649,13 +650,14 @@ impl Registry {
         self.present_one(&self.rules(to)?, object)
     }
 
-    /// Ask policies and then webhooks whether they allow a request.
+    /// Ask Pod Security, policies, and then webhooks whether they allow a request.
     pub(super) fn validate_with_hooks(
         &self,
         request: &Attributes,
         object: Option<&Value>,
         warnings: &mut Vec<String>,
     ) -> Result<(), ApiError> {
+        self.secure_pods(request, object, warnings)?;
         let hooks = self.hooks();
         self.enforce(&hooks.validating_policies, request, object, warnings)?;
         if request.is_exempt() {
