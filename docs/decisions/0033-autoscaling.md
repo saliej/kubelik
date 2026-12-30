@@ -10,8 +10,10 @@ the objects have to be accepted even if a single machine rarely needs them.
 
 ## Decision
 
-- **Only `autoscaling/v2` is served.** Every group in kubelik has exactly one version. The subresource
-  `scale` keeps its type `autoscaling/v1`, as upstream.
+- **Objects are stored in `autoscaling/v2`, and served in `autoscaling/v1` as well.** The older version
+  only has a target for the usage of CPU. As upstream, it keeps the other metrics, the behavior, and the
+  conditions in annotations, so that clients of either version lose nothing. It is the only type of the
+  server with two versions. The subresource `scale` keeps its type `autoscaling/v1`, as upstream.
 - **A controller evaluates each HPA every 15 seconds,** as often as there are new measurements
   (ADR 0032), and immediately after a change of its `spec`. It uses the calculation of upstream: the
   tolerance of 10 percent, Pods that are not ready or not measured, and limits for each direction.
@@ -29,7 +31,11 @@ the objects have to be accepted even if a single machine rarely needs them.
 ## Consequences
 
 - `kubectl autoscale` and charts with an HPA work without another program.
-- Manifests with `autoscaling/v1` are refused, because the server does not know the type.
+- Manifests with `autoscaling/v1` still work. Managed fields are recorded in the version of each
+  request, and are not converted. A server-side apply in one version therefore has no conflicts with
+  owners in the other version, and does not take their fields away. An apply replaces the
+  configuration of the same manager in the other version, so a manifest can move to `autoscaling/v2`.
+  The first apply in the new version does not remove what the manager applied only in the old one.
 - `minReplicas: 0` is refused, because it needs metrics from outside of the Pods.
 - The status changes with each new value, which writes to the datastore up to four times per minute for
   each HPA.
@@ -37,5 +43,5 @@ the objects have to be accepted even if a single machine rarely needs them.
 ## Alternatives considered
 
 - **Accepting HPAs without acting on them.** Would look as if they worked.
-- **`autoscaling/v1` as well.** Needs conversion between versions for one type that has been outdated
-  for years.
+- **Only `autoscaling/v2`.** Simpler, but older manifests and three tests of discovery need
+  `autoscaling/v1`.

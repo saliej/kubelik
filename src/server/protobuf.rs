@@ -128,7 +128,9 @@ fn message_name(api_version: &str, kind: &str) -> Result<String, String> {
         return Ok("meta.DeleteOptions".to_owned());
     }
     let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
-    let is_known = version == Resource::version_of(group);
+    let is_known = version == Resource::version_of(group)
+        || Resource::in_group(group)
+            .any(|resource| resource.version() == version && resource.kind == kind);
     let name = match (api_version, kind) {
         // The only type of the older version that is still in use.
         ("autoscaling/v1", "Scale") => "autoscaling.Scale".to_owned(),
@@ -430,7 +432,7 @@ mod tests {
         assert_eq!(decode(&hpa).expect("autoscaler")["spec"]["maxReplicas"], 5);
         let scale = body("autoscaling/v1", "Scale", &bytes(2, number(1, 5)));
         assert_eq!(decode(&scale).expect("scale")["spec"]["replicas"], 5);
-        assert!(decode(&body("autoscaling/v1", "HorizontalPodAutoscaler", &[])).is_err());
+        assert!(decode(&body("autoscaling/v2beta2", "HorizontalPodAutoscaler", &[])).is_err());
 
         let good = body("v1", "Pod", &bytes(1, bytes(1, "web")));
         assert!(decode(&good).is_ok());

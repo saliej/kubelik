@@ -10,7 +10,7 @@ use super::document::{at, is_deleting, items, name, now_timestamp, object_mut, s
 use super::error::Cause;
 use super::json_path::JsonPath;
 use super::registration;
-use super::resource::{NEW_EVENTS, RESOURCES, REVIEWS, Resource, USAGE_GROUP};
+use super::resource::{NEW_EVENTS, OTHER_VERSIONS, RESOURCES, REVIEWS, Resource, USAGE_GROUP};
 use super::structural::{self, Kind, Schema};
 use super::validation::{is_dns_label, is_dns_subdomain};
 
@@ -424,7 +424,13 @@ impl Types {
     pub(super) fn local_versions(&self, group: &str) -> Vec<&'static str> {
         // The core group is not found by its empty name.
         if Resource::groups().contains(&group) {
-            return vec![Resource::version_of(group)];
+            let others = OTHER_VERSIONS.iter().filter(|other| other.group == group);
+            let mut versions: Vec<_> = [Resource::version_of(group)]
+                .into_iter()
+                .chain(others.map(|other| other.version()))
+                .collect();
+            versions.sort_by_key(|version| std::cmp::Reverse(priority(version)));
+            return versions;
         }
         let versions = self
             .custom

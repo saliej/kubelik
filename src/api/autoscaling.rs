@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 
+use super::autoscaling_v1;
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
 use super::validation::{at_least_one, one_of, quantity};
@@ -20,6 +21,8 @@ const SOURCES: [(&str, &str); 5] = [
 ];
 
 pub(super) fn set_defaults(autoscaler: &mut Value) {
+    // Only the older version reads them.
+    autoscaling_v1::take_round_trip(autoscaler);
     let Some(spec) = autoscaler.get_mut("spec").filter(|spec| spec.is_object()) else {
         return;
     };

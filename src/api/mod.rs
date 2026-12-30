@@ -5,6 +5,7 @@
 mod admission;
 pub(crate) mod aggregation;
 mod autoscaling;
+mod autoscaling_v1;
 mod batch;
 pub(crate) mod certificates;
 mod conditions;
@@ -1963,7 +1964,7 @@ fn check_fields(
     validation: FieldValidation,
     duplicates: &[String],
 ) -> Result<Vec<String>, ApiError> {
-    let version = Resource::version_of(resource.group);
+    let version = resource.version();
     let decode = |document: &Value| {
         (resource.decode)(document).map_err(|error| {
             ApiError::bad_request(format!(
@@ -2038,6 +2039,19 @@ fn report_fields(
 /// Build the new object from the parts that the request may change.
 fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value {
     let resource = rules.resource;
+    // Annotations of older versions hold parts of both the spec and the status, so the parts are
+    // only separate in the stored version.
+    if let Some(conversion) = resource.conversion {
+        let stored = Rules {
+            resource: conversion.stored,
+            definition: None,
+        };
+        let (old, changed) = (
+            (conversion.to_stored)(old.clone()),
+            (conversion.to_stored)(changed),
+        );
+        return (conversion.from_stored)(combine(&stored, part, &old, changed));
+    }
     if resource.is(&CERTIFICATE_SIGNING_REQUESTS) && matches!(part, Part::Status | Part::Approval) {
         let mut new = old.clone();
         new["status"] = certificates::combine_status(old, &changed, part == Part::Approval);
@@ -2072,6 +2086,9 @@ fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value 
                 Value::Null => remove_metadata(&mut new, key),
                 value => set_metadata(&mut new, key, value.clone()),
             }
+        }
+        if resource.is(&HORIZONTAL_POD_AUTOSCALERS) {
+            autoscaling_v1::take_round_trip(&mut new);
         }
         return new;
     }

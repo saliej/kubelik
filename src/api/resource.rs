@@ -9,6 +9,7 @@ use k8s_openapi::api::admissionregistration::v1::{
 use k8s_openapi::api::apps::v1::{
     ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet,
 };
+use k8s_openapi::api::autoscaling::v1::HorizontalPodAutoscaler as HorizontalPodAutoscalerV1;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::certificates::v1::{
@@ -45,9 +46,9 @@ use serde_json::{Value, json};
 use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
-    aggregation, autoscaling, batch, certificates, configuration, devices, disruption, event,
-    flow_control, helm, lease, limits, migration, namespace, networking, node, pod,
-    pod_certificates, policies, priority, quota, rbac, registration, runtime_class, service,
+    aggregation, autoscaling, autoscaling_v1, batch, certificates, configuration, devices,
+    disruption, event, flow_control, helm, lease, limits, migration, namespace, networking, node,
+    pod, pod_certificates, policies, priority, quota, rbac, registration, runtime_class, service,
     storage, workload,
 };
 
@@ -82,6 +83,18 @@ pub struct Resource {
     pub(super) has_generation: bool,
     /// Only for types that users define.
     pub(super) custom: Option<Custom>,
+    /// Only for versions of types of the server whose objects are stored in another version.
+    pub(super) conversion: Option<&'static Conversion>,
+}
+
+/// How objects of a type of the server are stored in another version.
+#[derive(Debug)]
+pub(super) struct Conversion {
+    pub stored: &'static Resource,
+    pub version: &'static str,
+    /// Brings an object of this version, as it is checked, into the stored version.
+    pub to_stored: fn(Value) -> Value,
+    pub from_stored: fn(Value) -> Value,
 }
 
 /// Values for everything that a type does not define itself.
@@ -103,6 +116,7 @@ const BASE: Resource = Resource {
     selectable_fields: &[],
     has_generation: false,
     custom: None,
+    conversion: None,
 };
 
 pub static NAMESPACES: Resource = Resource {
@@ -615,6 +629,33 @@ pub static HORIZONTAL_POD_AUTOSCALERS: Resource = Resource {
     has_generation: true,
     ..BASE
 };
+
+/// The older version of autoscalers, which clients still use.
+pub static HORIZONTAL_POD_AUTOSCALERS_V1: Resource = Resource {
+    decode: decode::<HorizontalPodAutoscalerV1>,
+    set_defaults: autoscaling_v1::set_defaults,
+    validate: autoscaling_v1::validate,
+    conversion: Some(&HORIZONTAL_POD_AUTOSCALERS_V1_CONVERSION),
+    group: autoscaling::GROUP,
+    kind: "HorizontalPodAutoscaler",
+    plural: "horizontalpodautoscalers",
+    singular: "horizontalpodautoscaler",
+    short_names: &["hpa"],
+    categories: &["all"],
+    has_generation: true,
+    ..BASE
+};
+
+static HORIZONTAL_POD_AUTOSCALERS_V1_CONVERSION: Conversion = Conversion {
+    stored: &HORIZONTAL_POD_AUTOSCALERS,
+    version: autoscaling_v1::VERSION,
+    to_stored: autoscaling_v1::to_stored,
+    from_stored: autoscaling_v1::from_stored,
+};
+
+/// Versions of types of the server besides the one in which objects are stored. They are not in
+/// [`RESOURCES`].
+pub(super) static OTHER_VERSIONS: [&Resource; 1] = [&HORIZONTAL_POD_AUTOSCALERS_V1];
 
 pub static HELM_CHARTS: Resource = Resource {
     group: helm::GROUP,
@@ -1175,6 +1216,7 @@ impl Resource {
         RESOURCES
             .into_iter()
             .chain([&NEW_EVENTS])
+            .chain(OTHER_VERSIONS)
             .filter(move |resource| resource.group == group)
     }
 
@@ -1197,10 +1239,32 @@ impl Resource {
 
     /// The version of the type.
     pub fn version(&self) -> &'static str {
-        match &self.custom {
-            Some(custom) => custom.version,
-            None => Self::version_of(self.group),
+        match (&self.custom, self.conversion) {
+            (Some(custom), _) => custom.version,
+            (None, Some(conversion)) => conversion.version,
+            (None, None) => Self::version_of(self.group),
         }
+    }
+
+    /// Whether this version of a type of the server is not the stored one.
+    pub fn is_converted(&self) -> bool {
+        self.conversion.is_some()
+    }
+
+    /// Whether the server has this type in more than one version.
+    pub(super) fn is_versioned(&self) -> bool {
+        self.custom.is_none() && OTHER_VERSIONS.iter().any(|other| other.is(self))
+    }
+
+    /// The versions of a type of the server, the stored one first.
+    pub(super) fn versions(&'static self) -> Vec<&'static Resource> {
+        let stored = self.conversion.map_or(self, |conversion| conversion.stored);
+        let others = OTHER_VERSIONS.into_iter().filter(|other| {
+            other
+                .conversion
+                .is_some_and(|conversion| std::ptr::eq(conversion.stored, stored))
+        });
+        [stored].into_iter().chain(others).collect()
     }
 
     /// The version of a group of the server. All of them have exactly one.
@@ -1223,10 +1287,10 @@ impl Resource {
     }
 
     pub fn api_version(&self) -> String {
-        match &self.custom {
-            Some(custom) => format!("{}/{}", self.group, custom.version),
-            None => Self::group_version(self.group),
+        if self.custom.is_none() && self.conversion.is_none() {
+            return Self::group_version(self.group);
         }
+        format!("{}/{}", self.group, self.version())
     }
 
     pub fn list_kind(&self) -> String {

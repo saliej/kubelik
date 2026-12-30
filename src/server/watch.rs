@@ -97,7 +97,7 @@ fn present(
     stored: &'static Resource,
     events: &mut [Event],
 ) -> Result<(), ApiError> {
-    if !stored.is_custom() {
+    if !stored.is_custom() && !stored.is_converted() {
         return Ok(());
     }
     let mut objects = Vec::new();

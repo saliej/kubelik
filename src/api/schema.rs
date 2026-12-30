@@ -174,8 +174,9 @@ mod tests {
 
     #[test]
     fn all_resources_have_a_schema() {
-        for resource in super::super::RESOURCES {
-            let version = super::super::Resource::version_of(resource.group);
+        let others = super::super::resource::OTHER_VERSIONS.into_iter();
+        for resource in super::super::RESOURCES.into_iter().chain(others) {
+            let version = resource.version();
             let name = message_name(resource.group, version, resource.kind);
             assert!(fields(&name).is_some(), "{name}");
         }

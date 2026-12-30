@@ -117,9 +117,24 @@ fn read(resource: &Resource, object: &Value) -> Result<Vec<Entry>, String> {
     Ok(result)
 }
 
+/// Entries for another version of a type of the server. They are kept as they are, because their
+/// fields have other names.
+fn others(resource: &Resource, object: &Value) -> Vec<Value> {
+    if !resource.is_versioned() {
+        return Vec::new();
+    }
+    let api_version = resource.api_version();
+    let entries = at(object, &["metadata", "managedFields"]).as_array();
+    let entries = entries.into_iter().flatten().filter(|entry| {
+        let version = text(entry, &["apiVersion"]);
+        version != api_version && version.split('/').next() == Some(resource.group)
+    });
+    entries.cloned().collect()
+}
+
 /// Null if nobody owns anything.
-fn write(resource: &Resource, mut entries: Vec<Entry>) -> Value {
-    if entries.is_empty() {
+fn write(resource: &Resource, mut entries: Vec<Entry>, others: Vec<Value>) -> Value {
+    if entries.is_empty() && others.is_empty() {
         return Value::Null;
     }
     entries.sort_by(|a, b| {
@@ -151,7 +166,20 @@ fn write(resource: &Resource, mut entries: Vec<Entry>) -> Value {
         }
         result
     });
-    entries.collect()
+    let mut entries: Vec<Value> = entries.collect();
+    if !others.is_empty() {
+        entries.extend(others);
+        entries.sort_by_cached_key(|entry| {
+            let get = |key| text(entry, &[key]).to_owned();
+            (
+                get("operation") != "Apply",
+                get("time"),
+                get("manager"),
+                get("subresource"),
+            )
+        });
+    }
+    entries.into()
 }
 
 pub(super) fn subresource(part: Part) -> &'static str {
@@ -171,8 +199,7 @@ impl<'a> Writer<'a> {
         if let Some(schema) = self.schema {
             return Some(Shape::Custom(schema, true));
         }
-        let group = self.resource.group;
-        let version = Resource::version_of(group);
+        let (group, version) = (self.resource.group, self.resource.version());
         Shape::root(&schema::message_name(group, version, self.resource.kind))
     }
 
@@ -236,7 +263,9 @@ impl<'a> Writer<'a> {
             return Value::Null;
         }
         let entries = self.track(&json!({}), new, Vec::new());
-        entries.map_or(Value::Null, |entries| write(self.resource, entries))
+        entries.map_or(Value::Null, |entries| {
+            write(self.resource, entries, Vec::new())
+        })
     }
 
     /// Get the fields and their owners after an object changed. `requested` is what the new object
@@ -260,12 +289,13 @@ impl<'a> Writer<'a> {
         if entries.is_empty() {
             entries = read(self.resource, old).unwrap_or_default();
         }
+        let others = others(self.resource, old);
         // Nobody asked for it since the object exists.
-        if entries.is_empty() {
+        if entries.is_empty() && others.is_empty() {
             return Value::Null;
         }
         let entries = self.track(old, new, entries);
-        entries.map_or(present, |entries| write(self.resource, entries))
+        entries.map_or(present, |entries| write(self.resource, entries, others))
     }
 
     /// Move the fields that changed to this writer.
@@ -319,8 +349,18 @@ impl<'a> Writer<'a> {
         remove_metadata(&mut live, "managedFields");
 
         let mut entries = read(self.resource, old).unwrap_or_default();
+        let mut others = others(self.resource, old);
+        let has_others = !others.is_empty();
+        // A configuration in another version replaces the one of the same manager.
+        others.retain(|entry| {
+            let get = |key| text(entry, &[key]);
+            !(get("operation") == "Apply"
+                && get("manager") == self.manager
+                && get("subresource") == subresource(self.part))
+        });
         let is_new = text(old, &["metadata", "uid"]).is_empty();
-        if entries.is_empty() && !is_new {
+        // Owners in the other version are known, but their fields have other names.
+        if entries.is_empty() && !has_others && !is_new {
             let before = Writer {
                 manager: BEFORE,
                 ..*self
@@ -402,7 +442,7 @@ impl<'a> Writer<'a> {
                 annotations.remove(LAST_APPLIED);
             }
         }
-        let managed = write(self.resource, entries);
+        let managed = write(self.resource, entries, others);
         if !managed.is_null() {
             new["metadata"]["managedFields"] = managed;
         }

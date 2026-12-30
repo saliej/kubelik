@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::autoscaling::describe_metrics;
+use super::autoscaling_v1;
 use super::configuration::count;
 use super::custom::Column;
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
@@ -440,7 +441,7 @@ pub fn table(
                     json!([
                         name(object),
                         format!("{}/{}", target("kind"), target("name")),
-                        describe_metrics(object),
+                        describe_metrics(&autoscaling_v1::as_stored(object)),
                         spec["minReplicas"].to_string(),
                         spec["maxReplicas"],
                         at(object, &["status", "currentReplicas"])

@@ -33,7 +33,10 @@ impl Registry {
         objects: Vec<Value>,
     ) -> Result<Vec<Value>, ApiError> {
         let Some(definition) = &rules.definition else {
-            return Ok(objects);
+            let Some(conversion) = rules.resource.conversion else {
+                return Ok(objects);
+            };
+            return Ok(objects.into_iter().map(conversion.from_stored).collect());
         };
         let objects = self.convert_all(definition, rules.resource, objects)?;
         let objects = objects.into_iter();
@@ -57,7 +60,10 @@ impl Registry {
     /// Bring an object into the version in which objects are stored.
     pub(super) fn to_stored(&self, rules: &Rules, object: Value) -> Result<Value, ApiError> {
         let Some(definition) = &rules.definition else {
-            return Ok(object);
+            return Ok(match rules.resource.conversion {
+                Some(conversion) => (conversion.to_stored)(object),
+                None => object,
+            });
         };
         let mut objects = self.convert_all(definition, definition.stored(), vec![object])?;
         Ok(objects.pop().unwrap_or_default())

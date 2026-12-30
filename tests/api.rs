@@ -3414,3 +3414,205 @@ fn helm_charts_are_checked() {
         422
     );
 }
+
+#[test]
+fn autoscalers_keep_their_metrics_in_the_older_version() {
+    let fixture = Fixture::new();
+    let types = fixture.registry.types();
+    let found = types.find("autoscaling", "v1", "horizontalpodautoscalers");
+    let older = Scope {
+        resource: found.expect("autoscaling/v1"),
+        namespace: Some("default".to_owned()),
+    };
+    let newer = scope("horizontalpodautoscalers", Some("default"));
+    let target = json!({"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"});
+    let autoscaler = json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "web"},
+        "spec": {"scaleTargetRef": target, "maxReplicas": 0},
+    });
+    let error = fixture.try_create(&older, autoscaler.clone());
+    assert_eq!(
+        fields(&error.expect_err("no replicas")),
+        ["spec.maxReplicas"]
+    );
+
+    let mut autoscaler = autoscaler;
+    autoscaler["spec"]["maxReplicas"] = 4.into();
+    autoscaler["spec"]["targetCPUUtilizationPercentage"] = 50.into();
+    let created = fixture.create(&older, autoscaler);
+    assert_eq!(created["apiVersion"], "autoscaling/v1");
+    assert_eq!(created["spec"]["minReplicas"], 1);
+    assert_eq!(created["spec"]["targetCPUUtilizationPercentage"], 50);
+    let stored = fixture.registry.get(&newer, "web").expect("get");
+    let cpu = &stored["spec"]["metrics"][0]["resource"];
+    assert_eq!(cpu["target"]["averageUtilization"], 50);
+
+    let pods = json!({
+        "type": "Pods",
+        "pods": {
+            "metric": {"name": "requests"},
+            "target": {"type": "AverageValue", "averageValue": "10"},
+        },
+    });
+    let metrics = json!([stored["spec"]["metrics"][0], pods]);
+    let patch = json!({"spec": {"metrics": metrics}});
+    fixture.merge(&newer, "web", &patch).expect("add a metric");
+    let mut shown = fixture.registry.get(&older, "web").expect("get");
+    let annotation = &shown["metadata"]["annotations"]["autoscaling.alpha.kubernetes.io/metrics"];
+    assert!(
+        annotation.as_str().expect("metrics").contains("requests"),
+        "{shown}"
+    );
+
+    // Clients of the older version send the annotations back, and lose nothing.
+    shown["spec"]["maxReplicas"] = 6.into();
+    let updated = fixture.update(&older, Part::Main, &shown).expect("update");
+    assert_eq!(updated["metadata"]["generation"], 3);
+    let stored = fixture.registry.get(&newer, "web").expect("get");
+    assert_eq!(stored["spec"]["maxReplicas"], 6);
+    assert_eq!(stored["spec"]["metrics"].as_array().map(Vec::len), Some(2));
+    assert!(stored["metadata"]["annotations"].is_null(), "{stored}");
+    assert_eq!(fixture.names(&older, "", ""), ["web"]);
+    // Owners in both versions stay.
+    let managed = stored["metadata"]["managedFields"]
+        .as_array()
+        .expect("managed");
+    let mut versions: Vec<_> = managed.iter().map(|entry| &entry["apiVersion"]).collect();
+    versions.sort_by_key(|version| version.as_str());
+    versions.dedup();
+    assert_eq!(
+        versions,
+        ["autoscaling/v1", "autoscaling/v2"],
+        "{managed:?}"
+    );
+}
+
+#[test]
+fn each_part_of_an_older_autoscaler_stays_with_its_subresource() {
+    let fixture = Fixture::new();
+    let types = fixture.registry.types();
+    let older = Scope {
+        resource: types
+            .find("autoscaling", "v1", "horizontalpodautoscalers")
+            .expect("autoscaling/v1"),
+        namespace: Some("default".to_owned()),
+    };
+    let newer = scope("horizontalpodautoscalers", Some("default"));
+    let pods = json!({
+        "type": "Pods",
+        "pods": {
+            "metric": {"name": "requests"},
+            "target": {"type": "AverageValue", "averageValue": "10"},
+        },
+    });
+    let condition = json!({"type": "AbleToScale", "status": "True", "reason": "Ready"});
+    let created = fixture.create(
+        &newer,
+        json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {
+                "name": "web",
+                // Only conversions write these.
+                "annotations": {"autoscaling.alpha.kubernetes.io/conditions": "[]"},
+            },
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+                "maxReplicas": 4,
+                "metrics": [pods],
+            },
+        }),
+    );
+    assert!(created["metadata"]["annotations"].is_null(), "{created}");
+    let mut status = created.clone();
+    status["status"] =
+        json!({"currentReplicas": 1, "desiredReplicas": 1, "conditions": [condition]});
+    fixture
+        .update(&newer, Part::Status, &status)
+        .expect("status");
+    let stored = fixture.registry.get(&newer, "web").expect("get");
+    assert_eq!(
+        stored["status"]["conditions"],
+        json!([condition]),
+        "{stored}"
+    );
+
+    // A status without the annotations of the spec.
+    let mut shown = fixture.registry.get(&older, "web").expect("get");
+    let mut only_status = shown.clone();
+    only_status["metadata"]["annotations"] = json!({});
+    only_status["status"]["desiredReplicas"] = 2.into();
+    fixture
+        .update(&older, Part::Status, &only_status)
+        .expect("status");
+    let stored = fixture.registry.get(&newer, "web").expect("get");
+    assert_eq!(stored["spec"]["metrics"], json!([pods]));
+    assert_eq!(stored["status"]["desiredReplicas"], 2);
+    // The status is what the request says, as upstream.
+    assert!(stored["status"]["conditions"].is_null(), "{stored}");
+    let mut status = stored;
+    status["status"]["conditions"] = json!([condition]);
+    fixture
+        .update(&newer, Part::Status, &status)
+        .expect("status");
+    let stored = fixture.registry.get(&newer, "web").expect("get");
+
+    // A replacement without the annotations of the status.
+    shown["metadata"]["annotations"] = json!({
+        "autoscaling.alpha.kubernetes.io/metrics": "[]",
+        "autoscaling.alpha.kubernetes.io/conditions": "[]",
+    });
+    shown["metadata"]["resourceVersion"] = stored["metadata"]["resourceVersion"].clone();
+    shown["spec"]["maxReplicas"] = 5.into();
+    fixture.update(&older, Part::Main, &shown).expect("update");
+    let stored = fixture.registry.get(&newer, "web").expect("get");
+    assert_eq!(stored["status"]["conditions"], json!([condition]));
+    assert_eq!(stored["spec"]["maxReplicas"], 5);
+    assert_eq!(stored["spec"]["metrics"][0]["resource"]["name"], "cpu");
+}
+
+#[test]
+fn an_apply_can_move_to_the_newer_version_of_autoscalers() {
+    let fixture = Fixture::new();
+    let types = fixture.registry.types();
+    let older = Scope {
+        resource: types
+            .find("autoscaling", "v1", "horizontalpodautoscalers")
+            .expect("autoscaling/v1"),
+        namespace: Some("default".to_owned()),
+    };
+    let newer = scope("horizontalpodautoscalers", Some("default"));
+    let registry = fixture.registry.for_manager("kubectl");
+    let apply = |scope: &Scope, document: &Value| {
+        let (kind, validation) = (PatchType::Apply { force: false }, FieldValidation::Strict);
+        let result = registry.patch(scope, "web", Part::Main, kind, document, validation);
+        result.map(|written| written.object)
+    };
+    let target = json!({"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"});
+    let first = json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "web"},
+        "spec": {"scaleTargetRef": target, "maxReplicas": 3},
+    });
+    apply(&older, &first).expect("apply");
+    let second = json!({
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "web"},
+        "spec": {"scaleTargetRef": target, "maxReplicas": 6},
+    });
+    let applied = apply(&newer, &second).expect("apply in the newer version");
+    assert_eq!(applied["spec"]["maxReplicas"], 6);
+    let managed = applied["metadata"]["managedFields"]
+        .as_array()
+        .expect("managed");
+    let applies: Vec<_> = managed
+        .iter()
+        .filter(|entry| entry["operation"] == "Apply")
+        .map(|entry| &entry["apiVersion"])
+        .collect();
+    assert_eq!(applies, ["autoscaling/v2"], "{managed:?}");
+}

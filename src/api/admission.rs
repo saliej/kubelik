@@ -305,11 +305,14 @@ impl Attributes<'_> {
         if rules.iter().any(|rule| self.matches(rule, own)) {
             return Some(own);
         }
-        if is_exact || !own.is_custom() {
+        if is_exact {
             return None;
         }
         let types = registry.types();
-        let versions = types.definition(own)?.served();
+        let versions = match own.is_custom() {
+            true => types.definition(own)?.served(),
+            false => own.versions(),
+        };
         rules.iter().find_map(|rule| {
             let found = versions.iter().find(|other| self.matches(rule, other));
             found.copied()
@@ -708,7 +711,7 @@ impl Registry {
         Ok(is_changed)
     }
 
-    /// Bring an object of a custom type into another version.
+    /// Bring an object into another version of its type.
     pub(super) fn convert(
         &self,
         from: &'static Resource,
@@ -717,6 +720,10 @@ impl Registry {
     ) -> Result<Value, ApiError> {
         if std::ptr::eq(from, to) {
             return Ok(object);
+        }
+        // Types of the server have one version in which they are stored.
+        if let Some(conversion) = from.conversion {
+            return Ok((conversion.to_stored)(object));
         }
         self.present_one(&self.rules(to)?, object)
     }
