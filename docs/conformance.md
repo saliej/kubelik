@@ -17,7 +17,7 @@ failures are listed below.
 | Network (`sig-network`) | 2026-12-30 | 46 of 47 |
 | NetworkPolicy (`sig-network`, not part of conformance) | 2026-12-30 | 51 of 51 |
 
-The table does not include tests that must run alone or need long (`Serial`, `Disruptive`, `Slow`). Of these, 33 of 35
+The table does not include tests that must run alone or need long (`Serial`, `Disruptive`, `Slow`). Of these, 34 of 35
 passed on 2026-12-30, see below.
 
 ## Known gaps

@@ -1454,13 +1454,16 @@ unhealthy_upgrade_ends() {
 # interrupt_upgrade ARCHIVE: kill knx upgrade as soon as the new program is in its place.
 interrupt_upgrade() {
     local process is_started=0
-    installed upgrade "$1" >/tmp/upgrade.log 2>&1 &
+    # Not with the function "installed": then the process would be a shell, and the program would survive it.
+    /usr/local/bin/knx upgrade "$1" --mode rootful --config /etc/konex/config.json \
+        >/tmp/upgrade.log 2>&1 &
     process=$!
     for _ in $(seq 1200); do
         grep -q '"phase": "trial"' "$data_dir/upgrade.json" && [ ! -e /usr/local/bin/knx.next ] &&
             is_started=1 && break
         sleep 0.05
     done
+    [ "$(readlink "/proc/$process/exe")" != "$(readlink -f "$BASH")" ] || return 1
     kill -9 "$process"
     # Otherwise the state is from an earlier upgrade.
     [ "$is_started" = 1 ] || { cat /tmp/upgrade.log; return 1; }

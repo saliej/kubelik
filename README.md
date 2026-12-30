@@ -7,7 +7,7 @@ Helm charts. It is written in Rust.
 - **No root needed.** Everything also runs as a regular user.
 - **Works with your tools.** `kubectl`, Helm, operators, and most of the
   [conformance tests](docs/conformance.md) of Kubernetes 1.37 work.
-- **Small.** About 80 MB of memory without Pods, and ready within seconds, also without internet access.
+- **Small.** About 90 MB of memory without Pods, and ready within seconds, also without internet access.
 - **Takes care of itself.** It makes verified snapshots, repairs its database, renews certificates, keeps the disk
   from filling up, and returns to the previous version if an upgrade does not work.
 - **Leaves nothing behind.** The uninstaller checks this.
