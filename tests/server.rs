@@ -1850,6 +1850,9 @@ fn a_broken_version_is_replaced_by_the_previous_one() {
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("9.0.0 is installed"), "{output}");
     assert!(fs::read(bin.join("knx")).expect("read").starts_with(b"#!"));
+    let (code, _, error) = installed(&setup, "knx.previous", &upgrade);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("this is the previous version"), "{error}");
     // The service runs this before each start.
     for _ in 0..3 {
         let (code, output, error) = installed(&setup, "knx.previous", &["guard"]);

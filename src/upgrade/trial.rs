@@ -11,7 +11,8 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use super::{
-    Phase, STATE, Upgrade, configuration, latest, lock, next, parts, previous, public_key,
+    Phase, STATE, Upgrade, configuration, keep_last_state, latest, lock, next, parts, previous,
+    public_key,
 };
 use crate::VERSION;
 use crate::addons::State;
@@ -35,6 +36,24 @@ const UNIT: &str = "konex-upgrade";
 pub(crate) struct Trial {
     data_dir: PathBuf,
     state: Upgrade,
+}
+
+/// Save the state of the previous server before this version changes it for the first time. The
+/// service already did this if it runs the previous program before each start.
+pub(crate) fn save_state(data_dir: &Path) {
+    let Ok(Some(mut state)) = Upgrade::read(data_dir) else {
+        return;
+    };
+    if state.phase != Phase::Trial || state.to.version != VERSION || state.has_last_state {
+        return;
+    }
+    // Another server can still run.
+    let Ok(_lock) = datastore::lock(&data_dir.join("konex.db")) else {
+        return;
+    };
+    if let Err(error) = keep_last_state(data_dir, &mut state) {
+        warn!("cannot save the state before the upgrade again: {error}");
+    }
 }
 
 impl Trial {
@@ -64,6 +83,14 @@ impl Trial {
                 let mut state = state;
                 state.phase = Phase::Reverted;
                 state.write(data_dir)
+            }
+            Phase::Reverting if is_new && previous(&state.program).exists() => {
+                error!(
+                    "Konex {VERSION} did not work, but {} cannot return; run knx rollback to try \
+                     it again, and see its message",
+                    state.from.version
+                );
+                Ok(())
             }
             Phase::Confirmed if is_new => Ok(()),
             Phase::Reverted if is_old => Ok(()),
@@ -126,29 +153,28 @@ impl Trial {
     }
 }
 
-/// Forget an upgrade that ended before the new program was in its place.
-fn abandon(data_dir: &Path, mut state: Upgrade) -> Result<(), super::UpgradeError> {
+/// Forget an upgrade that ended before the new program was in its place. It can be tried again.
+fn abandon(data_dir: &Path, state: Upgrade) -> Result<(), super::UpgradeError> {
     // Unless it is still running, and this server ended for another reason.
     let Ok(_lock) = lock(data_dir) else {
         return Ok(());
     };
     warn!("the upgrade to {} was interrupted", state.to.version);
     datastore::remove_if_exists(&previous(&state.program))?;
-    state.phase = Phase::Reverted;
-    state.problem = Some("it was interrupted".to_owned());
-    state.write(data_dir)?;
-    Ok(datastore::remove_if_exists(&next(&state.program))?)
+    datastore::remove_if_exists(&next(&state.program))?;
+    Ok(datastore::remove_if_exists(&data_dir.join(STATE))?)
 }
 
 /// Describe the parts that should work but do not. The new version can have fewer parts.
 fn problems(status: &Value, required: &[String]) -> Vec<String> {
-    let working = parts(status);
+    let working = parts(status, "ok");
     items(&status["components"])
         .iter()
         .chain(items(&status["addons"]))
         .filter(|part| {
             let name = text(part, &["name"]);
-            required.iter().any(|required| required == name)
+            name != UPDATES
+                && required.iter().any(|required| required == name)
                 && !working.iter().any(|working| working == name)
         })
         .map(|part| {
@@ -190,6 +216,10 @@ pub(crate) fn describe(data_dir: &Path, updates: &Updates, has_source: bool) -> 
         match state.phase {
             Phase::Trial if to == VERSION => {
                 Some((State::Starting, format!("on trial after {from}")))
+            }
+            Phase::Reverting if to == VERSION => {
+                let problem = state.problem();
+                Some((State::Failed, format!("cannot return to {from}: {problem}")))
             }
             Phase::Reverted => {
                 let problem = state.problem();
@@ -288,11 +318,21 @@ async fn install(config: &ResolvedConfig, version: &str) {
             command.arg(format!("--setenv={name}={value}"));
         }
     }
+    let settings = &config.effective.updates;
+    let options = [
+        ("--update-source", &settings.source),
+        ("--update-public-key", &settings.public_key),
+    ];
+    let options = options.into_iter().filter_map(|(name, value)| {
+        let value = value.as_ref()?;
+        Some(format!("{name}={value}"))
+    });
     let output = command
         .arg("--")
         .arg(program)
         .arg("upgrade")
         .args(configuration(config))
+        .args(options)
         .stdin(Stdio::null())
         .output()
         .await;
@@ -328,6 +368,7 @@ mod tests {
             required: vec!["node".to_owned(), "dns".to_owned(), "gone".to_owned()],
             health_timeout_seconds: 0,
             starts: 1,
+            has_last_state: true,
             problem: None,
         }
     }
@@ -356,10 +397,7 @@ mod tests {
             begin(Phase::Trial, old, VERSION, false),
             (true, Some(Phase::Trial))
         );
-        assert_eq!(
-            begin(Phase::Trial, VERSION, "9.0.0", true),
-            (false, Some(Phase::Reverted))
-        );
+        assert_eq!(begin(Phase::Trial, VERSION, "9.0.0", true), (false, None));
         assert_eq!(begin(Phase::Trial, VERSION, "9.0.0", false), (false, None));
         assert_eq!(
             begin(Phase::Reverting, VERSION, "9.0.0", false),
@@ -370,6 +408,13 @@ mod tests {
             (false, Some(Phase::Confirmed))
         );
         assert_eq!(begin(Phase::Confirmed, old, "9.0.0", false), (false, None));
+        // Without the previous program, there is no way back.
+        assert_eq!(begin(Phase::Reverting, old, VERSION, false), (false, None));
+        std::fs::write(directory.join("knx.previous"), "").expect("write");
+        assert_eq!(
+            begin(Phase::Reverting, old, VERSION, false),
+            (false, Some(Phase::Reverting))
+        );
     }
 
     fn status(dns: &str) -> Value {
@@ -390,6 +435,28 @@ mod tests {
             ["dns is starting (no image)"]
         );
         assert!(problems(&status("ok"), &required).is_empty());
+    }
+
+    #[test]
+    fn a_trial_does_not_wait_for_its_own_end() {
+        let directory = tempfile::tempdir().expect("create temp directory");
+        let status = |has_source| {
+            let (state, message) = describe(directory.path(), &Updates::default(), has_source);
+            let state = serde_json::to_value(state).expect("serialize");
+            json!({"components": [
+                {"name": "node", "state": "ok"},
+                {"name": UPDATES, "state": state, "message": message},
+            ]})
+        };
+        let before = status(true);
+        assert_eq!(before["components"][1]["state"], "ok");
+        assert_eq!(parts(&before, "ok"), ["node"]);
+        let trial = state(Phase::Trial, "0.0.1", VERSION);
+        trial.write(directory.path()).expect("write");
+        let during = status(true);
+        assert_eq!(during["components"][1]["state"], "starting");
+        let required = ["node", UPDATES].map(str::to_owned);
+        assert!(problems(&during, &required).is_empty());
     }
 
     #[tokio::test]

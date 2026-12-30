@@ -9,6 +9,9 @@ use super::UpgradeError;
 
 const UNIT: &str = "konex.service";
 
+/// States in which systemd runs the service or is about to start it again.
+const RUNNING: [&str; 4] = ["active", "activating", "deactivating", "reloading"];
+
 /// The running service that uses a program.
 #[derive(Debug)]
 pub(super) struct Service {
@@ -20,15 +23,19 @@ impl Service {
     pub(super) fn find(program: &Path, database: &Path) -> Result<Option<Self>, UpgradeError> {
         let user = fs::metadata("/proc/self").map_or(0, |process| process.uid());
         let service = Self { is_user: user != 0 };
-        let Ok(show) = service.systemctl(&["show", UNIT, "--property=ExecStart,MainPID"]) else {
+        let properties = "--property=ExecStart,MainPID,ActiveState";
+        let Ok(show) = service.systemctl(&["show", UNIT, properties]) else {
             // For example without systemd.
             return Ok(None);
         };
-        let (process, is_own) = parse(&show, program);
-        if process == 0 || !is_own {
+        let show = parse(&show);
+        if !RUNNING.contains(&show.state)
+            || !show.programs.iter().any(|path| is_same(path, program))
+        {
             return Ok(None);
         }
-        if !uses(process, database) {
+        // Between two starts, there is no process that could show it.
+        if show.state == "active" && show.process != 0 && !uses(show.process, database) {
             return Err(UpgradeError::Service(format!(
                 "the service {UNIT} has another data directory than {}; use the same --config, \
                  --mode, and --data-dir",
@@ -36,6 +43,18 @@ impl Service {
             )));
         }
         Ok(Some(service))
+    }
+
+    /// Whether the service runs the previous version of a program before each start.
+    pub(super) fn has_guard(&self, program: &Path) -> bool {
+        let previous = super::previous(program);
+        self.systemctl(&["show", UNIT, "--property=ExecStartPre"])
+            .is_ok_and(|show| {
+                let mut words = show.split(|character: char| {
+                    character.is_whitespace() || ['"', '\'', ';'].contains(&character)
+                });
+                words.any(|word| is_same(Path::new(word), &previous))
+            })
     }
 
     /// Start the new program. Returns before it is ready.
@@ -76,18 +95,40 @@ impl Service {
     }
 }
 
-/// Read the main process, and whether it was started with a program.
-fn parse(show: &str, program: &Path) -> (u32, bool) {
-    let mut process = 0;
-    let mut is_own = false;
+/// What systemd says about the service.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Show<'a> {
+    state: &'a str,
+    process: u32,
+    programs: Vec<&'a Path>,
+}
+
+fn parse(show: &str) -> Show<'_> {
+    let mut result = Show::default();
     for line in show.lines() {
-        if let Some(value) = line.strip_prefix("MainPID=") {
-            process = value.parse().unwrap_or(0);
-        } else if let Some(value) = line.strip_prefix("ExecStart=") {
-            is_own |= value.contains(&format!("path={} ;", program.display()));
+        match line.split_once('=') {
+            Some(("ActiveState", value)) => result.state = value,
+            Some(("MainPID", value)) => result.process = value.parse().unwrap_or(0),
+            Some(("ExecStart", value)) => {
+                let path = value.split_once("path=").map(|(_, rest)| rest);
+                let path = path.and_then(|rest| Some(rest.split_once(" ;")?.0));
+                result.programs.extend(path.map(Path::new));
+            }
+            _ => {}
         }
     }
-    (process, is_own)
+    result
+}
+
+/// Whether two paths are the same file name in the same directory. The file does not have to exist.
+fn is_same(path: &Path, other: &Path) -> bool {
+    if path == other || fs::canonicalize(path).is_ok_and(|path| path == other) {
+        return true;
+    }
+    let directory = |path: &Path| fs::canonicalize(path.parent()?).ok();
+    path.is_absolute()
+        && path.file_name() == other.file_name()
+        && directory(path).is_some_and(|found| Some(found) == directory(other))
 }
 
 /// Whether a process has a file open.
@@ -106,11 +147,37 @@ mod tests {
 
     #[test]
     fn the_service_is_recognized() {
-        let show = "MainPID=12\nExecStart={ path=/usr/local/bin/knx ; argv[]=/usr/local/bin/knx \
+        let show = "MainPID=12\nActiveState=active\nExecStart={ path=/usr/local/bin/knx ; argv[]=/usr/local/bin/knx \
                     server ; ignore_errors=no ; start_time=[n/a] ; pid=0 }\n";
-        assert_eq!(parse(show, Path::new("/usr/local/bin/knx")), (12, true));
-        assert_eq!(parse(show, Path::new("/usr/local/bin/kn")), (12, false));
-        assert_eq!(parse("MainPID=0\n", Path::new("/knx")), (0, false));
+        let expected = Show {
+            state: "active",
+            process: 12,
+            programs: vec![Path::new("/usr/local/bin/knx")],
+        };
+        assert_eq!(parse(show), expected);
+        assert_eq!(parse("MainPID=0\n"), Show::default());
+    }
+
+    #[test]
+    fn links_lead_to_the_same_program() {
+        let directory = tempfile::tempdir().expect("create temp directory");
+        let directory = fs::canonicalize(directory.path()).expect("canonicalize");
+        let (real, link) = (directory.join("real"), directory.join("link"));
+        fs::create_dir(&real).expect("create");
+        fs::write(real.join("knx"), "").expect("write");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        std::os::unix::fs::symlink(real.join("knx"), directory.join("k")).expect("link");
+        assert!(is_same(&link.join("knx"), &real.join("knx")));
+        assert!(is_same(&directory.join("k"), &real.join("knx")));
+        assert!(is_same(
+            &link.join("knx.previous"),
+            &real.join("knx.previous")
+        ));
+        assert!(!is_same(
+            &directory.join("k.previous"),
+            &real.join("knx.previous")
+        ));
+        assert!(!is_same(Path::new("knx"), &real.join("knx")));
     }
 
     #[test]

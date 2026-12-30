@@ -37,6 +37,8 @@ pub enum BackupError {
     NotABackup { path: PathBuf, reason: String },
     #[error("the server uses {0}; stop it first")]
     Running(PathBuf),
+    #[error("an upgrade is not complete; wait until the server confirms it, or run knx rollback")]
+    Upgrading,
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -203,6 +205,10 @@ pub fn restore(
         StoreError::InUse(_) => BackupError::Running(data_dir.to_path_buf()),
         error => error.into(),
     })?;
+    // The end of the upgrade could replace the restored state.
+    if crate::upgrade::is_unfinished(data_dir) {
+        return Err(BackupError::Upgrading);
+    }
     let snapshots = Snapshots::new(data_dir.join("snapshots"));
     let highest = snapshots.highest()?;
     let (description, previous) = if start == SQLITE {

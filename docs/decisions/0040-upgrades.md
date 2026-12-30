@@ -26,7 +26,8 @@ its version skew policy. The way back is `knx rollback`, not an upgrade to an ol
 
 **A trial.** The new server has to reach the state in which everything works that worked before, for ten seconds
 without interruption. Then it confirms the upgrade. Parts that did not work before do not
-matter, so that an upgrade can repair them. The state is in `upgrade.json`. Both versions read it, so that later
+matter, so that an upgrade can repair them. Before the upgrade, `knx upgrade` waits up to two minutes for parts that
+are still starting, and refuses if the server runs but does not answer. The state is in `upgrade.json`. Both versions read it, so that later
 versions can only add fields.
 
 Three parts can end the trial, because each of them can be missing or broken:
@@ -38,7 +39,7 @@ Three parts can end the trial, because each of them can be missing or broken:
 | `knx upgrade`, while it runs | that the service does not start at all, or that nothing happens for too long |
 
 **The datastore stays if possible.** The snapshot from before the upgrade returns only if the previous
-version cannot read the present schema. If the trial fails, this happens without a question, because the new version
+version cannot read the present schema. It is taken again right before the new version starts for the first time. If the trial fails, this happens without a question, because the new version
 did not work yet. After it was confirmed, `knx rollback` needs `--discard-changes`.
 
 **Automatic upgrades** are off by default. The server looks at the update source and starts `knx upgrade` in its own
@@ -46,6 +47,9 @@ unit, `konex-upgrade`, because it has to survive the restart. A version that fai
 
 **Add-ons** follow the program. Their objects change with the rules of ADR 0034: fields that users changed stay
 until Konex has another definition.
+
+**A return that fails**, for example because the disk is full, does not lose the way back: the service starts again,
+the status shows the problem, and each start and `knx rollback` try it again.
 
 ## Consequences
 

@@ -29,7 +29,7 @@ use crate::datastore::{self, StoreError};
 use crate::{KUBERNETES_VERSION, VERSION, files};
 use service::Service;
 pub(crate) use source::{Source, latest, public_key};
-pub(crate) use trial::{Trial, UPDATES, Updates, check_regularly, describe};
+pub(crate) use trial::{Trial, UPDATES, Updates, check_regularly, describe, save_state};
 
 const FORMAT: u32 = 1;
 const STATE: &str = "upgrade.json";
@@ -40,7 +40,7 @@ const MAX_STARTS: u32 = 3;
 pub const HEALTH_TIMEOUT: u32 = 600;
 /// How long the server itself has to notice a problem before `knx upgrade` takes over.
 const MARGIN: Duration = Duration::from_secs(300);
-/// How long a server can take to answer after a rollback.
+/// How long a server can take to answer, for example after a rollback.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 
@@ -99,6 +99,10 @@ struct Upgrade {
     /// How often the new program was started.
     #[serde(default)]
     starts: u32,
+    /// Whether the snapshot has the last state of the previous server, and not one from before
+    /// `knx upgrade`.
+    #[serde(default)]
+    has_last_state: bool,
     /// Why the previous program returns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     problem: Option<String>,
@@ -110,8 +114,19 @@ pub enum UpgradeError {
     NoData(PathBuf),
     #[error("another upgrade or rollback runs at the moment")]
     Busy,
-    #[error("the upgrade to {0} is not complete; wait for it, or run knx rollback")]
+    #[error(
+        "the upgrade to {0} is not complete; wait until the server confirms it, or run knx rollback"
+    )]
     Unfinished(String),
+    #[error("this is the previous version; run {0} instead")]
+    IsPrevious(PathBuf),
+    #[error("Konex {version} cannot use the present configuration: {problem}")]
+    Configuration { version: String, problem: String },
+    #[error(
+        "the server runs but does not answer, so that nothing can show later whether the new \
+         version works; restart it, or stop it before the upgrade"
+    )]
+    NoAnswer,
     #[error("Konex {to} cannot replace {from}: {reason}")]
     Step {
         from: String,
@@ -286,17 +301,49 @@ fn configuration(config: &ResolvedConfig) -> Vec<String> {
     arguments
 }
 
-/// The names of the parts that work, or `None` without a running server.
-fn working_parts(config: &EffectiveConfig) -> Option<Vec<String>> {
-    client::status(config).ok().map(|status| parts(&status))
+/// The names of the parts that work before an upgrade.
+fn working_parts(
+    config: &EffectiveConfig,
+    is_service: bool,
+    report: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, UpgradeError> {
+    let start = Instant::now();
+    let mut is_reported = false;
+    loop {
+        let status = client::status(config).ok();
+        if status.is_none() && !is_service {
+            return Ok(Vec::new());
+        }
+        let is_over = start.elapsed() >= START_TIMEOUT;
+        let waits_for = match &status {
+            Some(status) => parts(status, "starting"),
+            None => vec!["the server".to_owned()],
+        };
+        if let Some(status) = status
+            && (waits_for.is_empty() || is_over)
+        {
+            return Ok(parts(&status, "ok"));
+        }
+        if is_over {
+            return Err(UpgradeError::NoAnswer);
+        }
+        if !is_reported {
+            report(&format!("waiting for {}", waits_for.join(", ")));
+            is_reported = true;
+        }
+        sleep(POLL);
+    }
 }
 
-fn parts(status: &Value) -> Vec<String> {
+/// The names of the parts in a state. The part about versions does not count, because it waits for
+/// the end of the trial.
+fn parts(status: &Value, state: &str) -> Vec<String> {
     let parts = items(&status["components"]).iter();
     parts
         .chain(items(&status["addons"]))
-        .filter(|part| part["state"] == "ok")
+        .filter(|part| part["state"] == state)
         .map(|part| text(part, &["name"]).to_owned())
+        .filter(|name| name != UPDATES)
         .collect()
 }
 
@@ -327,12 +374,26 @@ pub fn upgrade(
     let from = Release::own();
     if let Some(earlier) = Upgrade::read(data_dir)? {
         // Otherwise the last working version would be lost.
-        let is_running = earlier.phase == Phase::Trial && earlier.to.version == VERSION;
-        if is_running || earlier.phase == Phase::Reverting {
+        let old = previous(&earlier.program);
+        if program == old {
+            return Err(UpgradeError::IsPrevious(earlier.program));
+        }
+        let is_installed = !next(&earlier.program).exists() && old.exists();
+        let is_on_trial = earlier.phase == Phase::Trial && is_installed;
+        if is_on_trial || earlier.phase == Phase::Reverting {
             return Err(UpgradeError::Unfinished(earlier.to.version));
         }
     }
     let service = Service::find(&program, &database)?;
+    if let Some(service) = &service
+        && !service.has_guard(&program)
+    {
+        report(&format!(
+            "the service does not run {} before each start, so that only this command and the new \
+             server can notice problems; install.sh of a release writes a new unit",
+            previous(&program).display()
+        ));
+    }
 
     let new = next(&program);
     let prepared = prepare(config, request, &from, &new, report);
@@ -344,6 +405,8 @@ pub fn upgrade(
     };
     let version = to.version.clone();
 
+    let required = working_parts(&config.effective, service.is_some(), report);
+    let required = required.inspect_err(|_| drop(fs::remove_file(&new)))?;
     let snapshots = data_dir.join("snapshots");
     let snapshot = snapshots.join(format!("before-{version}.db"));
     report("saving the state of the cluster");
@@ -358,11 +421,12 @@ pub fn upgrade(
     let state = Upgrade {
         format_version: FORMAT,
         phase: Phase::Trial,
-        required: working_parts(&config.effective).unwrap_or_default(),
+        required,
         health_timeout_seconds: request.health_timeout,
         program: program.clone(),
         snapshot,
         starts: 0,
+        has_last_state: false,
         problem: None,
         from,
         to,
@@ -398,14 +462,32 @@ fn prepare(
     let to = Release::of(new)?;
     check_step(from, &to)?;
     // An option can be gone, for example.
+    check_configuration(config, new, &to)?;
+    Ok(Some(to))
+}
+
+/// Let another program check the present configuration.
+fn check_configuration(
+    config: &ResolvedConfig,
+    program: &Path,
+    release: &Release,
+) -> Result<(), UpgradeError> {
     let arguments = configuration(config);
     let arguments = arguments.iter().map(String::as_str);
     let arguments: Vec<_> = ["config", "validate"]
         .into_iter()
         .chain(arguments)
         .collect();
-    run(new, &arguments)?;
-    Ok(Some(to))
+    run(program, &arguments).map(drop).map_err(|error| {
+        let problem = match error {
+            UpgradeError::Program(problem) => problem,
+            other => other.to_string(),
+        };
+        UpgradeError::Configuration {
+            version: release.version.clone(),
+            problem,
+        }
+    })
 }
 
 /// The path of this program, which must be a name that others can replace.
@@ -474,11 +556,16 @@ fn wait(
             });
             report(&format!("returning to Konex {}", state.from.version));
             service.stop()?;
-            state = Upgrade::read(data_dir)?.ok_or(UpgradeError::NothingToReturnTo)?;
-            if !is_over(&state) {
-                revert(data_dir, &mut state, problem)?;
-            }
+            let result = Upgrade::read(data_dir).and_then(|state| {
+                let mut state = state.ok_or(UpgradeError::NothingToReturnTo)?;
+                if !is_over(&state) {
+                    revert(data_dir, &mut state, problem)?;
+                }
+                Ok(state)
+            });
+            // Even a version with problems is better than none.
             service.start()?;
+            state = result?;
             break;
         }
     }
@@ -558,18 +645,26 @@ pub fn rollback(
     if !discard_changes && needs_snapshot(data_dir, &state) {
         return Err(UpgradeError::NeedsSnapshot { version: from });
     }
+    check_configuration(config, &previous(&state.program), &state.from)?;
     let service = Service::find(&state.program, &database)?;
     report(&format!("returning to Konex {from}"));
     if let Some(service) = &service {
         service.stop()?;
     }
-    let result = {
+    let result = (|| {
         // Without the service, somebody else can have started the server.
-        let is_free = datastore::lock(&database).map(drop);
-        is_free
-            .map_err(UpgradeError::from)
-            .and_then(|()| revert(data_dir, &mut state, "somebody ran knx rollback".to_owned()))
-    };
+        drop(datastore::lock(&database)?);
+        // Until now, the service could change something as well.
+        state = Upgrade::read(data_dir)?.ok_or(UpgradeError::NothingToReturnTo)?;
+        if state.phase == Phase::Reverted {
+            return Ok(());
+        }
+        if !discard_changes && needs_snapshot(data_dir, &state) {
+            let version = from.clone();
+            return Err(UpgradeError::NeedsSnapshot { version });
+        }
+        revert(data_dir, &mut state, "somebody ran knx rollback".to_owned())
+    })();
     let Some(service) = service else {
         return result.map(|()| (from, false));
     };
@@ -610,13 +705,30 @@ pub fn guard(config: &EffectiveConfig) -> Result<Option<String>, UpgradeError> {
         revert(data_dir, &mut state, problem.clone())?;
         return Ok(Some(problem));
     }
-    if state.starts == 0 {
-        // Until now, the previous server could change something.
-        refresh(data_dir, &state.snapshot)?;
-    }
+    // This comes first, so that the start counts even if the rest does not work.
     state.starts += 1;
     state.write(data_dir)?;
+    keep_last_state(data_dir, &mut state)?;
     Ok(None)
+}
+
+/// Whether an upgrade or a rollback has begun, but not ended.
+pub(crate) fn is_unfinished(data_dir: &Path) -> bool {
+    let state = Upgrade::read(data_dir).ok().flatten();
+    state.is_some_and(|state| matches!(state.phase, Phase::Trial | Phase::Reverting))
+}
+
+/// Replace the snapshot when the new version starts for the first time, because the previous server
+/// could change something until now. The server must not run.
+fn keep_last_state(data_dir: &Path, state: &mut Upgrade) -> Result<(), UpgradeError> {
+    let schema = datastore::schema(&data_dir.join("konex.db"))?;
+    // If this failed before, the new version can already have changed the datastore.
+    if state.has_last_state || schema > state.from.datastore_schema {
+        return Ok(());
+    }
+    refresh(data_dir, &state.snapshot)?;
+    state.has_last_state = true;
+    state.write(data_dir)
 }
 
 /// Replace the snapshot with one of the present state.
@@ -699,6 +811,7 @@ mod tests {
                 required: Vec::new(),
                 health_timeout_seconds: 1,
                 starts: 0,
+                has_last_state: false,
                 problem: None,
             };
             Self { directory, state }
@@ -738,6 +851,20 @@ mod tests {
     }
 
     #[test]
+    fn the_snapshot_is_one_that_the_previous_program_can_read() {
+        for (newer, is_saved) in [(0, true), (1, false)] {
+            let mut fixture = Fixture::new(datastore::SCHEMA_VERSION + newer);
+            let directory = fixture.directory.path();
+            let result = keep_last_state(directory, &mut fixture.state);
+            result.expect("save the state");
+            assert_eq!(fixture.state.has_last_state, is_saved);
+            let snapshot = datastore::Store::open(&fixture.state.snapshot).expect("open");
+            let key = datastore::ResourceKey::new("", "pods", "a", "late");
+            assert_eq!(snapshot.get(&key).expect("get").is_some(), is_saved);
+        }
+    }
+
+    #[test]
     fn an_interrupted_rollback_continues() {
         let mut fixture = Fixture::new(datastore::SCHEMA_VERSION);
         fixture.state.phase = Phase::Reverting;
@@ -754,6 +881,6 @@ mod tests {
             "components": [{"name": "node", "state": "ok"}, {"name": "metrics", "state": "failed"}],
             "addons": [{"name": "dns", "state": "ok"}, {"name": "ingress", "state": "disabled"}],
         });
-        assert_eq!(parts(&status), ["node", "dns"]);
+        assert_eq!(parts(&status, "ok"), ["node", "dns"]);
     }
 }

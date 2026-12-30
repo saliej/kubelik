@@ -140,6 +140,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
         .map_err(io_error(data_dir))?;
     // Opening the store takes a lock, so nothing below runs twice for the same directory.
     let snapshots = Snapshots::new(data_dir.join("snapshots"));
+    upgrade::save_state(data_dir);
     let (store, recovery) = datastore::open(&data_dir.join("konex.db"), &snapshots)?;
     if let Some(recovery) = &recovery {
         report_recovery(recovery);
@@ -322,7 +323,9 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
             || name.starts_with("pki.replaced-")
         {
             files::remove_tree(&path).map_err(io_error(&path))?;
-        } else if name.starts_with("konex.db.") && name != "konex.db.lock" {
+        } else if name == "upgrade.json.partial"
+            || name.starts_with("konex.db.") && name != "konex.db.lock"
+        {
             fs::remove_file(&path).map_err(io_error(&path))?;
         }
     }
