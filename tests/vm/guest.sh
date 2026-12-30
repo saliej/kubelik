@@ -1280,7 +1280,7 @@ upgrade_works() {
 rollback_works() {
     installed rollback && runs "$(cat "$seed/version")" && admin get configmap after-upgrade &&
         admin delete configmap after-upgrade && ! installed rollback &&
-        installed status | grep 'returned from 9.0.0' && status_is_ok env KNX_MODE=rootful
+        status_is_ok env KNX_MODE=rootful | grep 'returned from 9.0.0'
 }
 
 # publish_broken SERVER: create a release whose program is a script. SERVER is what it does as server.
