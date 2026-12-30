@@ -36,6 +36,13 @@ const STATUSES: [&str; 3] = ["True", "False", "Unknown"];
 /// The most that user annotations may hold together, as for annotations of objects.
 const MAX_ANNOTATIONS: usize = 256 * 1024;
 
+/// The signer writes the status, so new requests start without one, as in upstream.
+pub(super) fn prepare(request: &mut Value) {
+    if let Some(fields) = request.as_object_mut() {
+        fields.insert("status".to_owned(), json!({}));
+    }
+}
+
 pub(super) fn set_defaults(request: &mut Value) {
     if let Some(spec) = request.get_mut("spec")
         && spec.is_object()
@@ -153,11 +160,27 @@ fn stub_request(spec: &Value) -> Result<Vec<u8>, String> {
         .map_err(|_| "must be base64".to_owned())?;
     let (_, request) = X509CertificationRequest::from_der(&der)
         .map_err(|error| format!("cannot read the request: {error}"))?;
-    request
-        .verify_signature()
-        .map_err(|_| "the signature of the request is not valid".to_owned())?;
     let key = &request.certification_request_info.subject_pki;
-    key_type(key)?;
+    let kind = key_type(key)?;
+    let is_valid = if kind == "ECDSAP521" {
+        // x509-parser does not know this curve.
+        let algorithm = request.signature_algorithm.algorithm.to_id_string();
+        algorithm == "1.2.840.10045.4.3.4"
+            && aws_lc_rs::signature::UnparsedPublicKey::new(
+                &aws_lc_rs::signature::ECDSA_P521_SHA512_ASN1,
+                &*key.subject_public_key.data,
+            )
+            .verify(
+                request.certification_request_info.raw,
+                &request.signature_value.data,
+            )
+            .is_ok()
+    } else {
+        request.verify_signature().is_ok()
+    };
+    if !is_valid {
+        return Err("the signature of the request is not valid".to_owned());
+    }
     Ok(key.raw.to_vec())
 }
 
@@ -330,8 +353,16 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
     }
 }
 
-/// An issued certificate and a decision stay.
+/// An issued certificate and a decision stay, and after a decision nothing in the status changes.
 pub(super) fn validate_status_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    let is_decided = items(at(old, &["status", "conditions"]))
+        .iter()
+        .any(|condition| [ISSUED, DENIED, FAILED].contains(&text(condition, &["type"])));
+    if is_decided && new["status"] != old["status"] {
+        let detail = "the status cannot change after the request was issued, denied, or failed";
+        causes.push(Cause::forbidden("status", detail));
+        return;
+    }
     for field in [
         "certificateChain",
         "notBefore",
@@ -488,5 +519,13 @@ mod tests {
             "{}",
             causes[0].message
         );
+    }
+
+    #[test]
+    fn new_requests_have_no_status() {
+        let (mut request, status) = issued();
+        request["status"] = status;
+        prepare(&mut request);
+        assert_eq!(request["status"], json!({}));
     }
 }

@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
-use crate::api::document::{at, items, parse_timestamp, text};
+use crate::api::document::{at, format_time, items, parse_timestamp, text};
 use crate::api::pod_certificates::{DENIED, FAILED, ISSUED};
 use crate::api::{
-    ApiError, FieldValidation, NODES, POD_CERTIFICATE_REQUESTS, Registry, SERVICE_ACCOUNTS, Scope,
+    ApiError, DeleteOptions, FieldValidation, NODES, POD_CERTIFICATE_REQUESTS, Registry,
+    SERVICE_ACCOUNTS, Scope,
 };
 
 /// The `podCertificate` sources of a Pod, with a name for each that stays the same.
@@ -70,6 +71,13 @@ fn write_state(path: &Path, state: &Value) -> io::Result<()> {
     fs::rename(temporary, path)
 }
 
+/// How long a signer has to answer before the agent asks again.
+const ANSWER_TIME: Duration = Duration::minutes(15);
+/// How long the agent waits after a refusal, or after a request disappeared.
+const RETRY_TIME: Duration = Duration::minutes(5);
+/// The shortest time between two requests for a source after an issued certificate.
+const MIN_REFRESH: Duration = Duration::minutes(10);
+
 /// Ask for the certificates that the Pod needs, and collect the ones that signers issued.
 pub(super) fn request(
     registry: &Registry,
@@ -77,41 +85,97 @@ pub(super) fn request(
     directory: &Path,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
+    let save = |path: &Path, state: &Value| {
+        write_state(path, state).map_err(|error| ApiError::internal(&error))
+    };
     for (name, source) in sources(pod) {
         let path = state_file(directory, &name);
         let mut state = read_state(&path);
         let before = state.clone();
-        follow(registry, pod, &mut state)?;
-        let refresh = parse_timestamp(text(&state, &["current", "beginRefreshAt"]));
-        let wants_new = state["pending"].is_null()
-            && state["decision"].is_null()
-            && refresh.is_none_or(|refresh| refresh <= now);
-        if wants_new {
-            let (key, request) = new_request(registry, pod, source)?;
-            state["pending"] = json!({"key": key, "request": request});
+        follow(registry, pod, &mut state, now)?;
+        let next = [
+            parse_timestamp(text(&state, &["current", "refreshAt"])),
+            parse_timestamp(text(&state, &["retryAt"])),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        if state["pending"].is_null() && next.is_none_or(|next| next <= now) {
+            let key =
+                generate(text(source, &["keyType"])).map_err(|error| ApiError::internal(&error))?;
+            state["pending"] = json!({
+                "key": key.serialize_pem(),
+                "request": request_name(pod),
+                "createdAt": format_time(now),
+            });
+            // First the key and the name, so that a restart finds the request.
+            save(&path, &state)?;
+        }
+        if !state["pending"].is_null() && text(&state, &["pending", "uid"]).is_empty() {
+            let uid = create(registry, pod, source, &state["pending"])?;
+            state["pending"]["uid"] = uid.into();
         }
         if state != before {
-            write_state(&path, &state).map_err(|error| ApiError::internal(&error))?;
+            save(&path, &state)?;
         }
     }
     Ok(())
 }
 
-/// Take the answer of the signer to the pending request.
-fn follow(registry: &Registry, pod: &Value, state: &mut Value) -> Result<(), ApiError> {
-    let request_name = text(state, &["pending", "request"]).to_owned();
-    if request_name.is_empty() {
-        return Ok(());
-    }
-    let scope = Scope {
+/// A name for a new request, which the agent chooses itself.
+fn request_name(pod: &Value) -> String {
+    let name = text(pod, &["metadata", "name"]);
+    let prefix: String = name.chars().take(40).collect();
+    let prefix = prefix.trim_end_matches(['-', '.']);
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    format!("{prefix}-{suffix}")
+}
+
+fn scope(pod: &Value) -> Scope {
+    Scope {
         resource: &POD_CERTIFICATE_REQUESTS,
         namespace: Some(text(pod, &["metadata", "namespace"]).to_owned()),
+    }
+}
+
+/// Remove a request of the agent. It may be gone already.
+fn remove(registry: &Registry, pod: &Value, name: &str, uid: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let options = DeleteOptions {
+        uid: Some(uid.to_owned()).filter(|uid| !uid.is_empty()),
+        ..DeleteOptions::default()
     };
-    let request = match registry.get(&scope, &request_name) {
-        Ok(request) => request,
-        // Somebody removed it, so the agent asks again.
+    let _ = registry.delete(&scope(pod), name, &options);
+}
+
+/// Take the answer of the signer to the pending request.
+fn follow(
+    registry: &Registry,
+    pod: &Value,
+    state: &mut Value,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    let pending = state["pending"].clone();
+    let (request_name, uid) = (text(&pending, &["request"]), text(&pending, &["uid"]));
+    if uid.is_empty() {
+        return Ok(());
+    }
+    let retry = |state: &mut Value, message: String| {
+        state["pending"] = Value::Null;
+        state["decision"] = message.into();
+        state["retryAt"] = format_time(now + RETRY_TIME).into();
+    };
+    let request = match registry.get(&scope(pod), request_name) {
+        Ok(request) if text(&request, &["metadata", "uid"]) == uid => request,
+        // Somebody removed or replaced it, so the agent asks again later.
+        Ok(_) => {
+            retry(state, format!("the request {request_name} was replaced"));
+            return Ok(());
+        }
         Err(error) if error.code == 404 => {
-            state["pending"] = Value::Null;
+            retry(state, format!("the request {request_name} was removed"));
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -121,44 +185,89 @@ fn follow(registry: &Registry, pod: &Value, state: &mut Value) -> Result<(), Api
         [ISSUED, DENIED, FAILED].contains(&text(condition, &["type"]))
             && condition["status"] == "True"
     });
+    let signer = text(&request, &["spec", "signerName"]);
     let Some(decision) = decision else {
+        let created = parse_timestamp(text(&pending, &["createdAt"]));
+        if created.is_some_and(|created| created + ANSWER_TIME <= now) {
+            remove(registry, pod, request_name, uid);
+            state["pending"] = Value::Null;
+            state["decision"] = format!("the signer {signer} did not answer").into();
+            state["retryAt"] = Value::Null;
+        }
         return Ok(());
     };
     let status = &request["status"];
+    let key = text(&pending, &["key"]);
     if decision["type"] == ISSUED {
+        let chain = text(status, &["certificateChain"]);
+        if !is_for_key(chain, key) {
+            remove(registry, pod, request_name, uid);
+            retry(
+                state,
+                format!("the signer {signer} issued a certificate for another key"),
+            );
+            return Ok(());
+        }
+        let previous = &state["current"];
+        remove(
+            registry,
+            pod,
+            text(previous, &["request"]),
+            text(previous, &["uid"]),
+        );
+        let refresh = parse_timestamp(text(status, &["beginRefreshAt"]));
+        let refresh = refresh.map_or(now + MIN_REFRESH, |refresh| refresh.max(now + MIN_REFRESH));
         state["current"] = json!({
-            "key": state["pending"]["key"],
-            "certificateChain": status["certificateChain"],
-            "beginRefreshAt": status["beginRefreshAt"],
+            "key": key,
+            "certificateChain": chain,
             "notAfter": status["notAfter"],
+            "refreshAt": format_time(refresh),
+            "request": request_name,
+            "uid": uid,
         });
+        state["pending"] = Value::Null;
         state["decision"] = Value::Null;
+        state["retryAt"] = Value::Null;
     } else {
-        // The agent does not ask again, because the signer would answer in the same way.
-        state["decision"] = format!(
-            "the signer {} {}: {}: {}",
-            text(&request, &["spec", "signerName"]),
-            if decision["type"] == DENIED {
-                "denied the request"
-            } else {
-                "failed"
-            },
+        let verb = if decision["type"] == DENIED {
+            "denied the request"
+        } else {
+            "failed"
+        };
+        let message = format!(
+            "the signer {signer} {verb}: {}: {}",
             text(decision, &["reason"]),
             text(decision, &["message"]),
-        )
-        .into();
+        );
+        remove(registry, pod, request_name, uid);
+        retry(state, message);
     }
-    state["pending"] = Value::Null;
     Ok(())
 }
 
-/// Make a key and ask for a certificate. Returns the key in PEM and the name of the request.
-fn new_request(
+/// Whether the first certificate of a chain is for the key, so that nobody else's certificate ends
+/// up with the key of the Pod.
+fn is_for_key(chain: &str, key: &str) -> bool {
+    use rcgen::PublicKeyData;
+    let Ok(key) = rcgen::KeyPair::from_pem(key) else {
+        return false;
+    };
+    let Some(Ok(pem)) = x509_parser::pem::Pem::iter_from_buffer(chain.as_bytes()).next() else {
+        return false;
+    };
+    pem.parse_x509()
+        .is_ok_and(|certificate| certificate.public_key().raw == key.subject_public_key_info())
+}
+
+/// Ask for a certificate for the pending key. Returns the UID of the request.
+fn create(
     registry: &Registry,
     pod: &Value,
     source: &Value,
-) -> Result<(String, String), ApiError> {
-    let key = generate(text(source, &["keyType"])).map_err(|error| ApiError::internal(&error))?;
+    pending: &Value,
+) -> Result<String, ApiError> {
+    let key = rcgen::KeyPair::from_pem(text(pending, &["key"]))
+        .map_err(|error| ApiError::internal(&error))?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     let stub = params
@@ -201,11 +310,12 @@ fn new_request(
             spec[name] = source[field].clone();
         }
     }
+    let name = text(pending, &["request"]);
     let request = json!({
         "apiVersion": "certificates.k8s.io/v1",
         "kind": "PodCertificateRequest",
         "metadata": {
-            "generateName": format!("{}-", text(metadata, &["name"])),
+            "name": name,
             "namespace": namespace,
             // The requests go with the Pod.
             "ownerReferences": [{
@@ -217,13 +327,13 @@ fn new_request(
         },
         "spec": spec,
     });
-    let scope = Scope {
-        resource: &POD_CERTIFICATE_REQUESTS,
-        namespace: Some(namespace),
+    let created = match registry.create(&scope(pod), request, FieldValidation::Strict) {
+        Ok(created) => created.object,
+        // Made before a restart of the agent. It is only used if it is for the key.
+        Err(error) if error.code == 409 => registry.get(&scope(pod), name)?,
+        Err(error) => return Err(error),
     };
-    let created = registry.create(&scope, request, FieldValidation::Strict)?;
-    let name = text(&created.object, &["metadata", "name"]).to_owned();
-    Ok((key.serialize_pem(), name))
+    Ok(text(&created, &["metadata", "uid"]).to_owned())
 }
 
 fn generate(kind: &str) -> Result<rcgen::KeyPair, rcgen::Error> {
@@ -246,7 +356,8 @@ pub(super) fn files(
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let state = read_state(&state_file(directory, name));
     let current = &state["current"];
-    if current.is_null() {
+    let expiry = parse_timestamp(text(current, &["notAfter"]));
+    if current.is_null() || expiry.is_some_and(|expiry| expiry <= OffsetDateTime::now_utc()) {
         let signer = text(source, &["signerName"]);
         return Err(match text(&state, &["decision"]) {
             "" => format!("waiting for a certificate from the signer {signer}"),
@@ -333,5 +444,198 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn requests_for_every_key_type_are_valid() {
+        for kind in crate::api::pod_certificates::KEY_TYPES {
+            let cluster = Cluster::new();
+            let source = json!({"signerName": "example.com/x", "keyType": kind,
+                "credentialBundlePath": "b.pem"});
+            let pod = cluster.pod(&source);
+            let now = OffsetDateTime::now_utc();
+            request(&cluster.registry, &pod, cluster.directory(), now).expect(kind);
+            assert_eq!(cluster.requests().len(), 1, "{kind}");
+        }
+    }
+
+    struct Cluster {
+        registry: Registry,
+        dir: tempfile::TempDir,
+    }
+
+    impl Cluster {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("directory");
+            let path = dir.path().join("kubelik.db");
+            let store = crate::datastore::Store::open(&path).expect("store");
+            let registry = Registry::new(store).expect("registry");
+            let create = |resource, namespace: Option<&str>, document: Value| {
+                let scope = Scope {
+                    resource,
+                    namespace: namespace.map(str::to_owned),
+                };
+                registry
+                    .create(&scope, document, FieldValidation::Strict)
+                    .expect("create");
+            };
+            create(&NODES, None, json!({"metadata": {"name": "node-1"}}));
+            let account = json!({"metadata": {"name": "default"}});
+            if registry
+                .get(
+                    &Scope {
+                        resource: &SERVICE_ACCOUNTS,
+                        namespace: Some("default".to_owned()),
+                    },
+                    "default",
+                )
+                .is_err()
+            {
+                create(&SERVICE_ACCOUNTS, Some("default"), account);
+            }
+            Self { registry, dir }
+        }
+
+        fn directory(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn pod(&self, source: &Value) -> Value {
+            json!({
+                "metadata": {"name": "web", "namespace": "default", "uid": "pod-1"},
+                "spec": {"serviceAccountName": "default", "nodeName": "node-1", "volumes": [
+                    {"name": "tls", "projected": {"sources": [{"podCertificate": source}]}},
+                ]},
+            })
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            let scope = Scope {
+                resource: &POD_CERTIFICATE_REQUESTS,
+                namespace: Some("default".to_owned()),
+            };
+            let filter = crate::api::Filter::default();
+            self.registry.list(&scope, &filter).expect("list").0
+        }
+
+        /// Answer the only pending request: issue a certificate for its key, or decide otherwise.
+        fn answer(&self, kind: &str, now: OffsetDateTime) {
+            let state = read_state(&state_file(self.directory(), "tls-0"));
+            let name = text(&state, &["pending", "request"]);
+            let key = rcgen::KeyPair::from_pem(text(&state, &["pending", "key"])).expect("key");
+            let time = |offset: Duration| crate::api::document::format_time(now + offset);
+            let condition = json!({"type": kind, "status": "True", "reason": "Test",
+                "lastTransitionTime": time(Duration::ZERO)});
+            let status = if kind == ISSUED {
+                let mut params =
+                    rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+                params.not_before = now;
+                params.not_after = now + Duration::hours(2);
+                let chain = params.self_signed(&key).expect("certificate").pem();
+                json!({"certificateChain": chain, "notBefore": time(Duration::ZERO),
+                    "beginRefreshAt": time(Duration::hours(1)), "notAfter": time(Duration::hours(2)),
+                    "conditions": [condition]})
+            } else {
+                json!({"conditions": [condition]})
+            };
+            let scope = Scope {
+                resource: &POD_CERTIFICATE_REQUESTS,
+                namespace: Some("default".to_owned()),
+            };
+            self.registry
+                .patch(
+                    &scope,
+                    name,
+                    crate::api::Part::Status,
+                    crate::api::PatchType::Merge,
+                    &json!({"status": status}),
+                    FieldValidation::Strict,
+                )
+                .expect("answer");
+        }
+    }
+
+    #[test]
+    fn certificates_are_asked_for_taken_and_renewed() {
+        let cluster = Cluster::new();
+        let source = json!({"signerName": "example.com/x", "keyType": "ECDSAP256",
+            "credentialBundlePath": "b.pem"});
+        let pod = cluster.pod(&source);
+        let dir = cluster.directory();
+        let mut now = OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .expect("time");
+        let step =
+            |now: OffsetDateTime| request(&cluster.registry, &pod, dir, now).expect("request");
+        step(now);
+        step(now);
+        assert_eq!(cluster.requests().len(), 1, "one request at a time");
+        assert!(files(dir, "tls-0", &source).is_err());
+
+        cluster.answer(ISSUED, now);
+        step(now);
+        let written = files(dir, "tls-0", &source).expect("files");
+        let bundle = String::from_utf8(written[0].1.clone()).expect("text");
+        assert!(bundle.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(bundle.contains("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(cluster.requests().len(), 1);
+
+        // At the time that the signer said, a new key and request; the old one goes when it is issued.
+        now += Duration::minutes(61);
+        step(now);
+        assert_eq!(cluster.requests().len(), 2);
+        cluster.answer(ISSUED, now);
+        step(now);
+        assert_eq!(cluster.requests().len(), 1);
+
+        // A refusal keeps the certificate, and the agent asks again later.
+        now += Duration::minutes(61);
+        step(now);
+        cluster.answer(DENIED, now);
+        step(now);
+        assert!(
+            cluster.requests().len() == 1,
+            "the denied request is removed"
+        );
+        assert!(files(dir, "tls-0", &source).is_ok());
+        step(now + Duration::minutes(1));
+        let state = read_state(&state_file(dir, "tls-0"));
+        assert!(state["pending"].is_null(), "no new request at once");
+        step(now + RETRY_TIME);
+        let state = read_state(&state_file(dir, "tls-0"));
+        assert!(!state["pending"].is_null(), "a new request later");
+    }
+
+    #[test]
+    fn requests_that_disappear_are_made_again_later() {
+        let cluster = Cluster::new();
+        let source = json!({"signerName": "example.com/x", "keyType": "ED25519",
+            "keyPath": "k.pem", "certificateChainPath": "c.pem"});
+        let pod = cluster.pod(&source);
+        let dir = cluster.directory();
+        let now = OffsetDateTime::now_utc();
+        request(&cluster.registry, &pod, dir, now).expect("request");
+        let name = text(&cluster.requests()[0], &["metadata", "name"]).to_owned();
+        let scope = Scope {
+            resource: &POD_CERTIFICATE_REQUESTS,
+            namespace: Some("default".to_owned()),
+        };
+        cluster
+            .registry
+            .delete(&scope, &name, &DeleteOptions::default())
+            .expect("delete");
+        request(&cluster.registry, &pod, dir, now).expect("request");
+        assert!(cluster.requests().is_empty());
+        let message = files(dir, "tls-0", &source).expect_err("removed");
+        assert!(message.contains("removed"), "{message}");
+        request(&cluster.registry, &pod, dir, now + RETRY_TIME).expect("request");
+        assert_eq!(cluster.requests().len(), 1);
+        // A signer that never answers gets another request.
+        let later = now + RETRY_TIME + ANSWER_TIME;
+        request(&cluster.registry, &pod, dir, later).expect("request");
+        request(&cluster.registry, &pod, dir, later).expect("request");
+        let requests = cluster.requests();
+        assert_eq!(requests.len(), 1);
+        assert_ne!(text(&requests[0], &["metadata", "name"]), name);
     }
 }

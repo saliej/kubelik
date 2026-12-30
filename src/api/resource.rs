@@ -784,6 +784,7 @@ pub static POD_CERTIFICATE_REQUESTS: Resource = Resource {
     plural: "podcertificaterequests",
     singular: "podcertificaterequest",
     decode: decode::<PodCertificateRequest>,
+    prepare: pod_certificates::prepare,
     set_defaults: pod_certificates::set_defaults,
     validate: pod_certificates::validate,
     validate_update: pod_certificates::validate_update,
