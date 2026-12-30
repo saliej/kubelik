@@ -1440,9 +1440,10 @@ fn the_server_describes_its_state() {
     assert_eq!(status["state"], "ok", "{status}");
     assert_eq!(status["components"][1]["name"], "snapshots");
     assert_eq!(status["components"][2]["name"], "certificates");
-    assert_eq!(status["components"][3]["name"], "controllers");
+    assert_eq!(status["components"][3]["name"], "updates");
+    assert_eq!(status["components"][4]["name"], "controllers");
     // This build has no container runtime.
-    assert_eq!(status["components"][4]["state"], "disabled");
+    assert_eq!(status["components"][5]["state"], "disabled");
     assert_eq!(status["addons"][0]["state"], "disabled");
     let text = String::from_utf8(ask(&[]).stdout).expect("text");
     assert!(text.contains("\ndatastore     ok "), "{text}");
@@ -1776,4 +1777,96 @@ fn problems_can_be_examined() {
     for secret in ["hunter2", "PRIVATE KEY", "client-key-data"] {
         assert!(!text.contains(secret), "{secret} is in the bundle");
     }
+}
+
+/// Run a copy of the program that an upgrade can replace.
+fn installed(setup: &Setup, program: &str, arguments: &[&str]) -> (Option<i32>, String, String) {
+    let output = Command::new(setup.dir.path().join("bin").join(program))
+        .env_clear()
+        .env("HOME", setup.dir.path())
+        .args(arguments)
+        .arg("--data-dir")
+        .arg(setup.data_dir())
+        .output()
+        .expect("run the copy");
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    (
+        output.status.code(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+/// Create a release whose program is a script, and return the path of the archive.
+fn release(setup: &Setup, version: &str) -> String {
+    let (_, own, _) = installed(setup, "knx", &["version", "--json"]);
+    let mut description: Value = serde_json::from_str(&own).expect("JSON");
+    description["version"] = json!(version);
+    let name = format!("knx-{version}");
+    let directory = setup.dir.path().join(&name);
+    fs::create_dir(&directory).expect("create");
+    let script = format!("#!/bin/sh\n[ \"$1\" = config ] || echo '{description}'\n");
+    fs::write(directory.join("knx"), script).expect("write");
+    let archive = setup.dir.path().join(format!("{name}.tar.gz"));
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(setup.dir.path())
+        .arg(&name)
+        .status()
+        .expect("run tar");
+    assert!(status.success());
+    archive.to_str().expect("path").to_owned()
+}
+
+#[test]
+fn a_broken_version_is_replaced_by_the_previous_one() {
+    let setup = Setup::new();
+    let bin = setup.dir.path().join("bin");
+    fs::create_dir(&bin).expect("create");
+    fs::copy(env!("CARGO_BIN_EXE_knx"), bin.join("knx")).expect("copy");
+    let own = fs::read(bin.join("knx")).expect("read");
+    let archive = release(&setup, "9.0.0");
+    let upgrade = ["upgrade", "--allow-unsigned", &archive];
+    let (code, _, error) = installed(&setup, "knx", &upgrade);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("does not contain the state"), "{error}");
+    drop(setup.start());
+
+    let (code, _, error) = installed(&setup, "knx", &["upgrade", &archive]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("cannot verify"), "{error}");
+    let (code, _, error) = installed(&setup, "knx", &["rollback"]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("no previous version"), "{error}");
+    let old = release(&setup, "0.0.1");
+    let (code, _, error) = installed(&setup, "knx", &["upgrade", "--allow-unsigned", &old]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("older"), "{error}");
+    assert!(!bin.join("knx.next").exists() && !bin.join("knx.previous").exists());
+
+    let (code, output, error) = installed(&setup, "knx", &upgrade);
+    assert_eq!(code, Some(0), "{error}");
+    assert!(output.contains("9.0.0 is installed"), "{output}");
+    assert!(fs::read(bin.join("knx")).expect("read").starts_with(b"#!"));
+    // The service runs this before each start.
+    for _ in 0..3 {
+        let (code, output, error) = installed(&setup, "knx.previous", &["guard"]);
+        assert_eq!((code, output.as_str()), (Some(0), ""), "{error}");
+        assert!(bin.join("knx.previous").exists());
+    }
+    let (code, output, error) = installed(&setup, "knx.previous", &["guard"]);
+    assert_eq!(code, Some(0), "{error}");
+    assert!(output.contains("it ended 3 times"), "{output}");
+    assert!(fs::read(bin.join("knx")).expect("read") == own);
+    assert!(!bin.join("knx.previous").exists());
+
+    // Users can also decide this.
+    assert_eq!(installed(&setup, "knx", &upgrade).0, Some(0));
+    let (code, output, error) = installed(&setup, "knx.previous", &["rollback"]);
+    assert_eq!(code, Some(0), "{error}");
+    assert!(output.contains("is back"), "{output}");
+    assert!(fs::read(bin.join("knx")).expect("read") == own);
+    drop(setup.start());
 }

@@ -21,11 +21,15 @@ pub mod pki;
 pub mod server;
 pub mod telemetry;
 mod tree;
+pub mod upgrade;
 pub mod usage;
 mod yaml;
 
-/// The Konex package version.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version of Konex. Tests of upgrades build other ones.
+pub const VERSION: &str = match option_env!("KONEX_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// The Kubernetes version whose API Konex implements (ADR 0004).
 pub const KUBERNETES_VERSION: &str = "1.37.4";

@@ -48,10 +48,11 @@ use crate::api::document::{format_time, name as name_of, text};
 use crate::api::{ApiError, NODES, Registry, is_dns_subdomain};
 use crate::auth::tokens::KeyError;
 use crate::auth::{Authority, Issuer};
-use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode};
+use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode, ResolvedConfig};
 use crate::datastore::{self, Recovery, Selector, Snapshots, Store, StoreError};
 use crate::pki::{self, Pki, PkiError};
 use crate::telemetry::Telemetry;
+use crate::upgrade::{self, Trial, Updates};
 use crate::usage::Meter;
 use crate::{agent, controllers, files, kubeconfig};
 pub(crate) use status::PATH as STATUS_PATH;
@@ -120,10 +121,13 @@ pub enum ServerError {
     AuthorityChanged,
     #[error("the datastore is damaged; the next start returns to the latest snapshot")]
     Damaged,
+    #[error("the new version does not work: {0}; knx rollback returns to the previous one")]
+    Unhealthy(String),
 }
 
 /// Run the server until it receives SIGTERM or SIGINT.
-pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
+pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
+    let config = &resolved.effective;
     let telemetry = Arc::new(Telemetry::default());
     init_logging(config.log_level, config.log_format);
     check_user(config.mode)?;
@@ -140,6 +144,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
     if let Some(recovery) = &recovery {
         report_recovery(recovery);
     }
+    let trial = Trial::begin(data_dir);
     let node_name = node_name(&store)?;
     let renewal = Renewal {
         directory: data_dir.join("pki"),
@@ -222,7 +227,10 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
                 )
             })
             .map(tokio::spawn);
-        let router = http::router(http::AppState {
+        let updates = Arc::new(Updates::default());
+        let checking = upgrade::check_regularly(resolved.clone(), updates.clone());
+        let checking = tokio::spawn(checking);
+        let state = http::AppState {
             registry,
             authority,
             authorizer: Arc::default(),
@@ -234,17 +242,23 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             snapshots,
             certificates: current.clone(),
             recovered: recovery.map(|recovery| recovery.snapshot.time),
-        });
-        let is_damaged = serve(
+            data_dir: data_dir.clone(),
+            has_update_source: config.updates.source.is_some(),
+            updates,
+        };
+        let failure = watch_for_failures(damage, trial, state.clone());
+        let router = http::router(state);
+        let result = serve(
             listeners,
             current,
             router,
             &mut signals,
-            damage,
+            failure,
             &stopping,
             halt,
         )
         .await;
+        checking.abort();
         cleaning.abort();
         saving.abort();
         renewing.abort();
@@ -255,10 +269,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             warn!("the agent does not stop");
         }
         info!("stopped");
-        if is_damaged {
-            return Err(ServerError::Damaged);
-        }
-        Ok(())
+        result
     });
     // Work on the files of a volume can take much longer. The next start repeats it.
     runtime.shutdown_timeout(BLOCKING_TIMEOUT);
@@ -300,7 +311,14 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let path = entry.path();
-        if ["pki", "pki.restore", "restore.partial", "snapshots"].contains(&&*name)
+        if [
+            "pki",
+            "pki.restore",
+            "restore.partial",
+            "snapshots",
+            "upgrade",
+        ]
+        .contains(&&*name)
             || name.starts_with("pki.replaced-")
         {
             files::remove_tree(&path).map_err(io_error(&path))?;
@@ -310,6 +328,8 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
     }
     // The lock comes last, so that an interrupted reset can be repeated.
     for name in [
+        "upgrade.json",
+        "upgrade.lock",
         "admin.kubeconfig",
         "konex.db-shm",
         "konex.db-wal",
@@ -346,6 +366,7 @@ pub fn residue(config: &EffectiveConfig) -> Result<Vec<String>, ServerError> {
         let name = name.to_str()?;
         let is_own = name.starts_with("konex.db")
             || name.starts_with("pki.replaced-")
+            || name.starts_with("upgrade")
             || [
                 "admin.kubeconfig",
                 "pki",
@@ -533,30 +554,52 @@ pub fn rotate_certificates(
     Ok(Some(datastore::set_aside(&directory, &directory)?))
 }
 
-/// Accept connections until a signal arrives, then let open requests finish. Returns whether
-/// damage in the datastore was the reason to stop.
+/// Wait for a reason to stop the server: damage in the datastore, or a new version that does not
+/// work.
+async fn watch_for_failures(
+    mut damage: watch_channel::Receiver<bool>,
+    trial: Option<Trial>,
+    state: http::AppState,
+) -> ServerError {
+    let trial = async {
+        match trial {
+            Some(trial) => {
+                trial
+                    .watch(async || status::current(&state).await.ok())
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        Ok(_) = damage.wait_for(|damage| *damage) => ServerError::Damaged,
+        problem = trial => ServerError::Unhealthy(problem),
+    }
+}
+
+/// Accept connections until a signal or a failure arrives, then let open requests finish.
 async fn serve(
     mut listeners: Listeners,
     identity: watch_channel::Receiver<Certificates>,
     router: Router,
     signals: &mut Signals,
-    mut damage: watch_channel::Receiver<bool>,
+    failure: impl Future<Output = ServerError>,
     stopping: &watch_channel::Sender<bool>,
     halt: oneshot::Sender<agent::HaltRequest>,
-) -> bool {
+) -> Result<(), ServerError> {
     let connections = GracefulShutdown::new();
-    let mut is_damaged = false;
+    let mut result = Ok(());
     let end = async {
         tokio::select! {
             () = signals.next() => {}
-            Ok(_) = damage.wait_for(|damage| *damage) => {
-                error!("the datastore is damaged; stopping");
-                is_damaged = true;
+            failure = failure => {
+                error!("{failure}");
+                result = Err(failure);
             }
         }
     };
     accept(&mut listeners, &identity, &router, &connections, end).await;
-    if !is_damaged && is_system_stopping().await {
+    if result.is_ok() && is_system_stopping().await {
         info!("the system shuts down; stopping all pods");
         let (done, answer) = oneshot::channel();
         // Fails if there is no agent. Then nobody answers either.
@@ -582,7 +625,7 @@ async fn serve(
         () = sleep(SHUTDOWN_TIMEOUT) => warn!("closing connections with unfinished requests"),
         () = signals.next() => warn!("stopping immediately"),
     }
-    is_damaged
+    result
 }
 
 /// Whether systemd stops this service because the machine shuts down or the user session ends. In

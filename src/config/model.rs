@@ -132,6 +132,52 @@ pub struct EffectiveConfig {
     pub api: ApiConfig,
     pub datastore: DatastoreConfig,
     pub addons: AddonsConfig,
+    pub updates: UpdatesConfig,
+}
+
+/// Which stability a user wants from new versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// Every release, also previews
+    Edge,
+    /// The latest release
+    Stable,
+    /// Releases that only get corrections for a longer time
+    Lts,
+}
+
+impl FromStr for Channel {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        parse_value_enum(value)
+    }
+}
+
+impl fmt::Display for Channel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Edge => "edge",
+            Self::Stable => "stable",
+            Self::Lts => "lts",
+        })
+    }
+}
+
+/// Where new versions come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatesConfig {
+    /// A URL or a directory. Without it, nothing looks for new versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub channel: Channel,
+    /// The key that signs the releases of the source, instead of the one in the program.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Install new versions without being asked.
+    pub automatic: bool,
 }
 
 /// API server listener settings.
@@ -201,6 +247,10 @@ pub struct ConfigOverrides {
     pub addon_ingress: Option<bool>,
     pub addon_load_balancer: Option<bool>,
     pub addon_storage: Option<bool>,
+    pub update_source: Option<String>,
+    pub update_channel: Option<Channel>,
+    pub update_public_key: Option<String>,
+    pub update_automatic: Option<bool>,
 }
 
 /// JSON configuration file contents. Every field is optional, but not nullable.
@@ -225,6 +275,21 @@ pub(crate) struct ConfigFile {
     pub(crate) datastore: Option<DatastorePatch>,
     #[serde(deserialize_with = "some_object")]
     pub(crate) addons: Option<AddonsPatch>,
+    #[serde(deserialize_with = "some_object")]
+    pub(crate) updates: Option<UpdatesPatch>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(crate) struct UpdatesPatch {
+    #[serde(deserialize_with = "some")]
+    pub(crate) source: Option<String>,
+    #[serde(deserialize_with = "some_name")]
+    pub(crate) channel: Option<Channel>,
+    #[serde(deserialize_with = "some")]
+    pub(crate) public_key: Option<String>,
+    #[serde(deserialize_with = "some")]
+    pub(crate) automatic: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]

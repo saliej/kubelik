@@ -11,8 +11,9 @@ use serde::de::DeserializeOwned;
 
 use super::error::ConfigError;
 use super::model::{
-    AddonsConfig, ApiConfig, ConfigFile, ConfigOverrides, DatastoreConfig, EffectiveConfig,
-    LogFormat, LogLevel, Mode, Profile, ResolvedConfig, Source, deserialize_object,
+    AddonsConfig, ApiConfig, Channel, ConfigFile, ConfigOverrides, DatastoreConfig,
+    EffectiveConfig, LogFormat, LogLevel, Mode, Profile, ResolvedConfig, Source, UpdatesConfig,
+    deserialize_object,
 };
 use super::{
     CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_API_PORT,
@@ -38,6 +39,10 @@ const ENV_KEYS: &[&str] = &[
     "KNX_PROFILE",
     "KNX_SNAPSHOT_INTERVAL_MINUTES",
     "KNX_SNAPSHOT_RETENTION",
+    "KNX_UPDATE_AUTOMATIC",
+    "KNX_UPDATE_CHANNEL",
+    "KNX_UPDATE_PUBLIC_KEY",
+    "KNX_UPDATE_SOURCE",
 ];
 
 /// Capture the supported process environment without touching unrelated variables.
@@ -90,10 +95,12 @@ pub fn resolve_config(
         api: file_api,
         datastore: file_datastore,
         addons: file_addons,
+        updates: file_updates,
     } = file;
     let api = file_api.unwrap_or_default();
     let datastore = file_datastore.unwrap_or_default();
     let addons = file_addons.unwrap_or_default();
+    let updates = file_updates.unwrap_or_default();
 
     let (schema_version, schema_source) = match file_schema_version {
         Some(version) => (version, Source::File),
@@ -188,6 +195,41 @@ pub fn resolve_config(
         Source::Builtin,
     );
 
+    let (update_source, update_source_source) = select(
+        overrides.update_source.clone().map(Some),
+        env.get("KNX_UPDATE_SOURCE").cloned().map(Some),
+        updates.source.map(Some),
+        None,
+        Source::Builtin,
+    );
+    let (channel, channel_source) = select(
+        overrides.update_channel,
+        parse_env::<Channel>(env, "KNX_UPDATE_CHANNEL")?,
+        updates.channel,
+        Channel::Stable,
+        Source::Builtin,
+    );
+    let (public_key, public_key_source) = select(
+        overrides.update_public_key.clone().map(Some),
+        env.get("KNX_UPDATE_PUBLIC_KEY").cloned().map(Some),
+        updates.public_key.map(Some),
+        None,
+        Source::Builtin,
+    );
+    let (automatic, automatic_source) = select(
+        overrides.update_automatic,
+        parse_env::<bool>(env, "KNX_UPDATE_AUTOMATIC")?,
+        updates.automatic,
+        false,
+        Source::Builtin,
+    );
+    let updates = UpdatesConfig {
+        source: update_source.filter(|source| !source.is_empty()),
+        channel,
+        public_key: public_key.filter(|key| !key.is_empty()),
+        automatic,
+    };
+
     let (data_dir, data_dir_source) = if let Some(path) = &overrides.data_dir {
         (path.clone(), Source::Flag)
     } else if let Some(path) = env.get("KNX_DATA_DIR") {
@@ -210,6 +252,7 @@ pub fn resolve_config(
         port,
         snapshot_interval_minutes,
         snapshot_retention,
+        &updates,
     )?;
 
     let mut sources = BTreeMap::new();
@@ -233,6 +276,16 @@ pub fn resolve_config(
     sources.insert("addons.ingress".to_owned(), ingress_source);
     sources.insert("addons.loadBalancer".to_owned(), load_balancer_source);
     sources.insert("addons.storage".to_owned(), storage_source);
+    for (key, is_set, source) in [
+        ("source", updates.source.is_some(), update_source_source),
+        ("channel", true, channel_source),
+        ("publicKey", updates.public_key.is_some(), public_key_source),
+        ("automatic", true, automatic_source),
+    ] {
+        if is_set {
+            sources.insert(format!("updates.{key}"), source);
+        }
+    }
 
     let effective = EffectiveConfig {
         schema_version,
@@ -252,6 +305,7 @@ pub fn resolve_config(
             load_balancer,
             storage,
         },
+        updates,
     };
 
     Ok(ResolvedConfig {
@@ -426,6 +480,7 @@ fn validate(
     port: u16,
     snapshot_interval_minutes: u32,
     snapshot_retention: u32,
+    updates: &UpdatesConfig,
 ) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
     if *schema_version != SCHEMA_VERSION {
@@ -440,6 +495,22 @@ fn validate(
     }
     if snapshot_retention == 0 {
         issues.push("datastore.snapshotRetention: must be at least 1".to_owned());
+    }
+    match &updates.source {
+        Some(source) if !source.starts_with("https://") && !source.starts_with('/') => {
+            let expected = "must be a URL that starts with https://, or an absolute path";
+            issues.push(format!("updates.source: {expected} (got {source:?})"));
+        }
+        None if updates.automatic => {
+            issues.push("updates.automatic: needs updates.source".to_owned());
+        }
+        _ => {}
+    }
+    if let Some(key) = &updates.public_key
+        && minisign_verify::PublicKey::from_base64(key).is_err()
+    {
+        let expected = "must be the second line of a public key of minisign";
+        issues.push(format!("updates.publicKey: {expected}"));
     }
     if issues.is_empty() {
         Ok(())

@@ -770,3 +770,68 @@ fn enum_fields_accept_only_strings() {
         }
     }
 }
+
+#[test]
+fn updates_need_a_safe_source() {
+    let dir = tempdir();
+    let environment = env(&[("HOME", path_str(dir.path()))]);
+    let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    for (updates, problem) in [
+        (
+            r#"{"source": "https://example.org/konex"}"#.to_owned(),
+            None,
+        ),
+        (
+            r#"{"source": "/srv/konex", "automatic": true}"#.to_owned(),
+            None,
+        ),
+        (
+            format!(r#"{{"channel": "lts", "publicKey": "{key}"}}"#),
+            None,
+        ),
+        (
+            r#"{"source": "http://example.org"}"#.to_owned(),
+            Some("updates.source"),
+        ),
+        (r#"{"source": "konex"}"#.to_owned(), Some("updates.source")),
+        (
+            r#"{"automatic": true}"#.to_owned(),
+            Some("updates.automatic"),
+        ),
+        (
+            r#"{"publicKey": "key"}"#.to_owned(),
+            Some("updates.publicKey"),
+        ),
+        (r#"{"channel": "nightly"}"#.to_owned(), Some("nightly")),
+        (r#"{"url": "/srv"}"#.to_owned(), Some("url")),
+    ] {
+        let file = write_config(&dir, "config.json", &format!(r#"{{"updates": {updates}}}"#));
+        let result = resolve_with_file(&file, &environment).map_err(|error| error.to_string());
+        match (result, problem) {
+            (Ok(_), None) => {}
+            (Err(error), Some(problem)) => assert!(error.contains(problem), "{updates}: {error}"),
+            (result, _) => panic!("{updates}: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn update_settings_follow_the_precedence() {
+    let dir = tempdir();
+    let file = write_config(
+        &dir,
+        "config.json",
+        r#"{"updates": {"source": "/file", "channel": "lts"}}"#,
+    );
+    let environment = env(&[
+        ("HOME", path_str(dir.path())),
+        ("KNX_UPDATE_SOURCE", "/environment"),
+        ("KNX_UPDATE_AUTOMATIC", "true"),
+    ]);
+    let config = resolve_with_file(&file, &environment).expect("resolve");
+    let updates = &config.effective.updates;
+    assert_eq!(updates.source.as_deref(), Some("/environment"));
+    assert_eq!(updates.channel.to_string(), "lts");
+    assert!(updates.automatic);
+    assert_eq!(config.sources["updates.channel"], Source::File);
+}

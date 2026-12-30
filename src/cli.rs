@@ -17,10 +17,11 @@ use crate::agent::namespace::{self, Internal};
 use crate::backup::{self, BackupError};
 use crate::client::{self, ClientError};
 use crate::config::{
-    ConfigError, ConfigOverrides, EffectiveConfig, LogFormat, LogLevel, Mode, Profile,
+    Channel, ConfigError, ConfigOverrides, EffectiveConfig, LogFormat, LogLevel, Mode, Profile,
     ResolvedConfig, Source, process_environment, resolve_config, unknown_environment_keys,
 };
 use crate::server::{self, ServerError};
+use crate::upgrade::{self, HEALTH_TIMEOUT, Outcome, Release, Request, UpgradeError};
 use crate::{debug, doctor};
 
 #[derive(Debug, Parser)]
@@ -40,7 +41,11 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print the knx version
-    Version,
+    Version {
+        /// Print more details as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the Konex server
     Server,
     /// Show whether the server and its add-ons work
@@ -80,6 +85,30 @@ enum Command {
     ///
     /// The server must not run. The present state stays in the data directory with another name.
     Restore { path: PathBuf },
+    /// Install a newer version, and return to the present one if it does not work
+    ///
+    /// Containers continue meanwhile. The files of the previous version stay for knx rollback.
+    Upgrade {
+        /// A release archive, with SHA256SUMS and SHA256SUMS.minisig next to it
+        ///
+        /// Without it, the latest version comes from the source in the configuration.
+        archive: Option<PathBuf>,
+        /// Accept files without a signature
+        #[arg(long)]
+        allow_unsigned: bool,
+        /// How many seconds the new version gets until everything works that worked before
+        #[arg(long, value_name = "SECONDS", default_value_t = HEALTH_TIMEOUT)]
+        health_timeout: u32,
+    },
+    /// Return to the version before the last upgrade
+    Rollback {
+        /// Return to the state before the upgrade if the previous version cannot read the present one
+        #[arg(long)]
+        discard_changes: bool,
+    },
+    /// Return to the previous version if the new one does not start. For the service.
+    #[command(hide = true)]
+    Guard,
     /// Manage the certificates of the cluster
     Cert {
         #[command(subcommand)]
@@ -192,6 +221,22 @@ struct GlobalOverrides {
     /// Create volumes in directories of this node by default: true or false
     #[arg(long, global = true, value_name = "BOOL")]
     addon_storage: Option<bool>,
+
+    /// Where new versions come from: a URL or a directory
+    #[arg(long, global = true, value_name = "URL")]
+    update_source: Option<String>,
+
+    /// Which versions to install: edge, stable, or lts
+    #[arg(long, global = true, value_enum)]
+    update_channel: Option<Channel>,
+
+    /// The key of minisign that signs new versions
+    #[arg(long, global = true, value_name = "KEY")]
+    update_public_key: Option<String>,
+
+    /// Install new versions without being asked: true or false
+    #[arg(long, global = true, value_name = "BOOL")]
+    update_automatic: Option<bool>,
 }
 
 impl From<GlobalOverrides> for ConfigOverrides {
@@ -211,6 +256,10 @@ impl From<GlobalOverrides> for ConfigOverrides {
             addon_ingress: value.addon_ingress,
             addon_load_balancer: value.addon_load_balancer,
             addon_storage: value.addon_storage,
+            update_source: value.update_source,
+            update_channel: value.update_channel,
+            update_public_key: value.update_public_key,
+            update_automatic: value.update_automatic,
         }
     }
 }
@@ -234,6 +283,8 @@ enum CliError {
     Client(#[from] ClientError),
     #[error(transparent)]
     Backup(#[from] BackupError),
+    #[error(transparent)]
+    Upgrade(#[from] UpgradeError),
 }
 
 #[derive(Serialize)]
@@ -270,12 +321,13 @@ where
 
 fn execute(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
-        Command::Version => {
+        Command::Version { json: false } => {
             write_stdout(format!("knx {VERSION}\n").as_bytes())?;
         }
+        Command::Version { json: true } => write_json(&Release::own())?,
         Command::Server => {
             let resolved = resolve(cli.overrides)?;
-            server::run(&resolved.effective)?;
+            server::run(&resolved)?;
         }
         Command::Status { json } => {
             let status = client::status(&resolve(cli.overrides)?.effective)?;
@@ -338,6 +390,47 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
                 );
             }
             write_stdout(text.as_bytes())?;
+        }
+        Command::Upgrade {
+            archive,
+            allow_unsigned,
+            health_timeout,
+        } => {
+            let source = match archive {
+                Some(path) => upgrade::Source::Archive(path),
+                None => upgrade::Source::Channel,
+            };
+            let request = Request {
+                source,
+                allow_unsigned,
+                health_timeout,
+            };
+            let outcome = upgrade::upgrade(&resolve(cli.overrides)?, &request, &mut print_step)?;
+            let text = match outcome {
+                Outcome::UpToDate => format!("Konex {VERSION} is the latest version\n"),
+                Outcome::Running(version) => format!("Konex {version} works\n"),
+                Outcome::Installed(version) => {
+                    format!("Konex {version} is installed; start the server again to use it\n")
+                }
+            };
+            write_stdout(text.as_bytes())?;
+        }
+        Command::Rollback { discard_changes } => {
+            let config = resolve(cli.overrides)?;
+            let (version, is_running) =
+                upgrade::rollback(&config, discard_changes, &mut print_step)?;
+            let text = if is_running {
+                format!("Konex {version} works again\n")
+            } else {
+                format!("Konex {version} is back; start the server to use it\n")
+            };
+            write_stdout(text.as_bytes())?;
+        }
+        Command::Guard => {
+            if let Some(problem) = upgrade::guard(&resolve(cli.overrides)?.effective)? {
+                let text = format!("the new version did not work: {problem}; {VERSION} is back\n");
+                write_stdout(text.as_bytes())?;
+            }
         }
         Command::Cert {
             command: CertCommand::Rotate { all },
@@ -413,6 +506,11 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Tell the user what happens at the moment.
+fn print_step(step: &str) {
+    let _ = write_stdout(format!("{step}\n").as_bytes());
 }
 
 /// Resolve the configuration, warning about variables that have no effect.

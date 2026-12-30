@@ -18,7 +18,7 @@ use super::{Revision, StoreError};
 
 /// Marks the file as a Konex datastore ("KNEX").
 const APPLICATION_ID: i64 = 0x4b4e_4558;
-const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Entry N upgrades schema version N to N + 1. Released entries must never change.
 const MIGRATIONS: [&str; 3] = [
@@ -758,6 +758,15 @@ fn initialize(connection: &mut Connection, path: &Path) -> Result<(), StoreError
         transaction.commit()?;
     }
     Ok(())
+}
+
+/// The schema version of a datastore, which can be newer than this program.
+pub(crate) fn schema(path: &Path) -> Result<i64, StoreError> {
+    // Gives a clearer error than SQLite if the file is missing.
+    File::open(path).map_err(StoreError::io(path))?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags)?;
+    schema_version(&connection).map_err(|error| corruption(error, path))
 }
 
 fn schema_version(connection: &Connection) -> Result<i64, StoreError> {

@@ -17,5 +17,9 @@
     "ingress": true,
     "loadBalancer": true,
     "storage": true
+  },
+  "updates": {
+    "channel": "stable",
+    "automatic": false
   }
 }

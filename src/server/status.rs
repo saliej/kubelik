@@ -10,6 +10,7 @@ use crate::addons::{self, State};
 use crate::agent::STARTING;
 use crate::api::document::{at, format_time, items, text};
 use crate::api::{ApiError, Filter, NODES, Scope, short_duration};
+use crate::upgrade::{self, UPDATES};
 use crate::{KUBERNETES_VERSION, VERSION};
 
 pub(crate) const PATH: &str = "/konex/v1/status";
@@ -28,6 +29,12 @@ pub(super) struct Component {
 }
 
 pub(super) async fn respond(Shared(state): Shared<AppState>) -> Result<Json<Value>, ApiError> {
+    current(&state).await.map(Json)
+}
+
+/// The present state of all parts.
+pub(super) async fn current(state: &AppState) -> Result<Value, ApiError> {
+    let state = state.clone();
     blocking(move || {
         let components = components(&state)?;
         let mut addons = addons::status(&state.registry, state.addons.as_ref())?;
@@ -55,14 +62,14 @@ pub(super) async fn respond(Shared(state): Shared<AppState>) -> Result<Json<Valu
                 })
             })
             .collect();
-        Ok(Json(json!({
+        Ok(json!({
             "version": VERSION,
             "kubernetesVersion": KUBERNETES_VERSION,
             "startedAt": format_time(state.telemetry.started()),
             "state": worst(states),
             "components": components,
             "addons": addons,
-        })))
+        }))
     })
     .await
 }
@@ -113,6 +120,7 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
         datastore,
         describe_snapshots(state)?,
         describe_certificates(state, OffsetDateTime::now_utc()),
+        describe_updates(state),
         reported("controllers"),
     ];
     if state.access.is_none() {
@@ -138,6 +146,16 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
     }
     components.push(metrics);
     Ok(components)
+}
+
+fn describe_updates(state: &AppState) -> Component {
+    let (part, message) =
+        upgrade::describe(&state.data_dir, &state.updates, state.has_update_source);
+    Component {
+        name: UPDATES,
+        state: part,
+        message,
+    }
 }
 
 fn describe_certificates(state: &AppState, now: OffsetDateTime) -> Component {

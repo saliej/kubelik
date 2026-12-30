@@ -113,7 +113,8 @@ fn config_show_returns_effective_defaults_as_json() {
             "snapshotIntervalMinutes": 60,
             "snapshotRetention": 24
         },
-        "addons": { "dns": true, "ingress": true, "loadBalancer": true, "storage": true }
+        "addons": { "dns": true, "ingress": true, "loadBalancer": true, "storage": true },
+        "updates": { "channel": "stable", "automatic": false }
     });
     assert_eq!(stdout_json(&output), expected);
     assert!(output.stderr.is_empty());
@@ -162,7 +163,8 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
             "snapshotIntervalMinutes": 60,
             "snapshotRetention": 24
         },
-        "addons": { "dns": true, "ingress": true, "loadBalancer": true, "storage": true }
+        "addons": { "dns": true, "ingress": true, "loadBalancer": true, "storage": true },
+        "updates": { "channel": "stable", "automatic": false }
     });
     assert_eq!(json["config"], expected_config);
     assert_eq!(json["configFile"], json!(config.display().to_string()));
@@ -182,7 +184,9 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
             "addons.dns": "builtin",
             "addons.ingress": "builtin",
             "addons.loadBalancer": "builtin",
-            "addons.storage": "builtin"
+            "addons.storage": "builtin",
+            "updates.channel": "builtin",
+            "updates.automatic": "builtin"
         })
     );
     assert!(output.stderr.is_empty());
@@ -247,7 +251,8 @@ fn config_show_honors_flag_env_file_precedence() {
             "snapshotIntervalMinutes": 15,
             "snapshotRetention": 7
         },
-        "addons": { "dns": false, "ingress": false, "loadBalancer": false, "storage": false }
+        "addons": { "dns": false, "ingress": false, "loadBalancer": false, "storage": false },
+        "updates": { "channel": "stable", "automatic": false }
     });
     assert_eq!(json["config"], expected_config);
     assert_eq!(
@@ -266,7 +271,9 @@ fn config_show_honors_flag_env_file_precedence() {
             "addons.dns": "env",
             "addons.ingress": "env",
             "addons.loadBalancer": "env",
-            "addons.storage": "env"
+            "addons.storage": "env",
+            "updates.channel": "builtin",
+            "updates.automatic": "builtin"
         })
     );
 }
@@ -296,7 +303,9 @@ fn config_show_sources_without_config_reports_derived_and_builtin_origins() {
             "addons.dns": "builtin",
             "addons.ingress": "builtin",
             "addons.loadBalancer": "builtin",
-            "addons.storage": "builtin"
+            "addons.storage": "builtin",
+            "updates.channel": "builtin",
+            "updates.automatic": "builtin"
         })
     );
     assert_eq!(json["config"]["dataDir"], json!(env.data_dir_string()));
