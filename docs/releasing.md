@@ -10,7 +10,7 @@ Background: [ADR 0005](decisions/0005-release-artifacts-and-signing.md).
 - Internet access on the first run: the script downloads a pinned Zig, which compiles the C code, to
   `target/tools/`, and the [container runtime](decisions/0011-container-runtime.md) to
   `target/payload/`
-- `minisign`, only for signing
+- `minisign` 2, only for signing
 
 ## Build
 
@@ -49,7 +49,8 @@ This is necessary once, before the first release:
 minisign -G -p packaging/konex.pub -s ~/.minisign/konex.key
 ```
 
-It asks for a password, which encrypts the secret key. Commit `packaging/konex.pub`. The secret key and its password
+It asks for a password, which encrypts the secret key. Signatures of such a key are also safe from quantum computers,
+but only version 2 of `minisign` can check them. `knx` can as well. Commit `packaging/konex.pub`. The secret key and its password
 must never be in the repository or in CI. Keep a copy of both in different places, one of them offline.
 
 Programs accept upgrades from one key only. If the key is lost or stolen, create another one, and publish it through a
@@ -66,7 +67,8 @@ MINISIGN_SECRET_KEY=~/.minisign/konex.key scripts/build-release.sh
 The public key belongs in `packaging/konex.pub`. The build adds it to the programs, which then only accept
 upgrades with a signature of this key. Without the file, users have to set `updates.publicKey`.
 
-This rebuilds the archives and writes `dist/SHA256SUMS.minisig`. Publish all files in `dist/`: the
+This rebuilds the archives, asks for the password at the end, writes `dist/SHA256SUMS.minisig`, and checks it with
+`packaging/konex.pub`. Publish all files in `dist/`: the
 license of nftables requires that `knx-VERSION-sources.tar` is available with the archives.
 
 ## Publish
@@ -94,6 +96,6 @@ For the container images, `docker load` and `docker push` publish them at a regi
 ## Verify
 
 ```sh
-minisign -V -p konex.pub -m SHA256SUMS
+minisign -V -p konex.pub -m SHA256SUMS -x SHA256SUMS.minisig    # needs minisign 2
 sha256sum --check --ignore-missing SHA256SUMS
 ```

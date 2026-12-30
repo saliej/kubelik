@@ -39,7 +39,7 @@ Phase 0 includes a spike to show how they are built and signed.
 
 ## Follow-ups
 
-- Generate the release key and put its public half in `packaging/konex.pub` before the first public release.
+- Done: the public half of the release key is in `packaging/konex.pub`. It has the format of minisign 2 (SLH-DSA).
   `knx upgrade` checks signatures since ADR 0040.
 - Done: the license is Apache-2.0, as for Kubernetes and containerd. It is part of the archives and images. Bundled
   programs keep their own licenses.

@@ -284,7 +284,7 @@ gaps are published.
   known gaps.
 - Reproducible release builds with checksums/signatures; installer; container image.
 - Tag v0.1 (single-node, rootless-first, documented limits).
-- All of this is done (ADRs 0051 and 0052), except the tag, which needs a key for signatures.
+- All of this is done (ADRs 0051 and 0052), except the tag.
 
 **Exit criteria:** Release pipeline works; budgets are met or deviations documented;
 install/upgrade/rollback/e2e/chaos suites are green; security and correctness reviews complete.
@@ -428,7 +428,6 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Create the key for signatures (`packaging/konex.pub`), see [releasing](releasing.md#create-the-key).
-2. Push to a remote repository, and confirm that all CI workflows pass.
-3. Build slirp4netns from source, or publish the sources of the libraries in it (ADR 0011).
-4. Tag and publish v0.1.
+1. Push to a remote repository, and confirm that all CI workflows pass.
+2. Build slirp4netns from source, or publish the sources of the libraries in it (ADR 0011).
+3. Tag and publish v0.1.

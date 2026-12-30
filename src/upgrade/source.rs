@@ -380,7 +380,8 @@ mod tests {
         assert_eq!(error.to_string(), "it is too large");
     }
 
-    /// Both were created with minisign.
+    /// All were created with minisign: the first ones with a key of version 1, and the others with one
+    /// of version 2, which is safe from quantum computers.
     #[test]
     fn signatures_are_checked() {
         let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
@@ -388,20 +389,28 @@ mod tests {
              RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
              trusted comment: timestamp:1556193335\tfile:test\n\
              y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==";
-        let key = PublicKey::from_base64(key).expect("key");
+        let new_key = "U0xYzY/diR2S6BYbzMYXFtIEMwrIsS8/R8/EF/+dBH2YqNWIsiP+5koE";
+        let new_signature = include_str!("test.minisig");
         let request = |allow_unsigned| Request {
             source: Source::Channel,
             allow_unsigned,
             health_timeout: 1,
         };
-        let verify = |checksums: Option<&[u8]>, signature: Option<&str>, allow| {
-            let signature = signature.map(str::as_bytes);
-            verify(Some(&key), checksums, signature, &request(allow)).is_ok()
-        };
-        assert!(verify(Some(b"test"), Some(signature), false));
-        assert!(!verify(Some(b"tesT"), Some(signature), false));
-        assert!(!verify(Some(b"tesT"), Some(signature), true), "never");
-        assert!(!verify(Some(b"test"), None, false));
-        assert!(verify(Some(b"test"), None, true));
+        for (key, signature, other) in [
+            (key, signature, new_signature),
+            (new_key, new_signature, signature),
+        ] {
+            let key = PublicKey::from_base64(key).expect("key");
+            let verify = |checksums: Option<&[u8]>, signature: Option<&str>, allow| {
+                let signature = signature.map(str::as_bytes);
+                verify(Some(&key), checksums, signature, &request(allow)).is_ok()
+            };
+            assert!(verify(Some(b"test"), Some(signature), false));
+            assert!(!verify(Some(b"tesT"), Some(signature), false));
+            assert!(!verify(Some(b"tesT"), Some(signature), true), "never");
+            assert!(!verify(Some(b"test"), Some(other), true), "another key");
+            assert!(!verify(Some(b"test"), None, false));
+            assert!(verify(Some(b"test"), None, true));
+        }
     }
 }

@@ -19,7 +19,8 @@ export KONEX_VERSION=$version
 if [ -f packaging/konex.pub ]; then
     KONEX_PUBLIC_KEY=$(sed -n 2p packaging/konex.pub | tr -d '\r')
     # Otherwise the mistake only shows when somebody upgrades from this release.
-    if ! [[ $KONEX_PUBLIC_KEY =~ ^RW[A-Za-z0-9+/]{54}$ ]]; then
+    # The first bytes are Ed, or SL for the keys of minisign 2 that are safe from quantum computers.
+    if ! [[ $KONEX_PUBLIC_KEY =~ ^(RW[Q-T]|U0[w-z])[A-Za-z0-9+/]{53}$ ]]; then
         echo "error: the second line of packaging/konex.pub is not a public key of minisign" >&2
         exit 1
     fi
@@ -119,7 +120,11 @@ cd "$dist"
 sha256sum knx-*.tar.gz knx-*.tar >SHA256SUMS
 
 if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
-    minisign -S -H -s "$MINISIGN_SECRET_KEY" -m SHA256SUMS -t "konex $version"
+    # The name of the signature would depend on the kind of the key.
+    minisign -S -s "$MINISIGN_SECRET_KEY" -m SHA256SUMS -x SHA256SUMS.minisig -t "konex $version"
+    if [ -n "${KONEX_PUBLIC_KEY:-}" ]; then
+        minisign -V -P "$KONEX_PUBLIC_KEY" -m SHA256SUMS -x SHA256SUMS.minisig
+    fi
 fi
 
 cat SHA256SUMS
