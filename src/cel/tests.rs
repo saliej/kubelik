@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::*;
 
-fn environment() -> Environment {
+pub(super) fn environment() -> Environment {
     let field = |name: &str, kind| {
         let name = name.to_owned();
         (name.clone().into(), Field { name, kind })
@@ -42,7 +42,7 @@ fn environment() -> Environment {
     }
 }
 
-fn variables() -> Vec<(&'static str, Value)> {
+pub(super) fn variables() -> Vec<(&'static str, Value)> {
     let environment = environment();
     let own = json!({
         "text": "Hello, \u{e4}pfel", "number": 3, "ratio": 2, "numbers": [1, 2, 3],

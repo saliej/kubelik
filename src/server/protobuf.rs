@@ -306,6 +306,7 @@ fn value(kind: &str, wire: Wire, depth: usize) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz::repeat;
 
     fn number(field: u8, value: u8) -> Vec<u8> {
         vec![field << 3, value]
@@ -440,5 +441,23 @@ mod tests {
         assert!(decode(&body("apps/v2", "Deployment", &[])).is_err());
         assert!(decode(&body("v1", "Pod", &number(1, 1))).is_err());
         assert!(decode(&body("v1", "Pod", &bytes(1, bytes(1, [0xff])))).is_err());
+    }
+
+    #[test]
+    fn random_bodies_never_panic() {
+        let port = [bytes(1, "http"), number(3, 80), bytes(4, bytes(3, "web"))].concat();
+        let spec = [
+            bytes(1, port),
+            bytes(2, [bytes(1, "app"), bytes(2, "a")].concat()),
+        ]
+        .concat();
+        let service = [bytes(1, bytes(1, "web")), bytes(2, spec)].concat();
+        let good = body("v1", "Service", &service);
+        assert!(decode(&good).is_ok());
+        repeat(20_000, |random| {
+            let mut damaged = good.clone();
+            random.damage_bytes(&mut damaged);
+            let _ = decode(&damaged);
+        });
     }
 }

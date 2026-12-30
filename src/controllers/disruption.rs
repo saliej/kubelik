@@ -87,7 +87,7 @@ fn reconcile_one(
     let previous = at(budget, &["status", "disruptedPods"]).as_object();
     for (pod_name, time) in previous.into_iter().flatten() {
         let time_of = time.as_str().and_then(parse_timestamp);
-        if let Some(end) = time_of.map(|time| time + EVICTION_LIMIT)
+        if let Some(end) = time_of.map(|time| time.saturating_add(EVICTION_LIMIT))
             && end > pass.now
             && pods
                 .iter()

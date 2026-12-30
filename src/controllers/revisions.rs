@@ -51,7 +51,8 @@ pub(super) fn update(
     template["$patch"] = "replace".into();
     let data = json!({"spec": {"template": template}});
 
-    let next = own.last().map_or(0, |last| number(last, &["revision"])) + 1;
+    let last = own.last().map_or(0, |last| number(last, &["revision"]));
+    let next = last.saturating_add(1);
     if let Some(position) = own.iter().position(|revision| revision["data"] == data) {
         let mut revision = own.remove(position);
         if position < own.len() {

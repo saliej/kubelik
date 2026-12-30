@@ -18,6 +18,8 @@ pub mod datastore;
 mod debug;
 mod doctor;
 mod files;
+#[cfg(test)]
+mod fuzz;
 pub mod kubeconfig;
 pub mod pki;
 pub mod server;

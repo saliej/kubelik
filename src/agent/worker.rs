@@ -511,7 +511,7 @@ impl Worker {
                 target.event("FailedPreStopHook", message).await;
             }
         }
-        let limit = seconds_until(start + Duration::seconds(grace));
+        let limit = seconds_until(start.saturating_add(Duration::seconds(grace)));
         // Afterwards, the container has to stop in any case.
         let _ = timeout(StdDuration::from_secs(limit.unsigned_abs()), turn).await;
         let used = (OffsetDateTime::now_utc() - start).whole_seconds();

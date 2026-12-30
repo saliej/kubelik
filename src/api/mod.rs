@@ -19,6 +19,8 @@ pub(crate) mod event;
 mod fields;
 mod flow_control;
 pub(crate) mod format;
+#[cfg(test)]
+mod fuzz;
 mod helm;
 mod json_path;
 mod lease;

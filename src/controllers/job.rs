@@ -301,7 +301,8 @@ fn limit_per_index(job: &Value) -> Option<i64> {
 
 fn annotated(pod: &Value, key: &str) -> i64 {
     let count = text(pod, &["metadata", "annotations", key]);
-    count.parse().unwrap_or(0)
+    // Users can change it.
+    count.parse().unwrap_or(0).clamp(0, 1 << 32)
 }
 
 /// The number of Pods with the same index before this one.
@@ -581,7 +582,7 @@ fn scale(
                 if let Some(index) = index(pod)
                     && !used.contains(&index)
                     && let Some(end) = finished_at(pod)
-                    && let time = end + delay(annotated(pod, FAILURES) + 1)
+                    && let time = end.saturating_add(delay(annotated(pod, FAILURES) + 1))
                     && time > pass.now
                 {
                     pass.wake_at(time);
@@ -649,7 +650,7 @@ fn retry_at(own: &[&Value]) -> Option<OffsetDateTime> {
     let (count, last) = failures.fold((0, None), |(count, last), time| {
         (count + 1, last.max(Some(time)))
     });
-    Some(last? + delay(count))
+    Some(last?.saturating_add(delay(count)))
 }
 
 fn finished_at(pod: &Value) -> Option<OffsetDateTime> {

@@ -14,6 +14,8 @@ mod daemon_set;
 mod deployment;
 mod disruption;
 mod endpoints;
+#[cfg(test)]
+pub(crate) mod fuzz;
 mod garbage;
 mod job;
 mod pods;
