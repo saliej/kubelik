@@ -34,6 +34,7 @@ PACKAGES = [
     "rbac",
     "scheduling",
     "storage",
+    "storagemigration",
 ]
 SCALARS = {
     "string": "string",
@@ -107,7 +108,7 @@ def main():
         name, _, version = package.partition("/")
         # Only packages with several versions need the version in their name.
         files[name + version] = [api / name / (version or "v1") / "types.go"]
-    files["meta"] = [machinery / "pkg/apis/meta/v1/types.go"]
+    files["meta"] = [machinery / "pkg/apis/meta/v1" / name for name in ("types.go", "group_version.go")]
     files["apiextensions"] = [
         extensions / "pkg/apis/apiextensions/v1" / name
         for name in ("types.go", "types_jsonschema.go")

@@ -13,7 +13,7 @@ use crate::config::EffectiveConfig;
 const NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
 
 /// Types whose objects the cluster makes and removes by itself, or that describe this machine.
-const SKIPPED: [(&str, &str); 11] = [
+const SKIPPED: [(&str, &str); 12] = [
     ("", "events"),
     ("", "nodes"),
     ("", "componentstatuses"),
@@ -25,6 +25,8 @@ const SKIPPED: [(&str, &str); 11] = [
     ("storage.k8s.io", "volumeattachments"),
     ("storage.k8s.io", "csistoragecapacities"),
     ("resource.k8s.io", "resourceslices"),
+    // A migration is done once, in the cluster that it was meant for.
+    ("storagemigration.k8s.io", "storageversionmigrations"),
 ];
 
 /// Annotations that the cluster or kubectl write.

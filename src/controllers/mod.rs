@@ -18,6 +18,7 @@ mod endpoints;
 pub(crate) mod fuzz;
 mod garbage;
 mod job;
+mod migration;
 mod pods;
 mod quota;
 mod recorder;
@@ -160,7 +161,7 @@ impl Pass<'_> {
 type Controller = fn(&mut Pass, &Settings) -> Result<(), ApiError>;
 
 /// All controllers, in the order in which they run.
-const CONTROLLERS: [(&str, Controller); 19] = [
+const CONTROLLERS: [(&str, Controller); 20] = [
     ("garbage", |pass, _| garbage::collect(pass)),
     // Before Pods can start, because they need the certificate authority.
     ("service accounts", |pass, settings| {
@@ -197,6 +198,9 @@ const CONTROLLERS: [(&str, Controller); 19] = [
     ("endpoints", |pass, _| endpoints::reconcile(pass)),
     ("disruption budgets", |pass, _| disruption::reconcile(pass)),
     ("quotas", |pass, _| quota::reconcile(pass)),
+    ("storage version migrations", |pass, _| {
+        migration::reconcile(pass)
+    }),
 ];
 
 /// Run every controller once. Returns when to run them again even if nothing changes.

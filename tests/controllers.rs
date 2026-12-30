@@ -9,7 +9,7 @@ use kubelik::api::{
     NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS,
     PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
     RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
-    STORAGE_CLASSES, Scope,
+    STORAGE_CLASSES, STORAGE_VERSION_MIGRATIONS, Scope,
 };
 use kubelik::auth::{Authority, Issuer};
 use kubelik::config::AddonsConfig;
@@ -3482,4 +3482,84 @@ fn deletions_do_not_need_a_conversion() {
         ["one", "other", "own", "shared"].map(left),
         [false, true, false, true]
     );
+}
+
+#[test]
+fn migrations_store_objects_in_the_current_version() {
+    let cluster = Cluster::new();
+    let schema = json!({"openAPIV3Schema": {"type": "object",
+        "x-kubernetes-preserve-unknown-fields": true}});
+    let version = |name: &str, storage: bool| json!({"name": name, "served": true, "storage": storage, "schema": schema});
+    let names = json!({"plural": "widgets", "kind": "Widget"});
+    let definition = |versions: Value| {
+        json!({"metadata": {"name": "widgets.example.org"}, "spec": {
+            "group": "example.org", "scope": "Namespaced", "names": names, "versions": versions,
+        }})
+    };
+    cluster.create(
+        &CUSTOM_RESOURCE_DEFINITIONS,
+        definition(json!([version("v1", true)])),
+    );
+    let old = cluster
+        .registry
+        .types()
+        .find("example.org", "v1", "widgets");
+    let old = old.expect("the type");
+    for name in ["a", "b"] {
+        cluster.create(old, json!({"metadata": {"name": name}}));
+    }
+    let versions = json!({"spec": {"versions": [version("v1", false), version("v2", true)]}});
+    cluster.patch(
+        &CUSTOM_RESOURCE_DEFINITIONS,
+        "widgets.example.org",
+        Part::Main,
+        versions,
+    );
+    let stored = |name: &str| {
+        let key = kubelik::datastore::ResourceKey::new("example.org", "widgets", "default", name);
+        let object = cluster.registry.store().get(&key).expect("get");
+        object.expect("object").value["apiVersion"].clone()
+    };
+    assert_eq!(stored("a"), "example.org/v1");
+
+    let migration = |name: &str, resource: &str| {
+        json!({"metadata": {"name": name},
+            "spec": {"resource": {"group": "example.org", "resource": resource}}})
+    };
+    cluster.create(&STORAGE_VERSION_MIGRATIONS, migration("widgets", "widgets"));
+    cluster.create(&STORAGE_VERSION_MIGRATIONS, migration("missing", "gadgets"));
+    cluster.run(|_| {});
+    assert_eq!(stored("a"), "example.org/v2");
+    assert_eq!(stored("b"), "example.org/v2");
+    let status = |name: &str| {
+        let migration = cluster.get(&STORAGE_VERSION_MIGRATIONS, name);
+        let conditions = migration["status"]["conditions"].as_array().cloned();
+        let conditions = conditions.unwrap_or_default();
+        let states: Vec<String> = conditions
+            .iter()
+            .map(|condition| {
+                format!(
+                    "{}={}",
+                    condition["type"].as_str().unwrap_or(""),
+                    condition["status"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        (states, migration["status"]["resourceVersion"].clone())
+    };
+    let (states, revision) = status("widgets");
+    assert_eq!(states, ["Running=False", "Succeeded=True"]);
+    assert!(
+        revision
+            .as_str()
+            .is_some_and(|revision| !revision.is_empty())
+    );
+    let (states, revision) = status("missing");
+    assert_eq!(states, ["Running=False", "Failed=True"]);
+    assert!(revision.is_null());
+
+    // A migration that ended stays as it is.
+    let before = cluster.get(&STORAGE_VERSION_MIGRATIONS, "widgets");
+    cluster.run(|_| {});
+    assert_eq!(cluster.get(&STORAGE_VERSION_MIGRATIONS, "widgets"), before);
 }

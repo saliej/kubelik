@@ -29,6 +29,7 @@ use k8s_openapi::api::scheduling::v1::PriorityClass;
 use k8s_openapi::api::storage::v1::{
     CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment, VolumeAttributesClass,
 };
+use k8s_openapi::api::storagemigration::v1::StorageVersionMigration;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::kube_aggregator::pkg::apis::apiregistration::v1::APIService;
 use serde::Serialize;
@@ -39,8 +40,8 @@ use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
     aggregation, autoscaling, batch, configuration, disruption, event, flow_control, helm, lease,
-    limits, namespace, networking, node, pod, policies, priority, quota, rbac, registration,
-    runtime_class, service, storage, workload,
+    limits, migration, namespace, networking, node, pod, policies, priority, quota, rbac,
+    registration, runtime_class, service, storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -738,6 +739,18 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static STORAGE_VERSION_MIGRATIONS: Resource = Resource {
+    group: migration::GROUP,
+    kind: "StorageVersionMigration",
+    plural: "storageversionmigrations",
+    singular: "storageversionmigration",
+    namespaced: false,
+    decode: decode::<StorageVersionMigration>,
+    validate: migration::validate,
+    validate_update: migration::validate_update,
+    ..BASE
+};
+
 pub static MUTATING_WEBHOOKS: Resource = Resource {
     group: registration::GROUP,
     kind: "MutatingWebhookConfiguration",
@@ -868,7 +881,7 @@ pub static PRIORITY_LEVELS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 54] = [
+pub static RESOURCES: [&Resource; 55] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -923,6 +936,7 @@ pub static RESOURCES: [&Resource; 54] = [
     &STORAGE_CLASSES,
     &VOLUME_ATTACHMENTS,
     &VOLUME_ATTRIBUTES_CLASSES,
+    &STORAGE_VERSION_MIGRATIONS,
 ];
 
 /// A question to the server. It is answered immediately and not stored.
