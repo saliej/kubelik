@@ -316,6 +316,10 @@ fn check_lingering() -> Finding {
 }
 
 fn check_permissions(data_dir: &Path) -> Finding {
+    if fs::metadata(data_dir).is_ok_and(|metadata| metadata.permissions().mode() & 0o077 != 0) {
+        let path = data_dir.display();
+        return failed(format!("others can access {path}; run: chmod 700 {path}"));
+    }
     let entries = pki::files(&data_dir.join("pki")).unwrap_or_default();
     let private = entries
         .into_iter()

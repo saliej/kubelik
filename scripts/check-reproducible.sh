@@ -9,7 +9,7 @@ work=$PWD/target/reproducible
 rm -rf "$work"
 mkdir -p "$work"
 
-# The second directory has a longer name, and starts without anything from the first one.
+# The second build has a longer path and another umask, and starts without anything from the first one.
 for copy in first second-with-another-name; do
     git clone --quiet --no-hardlinks . "$work/$copy"
     mkdir -p "$work/tmp-$copy"
@@ -17,6 +17,7 @@ for copy in first second-with-another-name; do
     (
         cd "$work/$copy"
         unset CARGO_TARGET_DIR KONEX_DIST KONEX_VERSION SOURCE_DATE_EPOCH MINISIGN_SECRET_KEY
+        [ "$copy" = first ] || umask 077
         TMPDIR=$work/tmp-$copy scripts/build-release.sh "$@"
     ) >"$work/$copy.log" 2>&1 || {
         tail -n 20 "$work/$copy.log" >&2

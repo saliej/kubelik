@@ -44,7 +44,8 @@ one node, no process for either of them, and also has to work for regular users.
 - Session affinity has no timeout, and changes when the number of Pods changes.
 - `externalTrafficPolicy` and `internalTrafficPolicy` have no effect, because there is only one node.
   Client addresses are always preserved in rootful mode. Nothing answers at `healthCheckNodePort`.
-- Node ports also work at 127.0.0.1. Packets from other hosts to loopback addresses are dropped.
+- Node ports also work at 127.0.0.1. Packets from other hosts and Pods to loopback addresses are dropped,
+  also if a rule changed their address. Endpoints and external addresses cannot be loopback, link-local, or multicast.
 
 ## Limitations
 

@@ -329,10 +329,10 @@ pub(super) fn validate(service: &Value, causes: &mut Vec<Cause>) {
     for (index, address) in items(at(spec, &["externalIPs"])).iter().enumerate() {
         let is_valid = address
             .as_str()
-            .is_some_and(|address| address.parse::<IpAddr>().is_ok());
+            .is_some_and(|address| address.parse().is_ok_and(|address| !is_special(address)));
         if !is_valid {
             let field = format!("spec.externalIPs[{index}]");
-            causes.push(Cause::invalid(field, address, "must be a valid IP address"));
+            causes.push(Cause::invalid(field, address, SPECIAL));
         }
     }
 
@@ -474,6 +474,27 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
     }
 }
 
+const SPECIAL: &str =
+    "must be a valid IP address that is not unspecified, loopback, link-local, or multicast";
+
+/// Whether an address means something else on each machine, so that Services must not lead there.
+pub(crate) fn is_special(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            address.is_unspecified()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_multicast()
+        }
+        IpAddr::V6(address) => {
+            address.is_unspecified()
+                || address.is_loopback()
+                || address.is_unicast_link_local()
+                || address.is_multicast()
+        }
+    }
+}
+
 pub(super) fn validate_slice(slice: &Value, causes: &mut Vec<Cause>) {
     if at(slice, &["addressType"]).is_null() {
         causes.push(Cause::required("addressType", ""));
@@ -494,9 +515,12 @@ pub(super) fn validate_slice(slice: &Value, causes: &mut Vec<Cause>) {
                 "FQDN" => is_dns_subdomain(value),
                 _ => value.parse::<IpAddr>().is_ok(),
             };
+            let field = format!("{field}[{index}]");
             if !is_valid {
                 let detail = "does not fit `addressType`";
-                causes.push(Cause::invalid(format!("{field}[{index}]"), address, detail));
+                causes.push(Cause::invalid(field, address, detail));
+            } else if value.parse().is_ok_and(is_special) {
+                causes.push(Cause::invalid(field, address, SPECIAL));
             }
         }
     }
@@ -515,12 +539,12 @@ pub(super) fn validate_endpoints(endpoints: &Value, causes: &mut Vec<Cause>) {
             for (position, address) in items(at(subset, &[key])).iter().enumerate() {
                 let is_valid = text(address, &["ip"])
                     .parse::<IpAddr>()
-                    .is_ok_and(|address| !address.is_loopback() && !address.is_unspecified());
+                    .is_ok_and(|address| !is_special(address));
                 if !is_valid {
                     causes.push(Cause::invalid(
                         format!("subsets[{index}].{key}[{position}].ip"),
                         &address["ip"],
-                        "must be a valid IP address that other hosts can reach",
+                        SPECIAL,
                     ));
                 }
             }

@@ -323,6 +323,7 @@ pub(super) fn cluster_roles() -> Vec<Value> {
         ),
         rule(USAGE_GROUP, &["nodes", "pods"], &READ),
     ]);
+    // Like upstream, without endpoints: they could lead an Ingress around NetworkPolicies of others.
     let edit = json!([
         rule("", &secrets, &READ),
         rule("", &["serviceaccounts"], &["impersonate"]),
@@ -330,7 +331,6 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             "",
             &[
                 "configmaps",
-                "endpoints",
                 "events",
                 "persistentvolumeclaims",
                 "pods",

@@ -2,6 +2,7 @@
 
 mod aggregation;
 mod audit;
+mod connections;
 mod discovery;
 mod http;
 mod json;
@@ -25,16 +26,16 @@ mod websocket;
 use std::fs::{self, DirBuilder};
 use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{Extension, Router};
+use axum::{Extension, Router, middleware};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use hyper_util::service::TowerToHyperService;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -51,6 +52,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use self::aggregation::Aggregator;
 use self::audit::{Audit, Peer};
+use self::connections::{Connections, Guard};
 use self::questions::Questions;
 use crate::api::document::{format_time, name as name_of, text};
 use crate::api::{ApiError, NODES, Registry, is_dns_subdomain};
@@ -68,6 +70,8 @@ pub(crate) use status::PATH as STATUS_PATH;
 
 /// How long a client may take for the TLS handshake or to send request headers.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often HTTP/2 clients have to show that they are still there.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// How long open requests may take to finish during shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the agent may take to stop containerd during shutdown.
@@ -134,6 +138,33 @@ pub enum ServerError {
     Unhealthy(String),
 }
 
+/// Nobody else can look into the data directory, because it has files of Pods with Secrets.
+fn protect(data_dir: &Path) -> io::Result<()> {
+    let metadata = fs::metadata(data_dir)?;
+    if metadata.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    // Somebody created it, for example as a volume or a mount point. It can also be a directory with other
+    // files that others need.
+    let is_own = data_dir.join("konex.db").exists()
+        || fs::read_dir(data_dir)?.all(|entry| {
+            entry.is_ok_and(|entry| {
+                ["images", "lost+found", "storage"]
+                    .iter()
+                    .any(|name| entry.file_name() == *name)
+            })
+        });
+    if !is_own {
+        return Err(io::Error::other(format!(
+            "other users can access it, and it has other files; use another directory, or run: chmod 700 {}",
+            data_dir.display()
+        )));
+    }
+    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))?;
+    warn!("other users cannot access {} any more", data_dir.display());
+    Ok(())
+}
+
 /// Run the server until it receives SIGTERM or SIGINT.
 pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
     let config = &resolved.effective;
@@ -147,6 +178,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
         .mode(0o700)
         .create(data_dir)
         .map_err(io_error(data_dir))?;
+    protect(data_dir).map_err(io_error(data_dir))?;
     // Opening the store takes a lock, so nothing below runs twice for the same directory.
     let snapshots = Snapshots::new(data_dir.join("snapshots"));
     upgrade::save_state(data_dir);
@@ -633,7 +665,7 @@ async fn serve(
     stopping: &watch_channel::Sender<bool>,
     halt: oneshot::Sender<agent::HaltRequest>,
 ) -> Result<(), ServerError> {
-    let connections = GracefulShutdown::new();
+    let connections = Connections::new();
     let mut result = Ok(());
     let end = async {
         tokio::select! {
@@ -667,7 +699,7 @@ async fn serve(
     // Watches do not end by themselves.
     stopping.send_replace(true);
     tokio::select! {
-        () = connections.shutdown() => {}
+        () = connections.end() => {}
         () = sleep(SHUTDOWN_TIMEOUT) => warn!("closing connections with unfinished requests"),
         () = signals.next() => warn!("stopping immediately"),
     }
@@ -703,7 +735,7 @@ async fn accept(
     listeners: &mut Listeners,
     identity: &watch_channel::Receiver<Certificates>,
     router: &Router,
-    connections: &GracefulShutdown,
+    connections: &Arc<Connections>,
     end: impl Future<Output = ()>,
 ) {
     tokio::pin!(end);
@@ -712,9 +744,13 @@ async fn accept(
             () = &mut end => return,
             accepted = listeners.accept() => match accepted {
                 Ok((stream, peer)) => {
+                    let Some(guard) = connections.add() else {
+                        warn!(%peer, "too many connections");
+                        continue;
+                    };
                     let tls = identity.borrow().tls.clone();
                     let connection =
-                        serve_connection(stream, peer, tls, router.clone(), connections.watcher());
+                        serve_connection(stream, peer, tls, router.clone(), guard);
                     tokio::spawn(connection);
                 }
                 Err(error) => {
@@ -732,29 +768,55 @@ async fn serve_connection(
     peer: SocketAddr,
     tls: TlsAcceptor,
     router: Router,
-    watcher: Watcher,
+    mut guard: Guard,
 ) {
     // Watch events are small and should not wait for more data.
     let _ = stream.set_nodelay(true);
-    let stream = match timeout(CLIENT_TIMEOUT, tls.accept(stream)).await {
+    let handshake = tokio::select! {
+        result = timeout(CLIENT_TIMEOUT, tls.accept(stream)) => result,
+        () = guard.has_to_end() => return,
+    };
+    let stream = match handshake {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => return debug!(%peer, "TLS handshake failed: {error}"),
         Err(_) => return debug!(%peer, "TLS handshake timed out"),
     };
-    let identity = Arc::new(tls::identity(stream.get_ref().1));
+    let session = stream.get_ref().1;
+    if session.peer_certificates().is_some() {
+        guard.activity.set_known();
+    }
+    let identity = Arc::new(tls::identity(session));
+    let count = middleware::from_fn_with_state(guard.activity.clone(), connections::count);
     let router = router.layer(Extension(Peer(peer)));
-    let service = TowerToHyperService::new(router.layer(Extension(identity)));
+    let service = TowerToHyperService::new(router.layer(Extension(identity)).layer(count));
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(CLIENT_TIMEOUT);
-    builder.http2().timer(TokioTimer::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(PING_INTERVAL)
+        .keep_alive_timeout(CLIENT_TIMEOUT);
     let connection = builder
         .serve_connection_with_upgrades(TokioIo::new(stream), service)
         .into_owned();
-    if let Err(error) = watcher.watch(connection).await {
+    let mut connection = pin!(connection);
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        () = guard.has_to_end() => {
+            // The client learns that it has to connect again, and open requests end.
+            connection.as_mut().graceful_shutdown();
+            tokio::select! {
+                result = connection => result,
+                // It does not have to answer.
+                () = guard.activity.is_abandoned(CLIENT_TIMEOUT) => return,
+            }
+        }
+    };
+    if let Err(error) = result {
         debug!(%peer, "connection failed: {error}");
     }
 }

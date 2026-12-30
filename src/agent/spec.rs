@@ -24,7 +24,7 @@ use crate::files::SUB_PATHS;
 use crate::tree;
 
 /// Paths that show information about the host.
-const MASKED_PATHS: [&str; 11] = [
+const MASKED_PATHS: [&str; 12] = [
     "/proc/asound",
     "/proc/acpi",
     "/proc/interrupts",
@@ -35,6 +35,7 @@ const MASKED_PATHS: [&str; 11] = [
     "/proc/timer_stats",
     "/proc/sched_debug",
     "/proc/scsi",
+    "/sys/devices/virtual/powercap",
     "/sys/firmware",
 ];
 const READONLY_PATHS: [&str; 5] = [

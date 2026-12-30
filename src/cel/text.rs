@@ -79,7 +79,7 @@ pub(super) fn quote(text: &str) -> String {
 }
 
 /// Decode characters like `%20`. `None` if a number is missing.
-pub(super) fn unescape(text: &str) -> Option<String> {
+pub(super) fn unescape(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let [first, tail @ ..] = rest {
@@ -95,7 +95,7 @@ pub(super) fn unescape(text: &str) -> Option<String> {
         bytes.push(u8::from_str_radix(digits, 16).ok()?);
         rest = &rest[2..];
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(bytes)
 }
 
 /// Replace clauses like `%s` and `%.2f` by values.
@@ -120,16 +120,15 @@ pub(super) fn format(meter: &mut Meter, text: &str, values: &[Value]) -> Result<
             }
             // The precision decides how long the text becomes.
             let value = digits.parse().ok().filter(|precision| *precision <= 1000);
-            precision = Some(
-                value.ok_or_else(|| Failure::new("error during formatting: invalid precision"))?,
-            );
+            precision = Some(value.ok_or_else(|| {
+                Failure::new("could not parse formatting clause: invalid precision")
+            })?);
         }
         let clause = characters.next();
-        let clause = clause
-            .ok_or_else(|| Failure::new("error during formatting: unexpected end of string"))?;
+        let clause = clause.ok_or_else(|| Failure::new("unexpected end of string"))?;
         let value = values
             .next()
-            .ok_or_else(|| Failure::new("error during formatting: missing argument"))?;
+            .ok_or_else(|| Failure::new("index out of range"))?;
         let before = result.len();
         insert(meter, &mut result, clause, precision, value)?;
         meter.charge((result.len() - before) as u64 / 10)?;
@@ -137,6 +136,7 @@ pub(super) fn format(meter: &mut Meter, text: &str, values: &[Value]) -> Result<
     Ok(result)
 }
 
+/// Like the first version of `format` in cel-go, which Kubernetes uses with the locale `en_US`.
 fn insert(
     meter: &mut Meter,
     result: &mut String,
@@ -144,44 +144,42 @@ fn insert(
     precision: Option<usize>,
     value: &Value,
 ) -> Result<(), Failure> {
-    let wrong = || {
+    let wrong = |allowed: &str| {
         let kind = value.type_name();
         Failure::new(format!(
-            "error during formatting: no such overload: %{clause} cannot be used on {kind}"
+            "error during formatting: {allowed}, was given {kind}"
         ))
     };
-    #[expect(clippy::cast_precision_loss, reason = "rounding is expected")]
-    let double = || match value {
+    let double = |name: &str| match value {
         Value::Double(value) => Ok(*value),
-        Value::Int(value) => Ok(*value as f64),
-        Value::Uint(value) => Ok(*value as f64),
-        _ => Err(wrong()),
+        Value::Text(text, _) => match &**text {
+            "NaN" => Ok(f64::NAN),
+            "Infinity" => Ok(f64::INFINITY),
+            "-Infinity" => Ok(f64::NEG_INFINITY),
+            _ => Err(wrong(&format!("{name} clause can only be used on doubles"))),
+        },
+        _ => Err(wrong(&format!("{name} clause can only be used on doubles"))),
     };
     // The absolute value, because the sign comes before the digits.
-    let integer = || match value {
+    let integer = |allowed: &str| match value {
         Value::Int(value) => Ok((if *value < 0 { "-" } else { "" }, value.unsigned_abs())),
         Value::Uint(value) => Ok(("", *value)),
         Value::Bool(value) if clause == 'b' => Ok(("", u64::from(*value))),
-        _ => Err(wrong()),
+        _ => Err(wrong(allowed)),
     };
     // Writing to a text cannot fail.
     let _ = match clause {
-        's' => return describe(meter, result, value),
-        'd' => match value {
-            Value::Double(value) if !value.is_finite() => {
-                write!(result, "{}", format_double(*value))
-            }
-            _ => {
-                let (sign, number) = integer()?;
-                write!(result, "{sign}{number}")
-            }
-        },
+        's' => return describe(meter, result, value, true),
+        'd' => {
+            let (sign, number) = integer("decimal clause can only be used on integers")?;
+            write!(result, "{sign}{number}")
+        }
         'b' => {
-            let (sign, number) = integer()?;
+            let (sign, number) = integer("only integers and bools can be formatted as binary")?;
             write!(result, "{sign}{number:b}")
         }
         'o' => {
-            let (sign, number) = integer()?;
+            let (sign, number) = integer("octal clause can only be used on integers")?;
             write!(result, "{sign}{number:o}")
         }
         'x' | 'X' => {
@@ -189,7 +187,9 @@ fn insert(
                 Value::Text(text, _) => hexadecimal(text.as_bytes()),
                 Value::Bytes(bytes) => hexadecimal(bytes),
                 _ => {
-                    let (sign, number) = integer()?;
+                    let (sign, number) = integer(
+                        "only integers, byte buffers, and strings can be formatted as hex",
+                    )?;
                     format!("{sign}{number:x}")
                 }
             };
@@ -201,29 +201,73 @@ fn insert(
             Ok(())
         }
         'f' => {
-            let value = double()?;
-            if value.is_finite() {
-                write!(result, "{value:.*}", precision.unwrap_or(6))
-            } else {
-                write!(result, "{}", format_double(value).trim_start_matches('+'))
-            }
+            fixed(result, double("fixed-point")?, precision.unwrap_or(6));
+            Ok(())
         }
         'e' => {
-            let text = format!("{:.*e}", precision.unwrap_or(6), double()?);
-            let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-            let exponent: i32 = exponent.parse().unwrap_or(0);
-            let sign = if exponent < 0 { '-' } else { '+' };
-            write!(result, "{digits}e{sign}{:02}", exponent.abs())
+            scientific(result, double("scientific")?, precision.unwrap_or(6));
+            Ok(())
         }
         _ => {
-            let message = format!(
-                "error during formatting: unrecognized formatting clause {:?}",
+            return Err(Failure::new(format!(
+                "could not parse formatting clause: unrecognized formatting clause {:?}",
                 clause.to_string()
-            );
-            return Err(Failure::new(message));
+            )));
         }
     };
     Ok(())
+}
+
+/// Numbers without digits have the same signs in all clauses.
+fn special(value: f64) -> Option<&'static str> {
+    match value {
+        _ if value.is_nan() => Some("NaN"),
+        f64::INFINITY => Some("\u{221e}"),
+        f64::NEG_INFINITY => Some("-\u{221e}"),
+        _ => None,
+    }
+}
+
+/// With commas between thousands.
+fn fixed(result: &mut String, value: f64, precision: usize) {
+    if let Some(text) = special(value) {
+        *result += text;
+        return;
+    }
+    let text = format!("{:.precision$}", value.abs());
+    let whole = text.find('.').unwrap_or(text.len());
+    if value.is_sign_negative() {
+        result.push('-');
+    }
+    for (index, character) in text.char_indices() {
+        if index > 0 && index < whole && (whole - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(character);
+    }
+}
+
+/// Like `1.5 x 10^3`, with the characters for these signs.
+fn scientific(result: &mut String, value: f64, precision: usize) {
+    if let Some(text) = special(value) {
+        *result += text;
+        return;
+    }
+    let text = format!("{value:.precision$e}");
+    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    *result += digits;
+    *result += "\u{202f}\u{d7}\u{202f}10";
+    if exponent < 0 {
+        result.push('\u{207b}');
+    }
+    let digits = [
+        '\u{2070}', '\u{b9}', '\u{b2}', '\u{b3}', '\u{2074}', '\u{2075}', '\u{2076}', '\u{2077}',
+        '\u{2078}', '\u{2079}',
+    ];
+    for digit in format!("{:02}", exponent.abs()).bytes() {
+        result.push(digits[usize::from(digit - b'0')]);
+    }
 }
 
 fn hexadecimal(bytes: &[u8]) -> String {
@@ -234,7 +278,42 @@ fn hexadecimal(bytes: &[u8]) -> String {
     text
 }
 
-fn describe(meter: &mut Meter, result: &mut String, value: &Value) -> Result<(), Failure> {
+/// Like `%q` in Go.
+fn quote_like_go(result: &mut String, text: &str) {
+    result.push('"');
+    for character in text.chars() {
+        let _ = match character {
+            '"' | '\\' => write!(result, "\\{character}"),
+            '\u{7}' => write!(result, "\\a"),
+            '\u{8}' => write!(result, "\\b"),
+            '\u{c}' => write!(result, "\\f"),
+            '\n' => write!(result, "\\n"),
+            '\r' => write!(result, "\\r"),
+            '\t' => write!(result, "\\t"),
+            '\u{b}' => write!(result, "\\v"),
+            ' '..='~' => write!(result, "{character}"),
+            '\0'..='\x7f' => write!(result, "\\x{:02x}", u32::from(character)),
+            _ if is_printable(character) => write!(result, "{character}"),
+            '\u{80}'..='\u{ffff}' => write!(result, "\\u{:04x}", u32::from(character)),
+            _ => write!(result, "\\U{:08x}", u32::from(character)),
+        };
+    }
+    result.push('"');
+}
+
+/// Whether a character that is not in ASCII is visible.
+fn is_printable(character: char) -> bool {
+    // Marks belong to a character before them.
+    !format!("{:?}", format!("a{character}")).contains("\\u{")
+}
+
+/// Write a value, `outer` ones as text, and those inside of others as expressions.
+fn describe(
+    meter: &mut Meter,
+    result: &mut String,
+    value: &Value,
+    outer: bool,
+) -> Result<(), Failure> {
     meter.charge(value.size() / 10)?;
     match value {
         Value::Null => *result += "null",
@@ -244,33 +323,59 @@ fn describe(meter: &mut Meter, result: &mut String, value: &Value) -> Result<(),
                 if index > 0 {
                     *result += ", ";
                 }
-                describe(meter, result, item)?;
+                describe(meter, result, item, false)?;
             }
             result.push(']');
         }
         Value::Map(entries) => {
+            let mut texts = Vec::with_capacity(entries.len());
+            for (key, item) in entries.iter() {
+                let (mut name, mut text) = (String::new(), String::new());
+                describe(meter, &mut name, &key.value(), false)?;
+                describe(meter, &mut text, item, false)?;
+                texts.push((name, text));
+            }
+            texts.sort_by(|(one, _), (other, _)| one.cmp(other));
             result.push('{');
-            for (index, (key, item)) in entries.iter().enumerate() {
+            for (index, (name, text)) in texts.iter().enumerate() {
                 if index > 0 {
                     *result += ", ";
                 }
-                describe(meter, result, &key.value())?;
-                *result += ": ";
-                describe(meter, result, item)?;
+                let _ = write!(result, "{name}:{text}");
             }
             result.push('}');
         }
-        other => match other.convert_to_text() {
-            Some(text) => *result += &text,
-            None => {
+        Value::Double(value) if !outer => {
+            let _ = if value.is_finite() {
+                write!(result, "{value:.6}")
+            } else {
+                write!(result, "\"{}\"", format_double(*value))
+            };
+        }
+        other => {
+            let text = other.convert_to_text().ok_or_else(|| {
                 let kind = other.type_name();
-                return Err(Failure::new(format!(
+                Failure::new(format!(
                     "error during formatting: string clause can only be used on strings, bools, \
                      bytes, ints, doubles, maps, lists, types, durations, and timestamps, was \
                      given {kind}"
-                )));
+                ))
+            })?;
+            match other {
+                Value::Text(..) if !outer => quote_like_go(result, &text),
+                Value::Bytes(_) if !outer => {
+                    result.push('b');
+                    quote_like_go(result, &text);
+                }
+                Value::Timestamp(_) if !outer => {
+                    let _ = write!(result, "timestamp(\"{text}\")");
+                }
+                Value::Duration(_) if !outer => {
+                    let _ = write!(result, "duration(\"{text}\")");
+                }
+                _ => *result += &text,
             }
-        },
+        }
     }
     Ok(())
 }

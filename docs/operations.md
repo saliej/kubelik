@@ -22,8 +22,8 @@ knx debug
 
 The archive has logs, API objects, the configuration, and facts about the machine. Secrets, ConfigMaps, and
 keys are left out. In other objects, `[hidden]` replaces variables of containers, headers of HTTP requests,
-values of charts, attributes of volumes, users and queries in URLs, and most annotations. The archive still
-contains names, addresses, commands of containers, and the output of the server and the add-ons, so look at
+values of charts, attributes of volumes, users and queries in URLs, arguments of commands, and most annotations. The archive still
+contains names, addresses, messages of events, and the output of the server and the add-ons, so look at
 it before you share it.
 
 ## Snapshots

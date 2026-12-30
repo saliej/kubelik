@@ -1771,8 +1771,25 @@ fn service_rules_are_checked() {
         "addressType": "IPv4",
         "endpoints": [{"addresses": ["::1"]}],
     });
-    let error = fixture.try_create(&slices, slice).expect_err("address");
+    let error = fixture
+        .try_create(&slices, slice.clone())
+        .expect_err("address");
     assert_eq!(fields(&error), ["endpoints[0].addresses[0]"]);
+    // Services must not lead to programs that only listen on the machine itself.
+    let endpoints = scope("endpoints", Some("default"));
+    for address in ["127.0.0.1", "0.0.0.0", "169.254.169.254", "224.0.0.1"] {
+        let mut slice = slice.clone();
+        slice["endpoints"][0]["addresses"][0] = address.into();
+        let error = fixture.try_create(&slices, slice).expect_err(address);
+        assert_eq!(fields(&error), ["endpoints[0].addresses[0]"]);
+        let subset = json!({"addresses": [{"ip": address}], "ports": [{"port": 80}]});
+        let object = json!({"metadata": {"name": "a"}, "subsets": [subset]});
+        let error = fixture.try_create(&endpoints, object).expect_err(address);
+        assert_eq!(fields(&error), ["subsets[0].addresses[0].ip"]);
+        let spec = json!({"externalIPs": [address], "ports": [{"port": 80}]});
+        let error = fixture.try_create(&services, service("outer", spec));
+        assert_eq!(fields(&error.expect_err(address)), ["spec.externalIPs[0]"]);
+    }
 
     let row = |plural: &str, object: Value| {
         let resource = scope(plural, None).resource;

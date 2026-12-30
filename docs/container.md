@@ -6,7 +6,7 @@ CI job, because removing the container removes everything. For permanent use,
 
 ```sh
 docker load --input knx-VERSION-image-linux-amd64.tar
-docker run --detach --name konex --privileged --stop-timeout 120 \
+docker run --detach --name konex --privileged --stop-timeout 120 --restart unless-stopped \
     --publish 127.0.0.1:6443:6443 --volume konex:/var/lib/konex konex:VERSION
 docker cp konex:/var/lib/konex/admin.kubeconfig .
 kubectl --kubeconfig admin.kubeconfig get nodes

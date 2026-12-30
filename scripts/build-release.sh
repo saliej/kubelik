@@ -8,6 +8,7 @@
 #
 # To test upgrades, set KONEX_VERSION to another version, and KONEX_DIST to another directory.
 set -euo pipefail
+umask 022
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root=$PWD

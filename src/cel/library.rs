@@ -1,7 +1,7 @@
 //! The functions of expressions, as far as they do not need the evaluator itself.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
@@ -1584,22 +1584,20 @@ fn parse_version(arguments: &[Value]) -> Option<semver::Version> {
     if !normalize {
         return semver::Version::parse(text).ok();
     }
-    let text = text.trim();
     let text = text.strip_prefix('v').unwrap_or(text);
-    let end = text.find(['-', '+']).unwrap_or(text.len());
-    let (core, rest) = text.split_at(end);
-    let parts = core.split('.').map(|part| match part {
-        "" => part,
-        part => match part.trim_start_matches('0') {
-            "" => "0",
-            part => part,
-        },
-    });
-    let mut parts: Vec<_> = parts.collect();
-    while parts.len() < 3 {
-        parts.push("0");
+    let mut parts: Vec<_> = text.splitn(3, '.').map(str::to_owned).collect();
+    for part in &mut parts {
+        if part.len() > 1 {
+            let rest = part.trim_start_matches('0');
+            let is_number = rest.starts_with(|first: char| first.is_ascii_digit());
+            *part = format!("{}{rest}", if is_number { "" } else { "0" });
+        }
     }
-    semver::Version::parse(&format!("{}{rest}", parts.join("."))).ok()
+    if parts.len() < 3 && parts.last().is_some_and(|last| last.contains(['+', '-'])) {
+        return None;
+    }
+    parts.resize(3, "0".to_owned());
+    semver::Version::parse(&parts.join(".")).ok()
 }
 
 fn to_version(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
@@ -1664,7 +1662,8 @@ fn is_old_label(text: &str) -> bool {
 
 /// The beginning of a name can end with a hyphen, because something follows it.
 fn without_end(text: &str) -> String {
-    match text.strip_suffix('-') {
+    let end = text.len().checked_sub(2).filter(|_| text.ends_with('-'));
+    match end.and_then(|end| text.get(..end)) {
         Some(text) => format!("{text}a"),
         None => text.to_owned(),
     }
@@ -1768,6 +1767,7 @@ fn validate(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
 const KUBERNETES: &[Row] = &[
     ("quantity(string): quantity", READ, to_quantity),
     ("isQuantity(string): bool", READ, is_quantity),
+    ("sign(quantity): int", ONE, sign),
     ("quantity>sign(): int", ONE, sign),
     ("quantity>isInteger(): bool", ONE, is_whole),
     ("quantity>asInteger(): int", ONE, as_integer),
@@ -1865,56 +1865,127 @@ pub(crate) struct Url {
     pub text: String,
     scheme: String,
     host: String,
+    /// With escaped characters.
     path: String,
     query: String,
 }
 
+/// Split a host and its port. `None` if one of them is not valid.
+fn split_port(host: &str) -> Option<(&str, &str)> {
+    let (name, port) = match host.strip_prefix('[') {
+        Some(rest) => {
+            let (address, port) = rest.split_once(']')?;
+            let bare = address.split_once("%25").map_or(address, |(bare, _)| bare);
+            bare.parse::<std::net::Ipv6Addr>().ok()?;
+            (address, port)
+        }
+        None => host.split_at(host.find(':').unwrap_or(host.len())),
+    };
+    let port = match port.strip_prefix(':') {
+        Some(port) => port,
+        None if port.is_empty() => port,
+        None => return None,
+    };
+    port.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some((name, port))
+}
+
+/// Escape the characters that a path cannot have, like Go.
+fn escape_path(path: &str) -> Option<String> {
+    let bytes = text::unescape(path)?;
+    let escape = |is_plain: fn(u8) -> bool| {
+        let mut result = String::with_capacity(bytes.len());
+        for byte in &bytes {
+            if is_plain(*byte) {
+                result.push(char::from(*byte));
+            } else {
+                // Writing to a text cannot fail.
+                let _ = fmt::Write::write_fmt(&mut result, format_args!("%{byte:02X}"));
+            }
+        }
+        result
+    };
+    let default = escape(|byte| byte.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&byte));
+    // Somebody can escape more or less than necessary.
+    let is_valid = path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@!'()*[]%".contains(&byte));
+    Some(if is_valid { path.to_owned() } else { default })
+}
+
 impl Url {
-    /// Read an absolute URL or an absolute path.
+    /// Read an absolute URL or an absolute path. Go does this twice, first to find mistakes as in a
+    /// request, which has no fragment, and then without the fragment.
     fn parse(text: &str) -> Option<Self> {
-        let is_plain = !text
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' ');
-        if !is_plain || text.is_empty() {
-            return None;
-        }
-        let (scheme, rest) = match text.split_once(':') {
-            Some((scheme, rest)) if !text.starts_with('/') => {
-                let is_valid = scheme.starts_with(|first: char| first.is_ascii_alphabetic())
-                    && scheme
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
-                (is_valid.then_some(scheme)?, rest)
-            }
-            _ => ("", text),
-        };
-        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let (host, path) = match rest.strip_prefix("//") {
-            Some(rest) if !scheme.is_empty() => {
-                let end = rest.find('/').unwrap_or(rest.len());
-                rest.split_at(end)
-            }
-            _ if rest.starts_with('/') => ("", rest),
-            // Something like mailto: has no parts.
-            _ if scheme.is_empty() => return None,
-            _ => ("", ""),
-        };
-        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-        let port = host
-            .rsplit_once(':')
-            .filter(|(_, port)| !port.contains(']'));
-        if port.is_some_and(|(_, port)| !port.bytes().all(|byte| byte.is_ascii_digit())) {
-            return None;
-        }
-        // Every percent sign begins the number of a character.
-        text::unescape(path)?;
+        Self::parse_part(text, true)?;
+        let (rest, fragment) = text.split_once('#').unwrap_or((text, ""));
+        text::unescape(fragment)?;
+        let url = Self::parse_part(rest, false)?;
         Some(Self {
             text: text.to_owned(),
-            scheme: scheme.to_ascii_lowercase(),
-            host: host.to_owned(),
-            path: path.to_owned(),
-            query: query.to_owned(),
+            ..url
         })
+    }
+
+    fn parse_part(text: &str, is_request: bool) -> Option<Self> {
+        if text.bytes().any(|byte| byte.is_ascii_control()) || (text.is_empty() && is_request) {
+            return None;
+        }
+        let is_scheme = |scheme: &str| {
+            scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+        };
+        let (scheme, rest) = match text.split_once(':') {
+            Some(("", _)) => return None,
+            Some((scheme, rest)) if is_scheme(scheme) => (scheme.to_ascii_lowercase(), rest),
+            _ => (String::new(), text),
+        };
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let mut url = Self {
+            scheme,
+            query: query.to_owned(),
+            ..Self::default()
+        };
+        if !rest.starts_with('/') && rest != "*" {
+            // Something like mailto: has no parts.
+            return (!url.scheme.is_empty() || !is_request).then_some(url);
+        }
+        let has_host = !url.scheme.is_empty() || (!is_request && !rest.starts_with("///"));
+        let (host, path) = match rest.strip_prefix("//") {
+            Some(rest) if has_host => rest.split_at(rest.find('/').unwrap_or(rest.len())),
+            _ => ("", rest),
+        };
+        let (user, host) = host.rsplit_once('@').unwrap_or(("", host));
+        let is_user =
+            |byte: u8| byte.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&byte);
+        let is_host =
+            |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"%".contains(&byte);
+        if !user.bytes().all(is_user)
+            || text::unescape(user).is_none()
+            || !host.bytes().all(|byte| !byte.is_ascii() || is_host(byte))
+        {
+            return None;
+        }
+        split_port(host)?;
+        let is_address = host.starts_with('[');
+        let bytes = text::unescape(host)?;
+        // Only characters outside of ASCII can be escaped in a name.
+        if !is_address
+            && bytes.iter().filter(|byte| byte.is_ascii()).count() + 3 * host.matches('%').count()
+                != host.bytes().filter(u8::is_ascii).count()
+        {
+            return None;
+        }
+        url.host = String::from_utf8_lossy(&bytes).into_owned();
+        url.path = if path == "*" {
+            path.to_owned()
+        } else {
+            escape_path(path)?
+        };
+        Some(url)
     }
 
     fn split_host(&self) -> (&str, &str) {
@@ -1970,20 +2041,25 @@ fn path(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
     url_part(arguments, |url| &url.path)
 }
 
-fn query(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
+fn query(meter: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
     let [Value::Url(url)] = arguments else {
         return Err(wrong());
     };
-    let mut parameters: Vec<(String, Vec<Value>)> = Vec::new();
-    for parameter in url.query.split('&').filter(|part| !part.is_empty()) {
-        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
-        let decode = |text: &str| text::unescape(&text.replace('+', " "));
-        let (Some(name), Some(value)) = (decode(name), decode(value)) else {
+    meter.charge(url.query.len() as u64 / 10)?;
+    let mut parameters: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for parameter in url.query.split('&') {
+        // Go does not accept semicolons, which were separators earlier.
+        if parameter.is_empty() || parameter.contains(';') {
             continue;
+        }
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        let decode = |text: &str| {
+            let bytes = text::unescape(&text.replace('+', " "))?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
         };
-        match parameters.iter_mut().find(|(other, _)| *other == name) {
-            Some((_, values)) => values.push(Value::text(value)),
-            None => parameters.push((name, vec![Value::text(value)])),
+        if let (Some(name), Some(value)) = (decode(name), decode(value)) {
+            let values = parameters.entry(name).or_default();
+            values.push(Value::text(value));
         }
     }
     let entries = parameters.into_iter();

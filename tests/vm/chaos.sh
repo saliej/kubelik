@@ -3,7 +3,8 @@
 # shellcheck disable=SC2154 # Variables of guest.sh.
 
 server=127.0.0.1:6443
-confirmed=/root/confirmed
+# In memory, where it survives a full disk. A power failure needs it on the disk.
+confirmed=/run/confirmed
 soak_minutes=${soak_minutes:-10}
 
 # web_answers: the page of the pods is there at the address of the Service.
@@ -62,7 +63,7 @@ start_writer() {
 }
 
 stop_writer() {
-    kill "$writer_process"
+    kill "$writer_process" || { echo "the writer has ended"; return 1; }
     wait "$writer_process"
 }
 
@@ -81,8 +82,7 @@ server_is_killed() {
             sleep 0.1
         done
     done
-    stop_writer
-    all_is_well && same_containers "$running" || result=1
+    stop_writer && all_is_well && same_containers "$running" || result=1
     return "$result"
 }
 
@@ -91,8 +91,13 @@ runtime_is_killed() {
     local running
     running=$(containers) || return 1
     for _ in 1 2 3; do
-        pkill -KILL -x containerd || return 1
-        sleep 3
+        pkill -KILL -x containerd || { echo "containerd is gone"; return 1; }
+        sleep 1
+        # It starts after five seconds.
+        for _ in $(seq 60); do
+            pgrep -x containerd && break
+            sleep 0.5
+        done
     done
     all_is_well && same_containers "$running"
 }
@@ -129,7 +134,8 @@ server_hangs() {
 network_is_lost() {
     local running link
     running=$(containers) || return 1
-    link=$(ip -o route get 192.0.2.1 | sed 's/.* dev \([^ ]*\).*/\1/')
+    # The only one with a device.
+    link=$(find /sys/class/net/*/ -maxdepth 1 -name device | head -n 1 | cut -d / -f 5)
     ip link set "$link" down || return 1
     sleep 15
     admin get nodes || return 1
@@ -155,8 +161,7 @@ disk_is_full() {
         grep -q pressure <<<"$(admin get node -o jsonpath='{.items[0].spec.taints}')" || break
         sleep 1
     done
-    stop_writer
-    all_is_well
+    stop_writer && all_is_well
 }
 
 # resources: what the server needs, to compare it before and after a long time.
@@ -166,6 +171,18 @@ resources() {
     echo "memory $(awk '/^Rss:/ { print int($2 / 1024) }' "/proc/$process/smaps_rollup") MB," \
         "files $(find "/proc/$process/fd" | wc -l), threads $(find "/proc/$process/task" -maxdepth 1 | wc -l)," \
         "mounts $(wc -l </proc/mounts), datastore $(du -m "$data_dir/konex.db" | cut -f 1) MB"
+}
+
+# stays_small BEFORE AFTER: compare two outputs of resources.
+stays_small() {
+    local before after
+    read -ra before <<<"$(tr -cd '0-9 ' <<<"$1")"
+    read -ra after <<<"$(tr -cd '0-9 ' <<<"$2")"
+    # Memory, files, threads, and mounts.
+    [ "${after[0]}" -lt "$((before[0] * 3 / 2 + 30))" ] &&
+        [ "${after[1]}" -lt "$((before[1] + 20))" ] &&
+        [ "${after[2]}" -lt "$((before[2] + 20))" ] &&
+        [ "${after[3]}" -lt "$((before[3] + 10))" ]
 }
 
 # soak_round NAMESPACE: use the cluster as people and programs do.
@@ -201,8 +218,7 @@ cluster_is_busy() {
     done
     after=$(resources)
     printf '%s rounds\nafter 3: %s\nnow:     %s\n' "$round" "$before" "$after"
-    before=${before#memory } after=${after#memory }
-    [ "${after%% *}" -lt "$((${before%% *} * 3 / 2 + 30))" ] && all_is_well
+    stays_small "$before" "$after" && all_is_well
 }
 
 # only_workload_remains: everything that the pods from before had is gone.
@@ -246,6 +262,8 @@ chaos_tests() {
 # power_fails: restart the machine without any warning while the server writes.
 power_fails() {
     # The results of the test itself have to survive.
+    confirmed=/root/confirmed
+    [ ! -e /run/confirmed ] || mv /run/confirmed "$confirmed"
     sync
     start_writer
     sleep 3
@@ -259,6 +277,7 @@ chaos_after_reboot() {
     round=$(($(cat /root/round) + 1))
     echo "$round" >/root/round
     sync
+    confirmed=/root/confirmed
     check "nothing is lost after power failure $round" all_is_well
     echo "$failures" >/root/failures
     if [ "$round" -lt 5 ]; then

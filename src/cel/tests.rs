@@ -114,12 +114,23 @@ fn expressions_have_results() {
         "'tacocat'.substring(4) == 'cat' && 'tacocat'.substring(0, 4) == 'taco'",
         "' a '.trim() == 'a' && 'aB'.lowerAscii() == 'ab' && 'aB'.upperAscii() == 'AB'",
         "strings.quote('a\"b') == '\"a\\\\\"b\"'",
-        "'%s is %d, %.2f, %x, %b, %e'.format(['a', 5, 1.5, 255, 5, 1234.5]) \
-         == 'a is 5, 1.50, ff, 101, 1.234500e+03'",
-        "'%s %s %%'.format([[1, 'a'], {'k': true}]) == '[1, a] {k: true} %'",
+        // The table is from the tests of cel-go.
+        "'%s is %d, %.2f, %x, %b, %o'.format(['a', 5, 1.5, 255, 5, -11]) \
+         == 'a is 5, 1.50, ff, 101, -13'",
+        r"'%e %.1e'.format([1052.032911275, 0.0012])
+         == '1.052033\u202f\u00d7\u202f10\u2070\u00b3 1.2\u202f\u00d7\u202f10\u207b\u2070\u00b3'",
+        r"'%f %f %f'.format(['NaN', '-Infinity', -1234567.5]) == 'NaN -\u221e -1,234,567.500000'",
+        "'%.0f %.1f %f'.format([999.0, 1000.0, 0.5]) == '999 1,000.0 0.500000'",
+        "'%s %s %%'.format([[1, 'a'], {'k': true}]) == '[1, \"a\"] {\"k\":true} %'",
+        r#"'%s'.format([['abc', 3.14, null, [9], timestamp('2023-02-03T23:31:20Z')]])
+         == '["abc", 3.140000, null, [9], timestamp("2023-02-03T23:31:20Z")]'"#,
+        r#"'%s'.format([{'key1': b'xyz', 'key5': null, 'key2': duration('2h'), 'a': 'b\n\u00e4\x01'}])
+         == '{"a":"b\\n\u00e4\\x01", "key1":b"xyz", "key2":duration("7200s"), "key5":null}'"#,
+        r#"'%s %s'.format([double('NaN'), [double('-Inf')]]) == 'NaN ["-Inf"]'"#,
         // Conversions.
         "int('5') == 5 && string(5) == '5' && double('1.5') == 1.5 && uint(3) == 3u",
         "int(2.9) == 2 && int(-2.9) == -2 && bool('true')",
+        "string(1234567.0) == '1.234567e+06' && string(123456.0) == '123456'",
         "string(1.0) == '1' && string(1e6) == '1e+06' && string(0.00001) == '1e-05'",
         "string(123456.5) == '123456.5' && string(true) == 'true'",
         "type(1) == int && type('a') == string && type(self.time) == google.protobuf.Timestamp",
@@ -171,6 +182,20 @@ fn expressions_have_results() {
         "string(timestamp('2026-01-02T03:04:05Z') + duration('1h')) == '2026-01-02T04:04:05Z'",
         "timestamp('2026-01-02T00:00:00Z') - timestamp('2026-01-01T00:00:00Z') == duration('24h')",
         // Kubernetes.
+        "url('https://example.com/path#frag').getEscapedPath() == '/path'",
+        "url('https://example.com/a?a=b&a=c+d&e#frag').getQuery() == {'a': ['b', 'c d'], 'e': ['']}",
+        "isURL('https://example.com/path with spaces/') && !isURL('https://example.com#frag')",
+        "url('https://example.com/a b/').getEscapedPath() == '/a%20b/'",
+        r"url('/\u00e4/(b)').getEscapedPath() == '/%C3%A4/%28b%29' && url('/(b)%2F').getEscapedPath() == '/(b)%2F'",
+        "!isURL('http://[::1') && !isURL('http://a:b/') && !isURL('http://a b/') && !isURL('/%zz')",
+        "url('https://u:p@[::1]:80/').getHost() == '[::1]:80' && isURL('mailto:a') && !isURL('a/b')",
+        "url('https://u:p@[::1]:80/').getHostname() == '::1' && url('//a/b').getHost() == 'a'",
+        "!isURL('http://%41.com/') && isURL('http://%C3%A4.com:/') && !isURL('http://::1/')",
+        "semver('v01.2', true) == semver('1.2.0') && semver('1.2.00-a', true) == semver('1.2.0-a')",
+        "!isSemver('1.2-beta', true) && !isSemver(' 1.2.3', true) && !isSemver('1..2', true)",
+        "sign(quantity('-1')) == -1 && quantity('1').sign() == 1",
+        "format.dns1123LabelPrefix().validate('-').hasValue()",
+        "!format.dns1123LabelPrefix().validate('ab-').hasValue()",
         "quantity('1Ki') == quantity('1024') && quantity('100m').isLessThan(quantity('1'))",
         "quantity('1').add(quantity('500m')).asApproximateFloat() == 1.5",
         "isQuantity('1G') && !isQuantity('1x') && quantity('2k').asInteger() == 2000",
@@ -216,7 +241,10 @@ fn evaluations_fail() {
         ("[].filter(x, x > 0).max() == 1", "max called on empty list"),
         ("'abc'.substring(5) == ''", "index out of range: 5"),
         ("{'a': 1, 'a': 2}.a == 1", "already exists"),
-        ("'%d'.format(['a']) == ''", "%d cannot be used on string"),
+        (
+            "'%d'.format(['a']) == ''",
+            "decimal clause can only be used on integers, was given string",
+        ),
         ("self.text.matches('(' + self.text)", "invalid pattern"),
     ] {
         let error = evaluate(source).expect_err(source);
@@ -363,6 +391,13 @@ fn time_follows_the_cost() {
         (
             json!(vec!["a"; 60_000]),
             "lists.range(60000).all(i, size(self) > 0 && self[0] == 'a')",
+        ),
+        (
+            json!(format!(
+                "/?{}",
+                (0..200_000).map(|n| format!("{n}&")).collect::<String>()
+            )),
+            "url(self).getQuery().size() > 0",
         ),
     ] {
         let value = Value::from_json(&value);

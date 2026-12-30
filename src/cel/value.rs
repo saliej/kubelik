@@ -517,9 +517,7 @@ pub(super) fn format_double(number: f64) -> String {
     let scientific = format!("{number:e}");
     let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
-    let count = digits.chars().filter(char::is_ascii_digit).count();
-    let limit = 21.min(count.max(6));
-    if exponent < -4 || exponent >= i32::try_from(limit).unwrap_or(6).max(6) {
+    if !(-4..6).contains(&exponent) {
         let sign = if exponent < 0 { '-' } else { '+' };
         return format!("{digits}e{sign}{:02}", exponent.abs());
     }

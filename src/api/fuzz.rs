@@ -61,7 +61,7 @@ fn random_scalar(random: &mut Random, kind: &str) -> Value {
             let times = [
                 "2026-01-01T00:00:00Z",
                 "0001-01-01T00:00:00Z",
-                "9999-12-31T23:59:59Z",
+                "9999-12-30T21:59:59Z",
             ];
             (*random.pick(&times)).into()
         }

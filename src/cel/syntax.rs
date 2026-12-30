@@ -95,9 +95,9 @@ enum Token {
 }
 
 /// Longer ones come first.
-const SYMBOLS: [&str; 26] = [
+const SYMBOLS: [&str; 25] = [
     "&&", "||", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", "?", ":", ".", ",",
-    "(", ")", "[", "]", "{", "}", "=", "`",
+    "(", ")", "[", "]", "{", "}", "=",
 ];
 /// Names that cannot be used for variables.
 pub(super) const RESERVED: [&str; 17] = [
@@ -469,14 +469,6 @@ impl Parser {
         self.tokens[self.next].1
     }
 
-    fn advance(&mut self) -> Token {
-        let token = self.peek().clone();
-        if token != Token::End {
-            self.next += 1;
-        }
-        token
-    }
-
     fn accept(&mut self, symbol: &'static str) -> bool {
         let is_next = *self.peek() == Token::Symbol(symbol);
         self.next += usize::from(is_next);
@@ -607,19 +599,6 @@ impl Parser {
     }
 
     fn field_name(&mut self) -> Result<Arc<str>, Problem> {
-        if self.accept("`") {
-            // The lexer has split the name, whose parts are next to each other.
-            let mut name = String::new();
-            loop {
-                match self.advance() {
-                    Token::Symbol("`") if !name.is_empty() => return Ok(name.into()),
-                    Token::Name(part) => name += &part,
-                    Token::Symbol(part @ ("." | "-" | "/" | "in")) => name += part,
-                    Token::Literal(Value::Int(part)) => name += &part.to_string(),
-                    _ => return Err(self.unexpected("a name in backticks")),
-                }
-            }
-        }
         match self.peek().clone() {
             Token::Name(name) => {
                 self.next += 1;

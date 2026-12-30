@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -76,6 +77,8 @@ async fn supervise() -> io::Result<ExitCode> {
     let server = Command::new("/proc/self/exe")
         .args(std::env::args_os().skip(1))
         .env(VARIABLE, "1")
+        // Otherwise, a terminal sends its signals to both.
+        .process_group(0)
         .spawn()?;
     let server = Pid::from_child(&server);
     loop {

@@ -538,6 +538,26 @@ fn rootful_mode_requires_root() {
     assert!(!setup.data_dir().exists());
 }
 
+#[test]
+fn the_data_directory_is_private() {
+    let setup = Setup::new();
+    let directory = setup.data_dir();
+    let set_mode = |mode| {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).expect("set mode");
+    };
+    fs::create_dir_all(directory.join("documents")).expect("create directory");
+    set_mode(0o755);
+    let (code, log) = setup.fail(&[]);
+    assert_eq!(code, Some(1));
+    assert!(log.contains("chmod 700"), "{log}");
+    assert!(!directory.join("konex.db").exists());
+
+    fs::remove_dir(directory.join("documents")).expect("remove directory");
+    let _server = setup.start();
+    let mode = fs::metadata(&directory).expect("metadata").permissions();
+    assert_eq!(mode.mode() & 0o777, 0o700);
+}
+
 fn pod(name: &str) -> Value {
     json!({
         "metadata": {"name": name, "labels": {"app": name}},

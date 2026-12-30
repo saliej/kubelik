@@ -25,7 +25,7 @@ use super::namespace::Port;
 use super::netlink::{Flow, add_loopback_address, forget_flows};
 use super::{Error, RETRY, Settings, blocking, policy};
 use crate::api::document::{at, is_deleting, items, name, text};
-use crate::api::service::{API_ADDRESS, NETWORK as SERVICE_NETWORK, NETWORK_PREFIX};
+use crate::api::service::{API_ADDRESS, NETWORK as SERVICE_NETWORK, NETWORK_PREFIX, is_special};
 use crate::api::{
     ApiError, ENDPOINT_SLICES, FieldValidation, Filter, NAMESPACES, NETWORK_POLICIES, PODS, Part,
     PatchType, Registry, Resource, SERVICES, Scope,
@@ -217,7 +217,10 @@ fn endpoints(service: &Value, port: &Value, slices: &[&Value]) -> BTreeSet<Socke
         };
         for endpoint in items(at(slice, &["endpoints"])) {
             let address = endpoint["addresses"][0].as_str();
-            let Some(address) = address.and_then(|address| address.parse().ok()) else {
+            let address = address.and_then(|address| address.parse().ok());
+            // Nobody can create these, but older versions accepted them.
+            let Some(address) = address.filter(|address: &Ipv4Addr| !is_special((*address).into()))
+            else {
                 continue;
             };
             let address = SocketAddrV4::new(address, target);
@@ -279,8 +282,8 @@ fn rules(
                     .filter(|address| Some(*address) != view.address),
             );
         }
-        others.retain(|address| !address.is_loopback());
-        balancers.retain(|address| !address.is_loopback());
+        others.retain(|address| !is_special((*address).into()));
+        balancers.retain(|address| !is_special((*address).into()));
         for port in items(at(spec, &["ports"])) {
             let Some(key) = port_key(port, number(&port["port"])) else {
                 continue;
@@ -431,13 +434,18 @@ fn table(sets: &str, chains: &str, view: &View) -> String {
         _ => String::new(),
     };
     // Replies to 127.0.0.1 only come back with the setting route_localnet, which would also let
-    // other hosts reach programs that listen only there.
+    // other hosts reach programs that listen only there. The second chain sees packets after rules of
+    // others have changed their address.
     let guard = if view.rootless {
         ""
     } else {
         "    chain guard {
         type filter hook prerouting priority raw
         iifname != \"lo\" ip daddr 127.0.0.0/8 drop
+    }
+    chain guard-translated {
+        type filter hook input priority filter
+        iifname != \"lo\" ip daddr 127.0.0.0/8 ct direction original drop
     }
 "
     };

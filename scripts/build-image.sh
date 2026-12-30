@@ -6,6 +6,8 @@
 # scripts/build-release.sh runs this. The files are the same for the same archives. They are OCI
 # layouts that `docker load` and `podman load` accept. No container engine is necessary here.
 set -euo pipefail
+# The modes of files in the image do not depend on who builds it.
+umask 022
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 dist=$(realpath "${KONEX_DIST:-$PWD/dist}")

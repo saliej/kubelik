@@ -23,6 +23,10 @@ resources follow later, but access must be restricted from the start.
 - **Node name.** The host name in lower case. It must be a valid Kubernetes name.
 - **Lifecycle.** The server tells systemd when it is ready. SIGTERM and SIGINT stop new
   connections and give open requests ten seconds; a second signal stops immediately.
+- **Connections.** There can be 1000 at a time, or a quarter of the files that the process can open. If more
+  arrive, the oldest connection without an open request ends, but not those with a client certificate. Whoever only
+  opens connections therefore cannot keep others out. Connections end after 90 seconds without a request, as in
+  upstream, and if an HTTP/2 client does not answer a ping.
 - **History.** Watch history is compacted every five minutes and kept for five to ten minutes, as in
   upstream Kubernetes.
 - **Errors.** Failures are Kubernetes `Status` objects. Internal details go only to the log.
@@ -32,5 +36,3 @@ resources follow later, but access must be restricted from the start.
 - `aws-lc-rs` is a large C and assembly library. A release build of both targets takes about one
   minute, and the binary grows to about 9 MB.
 - A host name such as `my_pc` is rejected until the node name can be configured.
-- The number of connections is not limited, and a connection that never sends a request stays open.
-  Limits are needed before the API is exposed to untrusted networks.

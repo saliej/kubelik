@@ -109,6 +109,26 @@ struct Check<'a> {
     path: String,
 }
 
+/// Each condition of the status has another type.
+fn validate_conditions(object: &Value, causes: &mut Vec<Cause>) {
+    let mut seen = Vec::new();
+    for (index, condition) in items(&object["status"]["conditions"]).iter().enumerate() {
+        let kind = &condition["type"];
+        let path = format!("status.conditions[{index}].type");
+        if kind.as_str().unwrap_or_default().is_empty() {
+            causes.push(Cause::required(path, ""));
+        } else if seen.contains(&kind) {
+            causes.push(Cause::invalid(
+                path,
+                kind,
+                "there is another condition with this type",
+            ));
+        } else {
+            seen.push(kind);
+        }
+    }
+}
+
 impl Check<'_> {
     fn at(&mut self, step: &str) -> Check<'_> {
         let separator = if step.starts_with('[') { "" } else { "." };
@@ -173,6 +193,7 @@ impl Check<'_> {
 }
 
 pub(super) fn validate_schema(schema: &Value, causes: &mut Vec<Cause>) {
+    validate_conditions(schema, causes);
     let spec = &schema["spec"];
     let mut check = Check {
         causes,
@@ -290,8 +311,12 @@ fn validate_subject(subject: &Value, check: &mut Check) {
             }
             (false, true) => {}
             (true, false) => {
-                if text(value, &["name"]).is_empty() {
+                let own = text(value, &["name"]);
+                if own.is_empty() {
                     check.at("name").required("");
+                } else if name == "ServiceAccount" && own != "*" && !is_dns_subdomain(own) {
+                    let detail = "must be * or the name of a ServiceAccount";
+                    check.at("name").invalid(&value["name"], detail);
                 }
                 if name == "ServiceAccount" && !is_dns_label(text(value, &["namespace"])) {
                     let detail = "must be the namespace of the ServiceAccount";
@@ -303,6 +328,7 @@ fn validate_subject(subject: &Value, check: &mut Check) {
 }
 
 pub(super) fn validate_level(level: &Value, causes: &mut Vec<Cause>) {
+    validate_conditions(level, causes);
     let spec = &level["spec"];
     let kind = text(spec, &["type"]);
     let mut check = Check {
@@ -390,15 +416,10 @@ fn validate_limits(part: &Value, check: &mut Check) {
     }
 }
 
-/// How many bits are necessary to choose `size` different queues.
+/// How many bits are necessary to choose `size` queues, with the same estimate as upstream.
 #[expect(clippy::cast_precision_loss, reason = "the numbers are small")]
 fn bits(queues: i64, size: i64) -> f64 {
-    // More queues never need fewer bits, and with this number it is always too much.
-    let steps = (0..size).take(100);
-    steps
-        .map(|step| ((queues - step) as f64).log2())
-        .sum::<f64>()
-        .ceil()
+    ((queues as f64).log2() * size as f64).ceil()
 }
 
 #[cfg(test)]

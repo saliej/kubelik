@@ -262,6 +262,13 @@ fn hide(value: &mut Value) {
                             *value = HIDDEN.into();
                         }
                     }
+                } else if key == "command" || key == "args" {
+                    // The name of the program is useful, but passwords can come after it.
+                    let is_command = key == "command";
+                    let words = value.as_array_mut().into_iter().flatten();
+                    for word in words.skip(usize::from(is_command)) {
+                        *word = HIDDEN.into();
+                    }
                 } else if key == "managedFields" {
                     // Large, and rarely useful.
                     *value = json!([]);
@@ -320,6 +327,9 @@ mod tests {
                 "template": {"spec": {"containers": [{
                     "image": "db:1",
                     "env": [{"name": "PASSWORD", "value": "secret3"}, {"name": "IP", "valueFrom": {}}],
+                    "command": ["mysqld", "--password", "secret9"],
+                    "args": ["secret10"],
+                    "readinessProbe": {"exec": {"command": ["mysql", "-psecret11"]}},
                     "livenessProbe": {"httpGet": {
                         "httpHeaders": [{"name": "Authorization", "value": "secret8"}],
                     }},
@@ -332,6 +342,7 @@ mod tests {
         assert!(!text.contains("secret"), "{text}");
         for kept in [
             "db:1",
+            "mysqld",
             "PASSWORD",
             "valueFrom",
             "[\"a\"]",
