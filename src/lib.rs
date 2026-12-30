@@ -18,6 +18,7 @@ pub mod controllers;
 pub mod datastore;
 mod debug;
 mod doctor;
+mod export;
 mod files;
 #[cfg(test)]
 mod fuzz;

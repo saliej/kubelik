@@ -84,6 +84,14 @@ admin() {
     kubectl --kubeconfig "$data_dir/admin.kubeconfig" --request-timeout 60s "$@"
 }
 
+# export_applies: the export of a cluster with add-ons has none of them, and the server accepts it.
+export_applies() {
+    kbk export --mode rootful --config /etc/kubelik/config.json >/tmp/export.yaml || return 1
+    ! grep -q 'kubelik.dev/addon' /tmp/export.yaml &&
+        ! grep -q '^  uid:' /tmp/export.yaml &&
+        { ! grep -q '^kind:' /tmp/export.yaml || admin apply --dry-run=server -f /tmp/export.yaml >/dev/null; }
+}
+
 # status_is_ok COMMAND...: all parts of the server and all add-ons work without any other step.
 status_is_ok() {
     for _ in $(seq 90); do
@@ -1973,6 +1981,7 @@ check "a pod that uses too much disk space ends" large_pods_end
 check "a full disk ends the pod that filled it" full_disk_is_cleaned
 check "the other containers continue" same_containers "$running"
 check "the doctor finds no failure" kbk doctor --mode rootful --config /etc/kubelik/config.json
+check "an export of the cluster applies" export_applies
 check "a bundle for debugging contains no secrets" bundle_is_safe
 check "leftovers are found before uninstalling" leftovers_are_found
 check "uninstalling needs a confirmation" bash -c '! /tmp/kbk/uninstall.sh'

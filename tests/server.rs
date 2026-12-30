@@ -2379,3 +2379,150 @@ fn keys_stay_without_a_datastore() {
     assert!(error.contains("kubelik.db"), "{error}");
     assert_eq!(names(), before);
 }
+
+#[test]
+fn a_cluster_is_exported_and_created_again() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let definition = json!({
+        "metadata": {"name": "widgets.example.org"},
+        "spec": {
+            "group": "example.org",
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "kind": "Widget"},
+            "versions": [{"name": "v1", "served": true, "storage": true, "schema":
+                {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}}}],
+        },
+    });
+    let labels = json!({"app": "web"});
+    let template = json!({"metadata": {"labels": labels},
+        "spec": {"containers": [{"name": "web", "image": "nginx"}]}});
+    let created = [
+        ("/api/v1/namespaces", json!({"metadata": {"name": "shop"}})),
+        (
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            definition,
+        ),
+        (
+            "/api/v1/namespaces/shop/configmaps",
+            json!({"metadata": {"name": "settings"}, "data": {"script": "#!/bin/sh\necho hi\n"}}),
+        ),
+        (
+            "/api/v1/namespaces/shop/secrets",
+            json!({"metadata": {"name": "password"}, "stringData": {"p": "x"}}),
+        ),
+        (
+            "/api/v1/namespaces/shop/services",
+            json!({"metadata": {"name": "web"}, "spec": {"selector": labels,
+                "ports": [{"port": 80}]}}),
+        ),
+        (
+            "/apis/apps/v1/namespaces/shop/deployments",
+            json!({"metadata": {"name": "web", "labels": labels}, "spec": {"replicas": 2,
+                "selector": {"matchLabels": labels}, "template": template}}),
+        ),
+    ];
+    for (path, body) in &created {
+        let response = server.create(path, body);
+        assert_eq!(response.status, 201, "{path}: {}", response.body);
+    }
+    let start = Instant::now();
+    let widgets = "/apis/example.org/v1/namespaces/shop/widgets";
+    let widget = json!({"apiVersion": "example.org/v1", "kind": "Widget",
+        "metadata": {"name": "blue"}, "spec": {"color": "blue"}});
+    while server.create(widgets, &widget).status != 201 {
+        assert!(start.elapsed() < LIMIT, "the type of widgets is not ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The ReplicaSet of the Deployment must not be part of the export.
+    let sets = "/apis/apps/v1/namespaces/shop/replicasets";
+    while server.get(Some("admin"), sets).json()["items"] == json!([]) {
+        assert!(start.elapsed() < LIMIT, "no ReplicaSet");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (code, yaml, errors) = kbk(&setup, &["export"]);
+    assert_eq!(code, Some(0), "{errors}");
+    assert!(errors.contains("left out 1 Secrets"), "{errors}");
+    assert!(
+        yaml.contains("# Secrets are left out: shop/password."),
+        "{yaml}"
+    );
+    assert!(
+        yaml.contains("  script: |\n    #!/bin/sh\n    echo hi\n"),
+        "{yaml}"
+    );
+    let (code, json, errors) = kbk(&setup, &["export", "--json", "--secrets"]);
+    assert_eq!(code, Some(0), "{errors}");
+    let export: Value = serde_json::from_str(&json).expect("JSON");
+    let objects = export["items"].as_array().expect("items");
+    let names: Vec<String> = objects
+        .iter()
+        .map(|object| {
+            format!(
+                "{} {}",
+                object["kind"].as_str().unwrap_or_default(),
+                object["metadata"]["name"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Namespace shop",
+            "CustomResourceDefinition widgets.example.org",
+            "ConfigMap settings",
+            "Secret password",
+            "Service web",
+            "Deployment web",
+            "Widget blue",
+        ]
+    );
+    for object in objects {
+        let metadata = &object["metadata"];
+        for added in [
+            "uid",
+            "resourceVersion",
+            "creationTimestamp",
+            "managedFields",
+        ] {
+            assert!(metadata[added].is_null(), "{added} in {object}");
+        }
+        assert!(object["status"].is_null(), "{object}");
+    }
+
+    // Another cluster takes them as they are.
+    let other = Setup::new();
+    let copy = other.start();
+    let paths = [
+        "/api/v1/namespaces",
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        "/api/v1/namespaces/shop/configmaps",
+        "/api/v1/namespaces/shop/secrets",
+        "/api/v1/namespaces/shop/services",
+        "/apis/apps/v1/namespaces/shop/deployments",
+        widgets,
+    ];
+    for (path, object) in paths.iter().zip(objects) {
+        let start = Instant::now();
+        loop {
+            let response = copy.create(path, object);
+            if response.status == 201 {
+                break;
+            }
+            // The type of widgets takes a moment.
+            assert!(start.elapsed() < LIMIT, "{path}: {}", response.body);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let get = |path: &str| copy.get(Some("admin"), path).json();
+    assert_eq!(
+        get("/apis/apps/v1/namespaces/shop/deployments/web")["spec"]["replicas"],
+        2
+    );
+    assert_eq!(get(&format!("{widgets}/blue"))["spec"]["color"], "blue");
+    assert_eq!(
+        get("/api/v1/namespaces/shop/secrets/password")["data"]["p"],
+        "eA=="
+    );
+}

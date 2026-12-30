@@ -37,6 +37,7 @@ With `sudo ./install.sh`, kubelik runs for the whole system. To try it without i
 kbk status     # whether the server and its add-ons work
 kbk doctor     # what is wrong, and what to do
 kbk backup .   # the state of the cluster in one file
+kbk export     # its objects, to create them in another cluster
 ```
 
 ## Documentation

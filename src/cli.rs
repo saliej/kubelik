@@ -81,6 +81,18 @@ enum Command {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Write the objects that people created, so that kubectl apply can create them elsewhere
+    ///
+    /// The output leaves out what the cluster makes by itself, such as Pods of Deployments, and
+    /// what it added to objects, such as their status. Secrets only with --secrets.
+    Export {
+        /// Also export Secrets. Keep the output as private as a password then
+        #[arg(long)]
+        secrets: bool,
+        /// Print a JSON list instead of YAML
+        #[arg(long)]
+        json: bool,
+    },
     /// Return to the state in a backup, or in a snapshot of the data directory
     ///
     /// The server must not run. The present state stays in the data directory with another name.
@@ -376,6 +388,30 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             if let Some(path) = backup::create(&config.data_dir, &path, now)? {
                 let text = format!("saved the state of the cluster in {}\n", path.display());
                 write_stdout(text.as_bytes())?;
+            }
+        }
+        Command::Export { secrets, json } => {
+            let config = resolve(cli.overrides)?.effective;
+            let export = crate::export::export(&config, secrets)?;
+            let mut note = format!(
+                "kubelik {VERSION} exported these objects.\n\
+                 Create them in another cluster with: kubectl apply -f FILE\n\
+                 Custom resources can need a second kubectl apply, when their types are new."
+            );
+            if !export.secrets.is_empty() {
+                let left = export.secrets.join(", ");
+                note.push_str(&format!(
+                    "\nSecrets are left out: {left}. kbk export --secrets includes them."
+                ));
+                eprintln!(
+                    "left out {} Secrets; kbk export --secrets includes them",
+                    export.secrets.len()
+                );
+            }
+            if json {
+                write_json(&crate::export::to_json(&export))?;
+            } else {
+                write_stdout(crate::export::to_yaml(&export, &note).as_bytes())?;
             }
         }
         Command::Restore { path } => {

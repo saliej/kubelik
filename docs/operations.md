@@ -103,6 +103,26 @@ On another machine, the node keeps its earlier name, because Pods and volumes be
 volumes to the same place in the new data directory before you start the server. The path of the data
 directory must be the same as well, because PersistentVolumes contain it.
 
+## Export
+
+A backup is a clone: the same cluster, with its keys, its node, and its history. To set up a new cluster with the
+same workloads instead, export the objects that people made:
+
+```sh
+kbk export >cluster.yaml            # or --json
+kubectl apply -f cluster.yaml       # in the other cluster
+```
+
+The file has no status, uids, versions, or other fields that the server fills in. It leaves out what every
+cluster makes for itself: add-ons, default RBAC and namespaces, service account tokens, Endpoints, Events,
+ReplicaSets and Pods that belong to a Deployment, and the releases of [Helm charts](helm.md), which the
+HelmChart objects in the file install again. PersistentVolumes that a provisioner made are left out, and their
+claims get new ones. Data of volumes is not in the file.
+
+Secrets are left out, and `kbk export` names them. `kbk export --secrets` includes them, in plain text, so keep
+that file safe. Custom resources come after their definitions, but the server can need a moment to accept
+them: if `kubectl apply` reports missing kinds, run it a second time.
+
 ## Upgrades
 
 ```sh

@@ -1,4 +1,5 @@
-//! Converts YAML to JSON, for the bodies of server-side applies and for kubeconfigs.
+//! Converts YAML to JSON, for the bodies of server-side applies and for kubeconfigs, and JSON to YAML
+//! for exports.
 
 use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde_json::{Map, Value};
@@ -119,6 +120,106 @@ fn plain(text: &str) -> Value {
     number.map_or_else(|| text.into(), Value::Number)
 }
 
+/// Write a value as a block of YAML that `kubectl` and this parser read back as the same value.
+pub(crate) fn emit(value: &Value) -> String {
+    let mut text = lines(value).join("\n");
+    text.push('\n');
+    text
+}
+
+/// The lines of a value. Lists in maps start at the column of their key, as in Kubernetes.
+fn lines(value: &Value) -> Vec<String> {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            let mut out = Vec::new();
+            for (key, value) in map {
+                let key = scalar(key);
+                match value {
+                    Value::Object(inner) if !inner.is_empty() => {
+                        out.push(format!("{key}:"));
+                        out.extend(indent(lines(value), "  ", "  "));
+                    }
+                    Value::Array(inner) if !inner.is_empty() => {
+                        out.push(format!("{key}:"));
+                        out.extend(lines(value));
+                    }
+                    _ => {
+                        let mut value = lines(value).into_iter();
+                        let first = value.next().unwrap_or_default();
+                        out.push(format!("{key}: {first}"));
+                        out.extend(indent(value.collect(), "  ", "  "));
+                    }
+                }
+            }
+            out
+        }
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .flat_map(|item| indent(lines(item), "- ", "  "))
+            .collect(),
+        Value::Object(_) => vec!["{}".to_owned()],
+        Value::Array(_) => vec!["[]".to_owned()],
+        Value::String(text) => match literal(text) {
+            Some(block) => block,
+            None => vec![scalar(text)],
+        },
+        other => vec![other.to_string()],
+    }
+}
+
+/// Put a prefix before the first line and another before the rest. Empty lines stay empty.
+fn indent(lines: Vec<String>, first: &str, rest: &str) -> Vec<String> {
+    let prefix = |index: usize| if index == 0 { first } else { rest };
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| match line.is_empty() {
+            true if index > 0 => line,
+            _ => format!("{}{line}", prefix(index)),
+        })
+        .collect()
+}
+
+/// A text with several lines as a literal block, which keeps it readable, if YAML can keep it exact.
+fn literal(text: &str) -> Option<Vec<String>> {
+    let printable = text
+        .chars()
+        .all(|character| character == '\n' || character == '\t' || !character.is_control());
+    if !text.contains('\n') || !printable || text.starts_with([' ', '\t', '\n']) {
+        return None;
+    }
+    let body = text.trim_end_matches('\n');
+    let chomping = match text.len() - body.len() {
+        0 => "|-",
+        1 => "|",
+        _ => "|+",
+    };
+    let mut block = vec![chomping.to_owned()];
+    block.extend(body.split('\n').map(str::to_owned));
+    // Keep: the blank lines at the end are part of the text.
+    block.extend((1..text.len() - body.len()).map(|_| String::new()));
+    Some(block)
+}
+
+/// A text without quotes only if every reader takes it as that text. Others are quoted like JSON,
+/// which YAML reads the same way.
+fn scalar(text: &str) -> String {
+    let mut characters = text.chars();
+    let is_simple = characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '/')
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '/' | '-')
+        });
+    // YAML 1.1 also reads y and n as true and false.
+    let is_word = matches!(text, "y" | "Y" | "n" | "N") || plain(text) != text;
+    if is_simple && !is_word {
+        text.to_owned()
+    } else {
+        Value::from(text).to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -216,5 +317,46 @@ spec:
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn emitted_values_read_back_the_same() {
+        let value = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "labels": {"app": "web", "tier": "1"}, "annotations": {}},
+            "spec": {
+                "replicas": 3,
+                "ratio": 1.5,
+                "paused": false,
+                "missing": null,
+                "list": [],
+                "words": ["yes", "no", "on", "off", "y", "N", "null", "~", "true", "0644", "1e3",
+                    "1_000", "1:20", ".inf", "-", "- a", "a: b", "#x", "x #y", "", " ", "@a",
+                    "'q'", "\"d\"", "tab\there", "ü", "a/b.c-d_e", "*", "&", "!", "%", "<<",
+                    "=", "?", "|", ">", "{", "[", ",", "\u{7}", "\r\n"],
+                "nested": [[1, 2], [], [{"a": {"b": [{"c": "d"}]}}], {}],
+                "script": "#!/bin/sh\necho hi\n\n  indented\nlast\n",
+                "noEnd": "one\ntwo",
+                "blankEnd": "one\n\n\n",
+                "leading": " one\ntwo\n",
+                "onlyNewlines": "\n\n",
+                "carriage": "one\r\ntwo\n",
+                "list of maps": [{"name": "a", "value": "1"}, {"name": "b", "script": "x\ny\n"}],
+                "keys": {"yes": 1, "1": 2, "a b": 3, "": 4}
+            }
+        });
+        let text = emit(&value);
+        let back = parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+        for (key, expected) in value["spec"].as_object().into_iter().flatten() {
+            assert_eq!(&back["spec"][key], expected, "{key} in\n{text}");
+        }
+        assert_eq!(back, value);
+        assert!(
+            text.contains("  script: |\n    #!/bin/sh\n    echo hi\n\n      indented\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n  - name: a\n    value: \"1\"\n"), "{text}");
+        assert!(text.contains("\n  - \"yes\"\n"), "{text}");
     }
 }
