@@ -26,7 +26,7 @@
   labels do not match any more.
 - **Deleted Pods.** The agent reports `Failed` or `Succeeded` for a deleted Pod after its containers
   ended, whatever its restart policy is. `podReplacementPolicy: Failed` depends on this.
-- **Schedules.** Konex parses schedules itself and follows the rules of upstream, for example when
+- **Schedules.** kubelik parses schedules itself and follows the rules of upstream, for example when
   both the day and the weekday are restricted. Times that a clock change skips do not start a Job,
   and times that it repeats start two.
 - **Time zones.** The crate `jiff` calculates local times. It uses the time zone database of the

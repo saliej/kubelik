@@ -1,24 +1,24 @@
-# Konex Configuration Reference
+# kubelik Configuration Reference
 
-Konex configuration is **JSON**. YAML is not supported. The current schema version is **1**.
+kubelik configuration is **JSON**. YAML is not supported. The current schema version is **1**.
 
-> **Current status:** `knx server` uses every setting.
+> **Current status:** `kbk server` uses every setting.
 
 ## Discovery
 
-Konex loads at most one configuration file, chosen in this order:
+kubelik loads at most one configuration file, chosen in this order:
 
 1. `--config PATH`
-2. `KNX_CONFIG`
-3. `$XDG_CONFIG_HOME/konex/config.json` (default: `$HOME/.config/konex/config.json`)
+2. `KBK_CONFIG`
+3. `$XDG_CONFIG_HOME/kubelik/config.json` (default: `$HOME/.config/kubelik/config.json`)
 
 Rules:
 
 - An explicitly selected path (flag or environment) must exist and be readable. Failure is an error and never falls back to another file.
-- If `XDG_CONFIG_HOME` is set and non-empty, it is authoritative and must be absolute. Konex does not fall back to `$HOME/.config` when no file exists there.
+- If `XDG_CONFIG_HOME` is set and non-empty, it is authoritative and must be absolute. kubelik does not fall back to `$HOME/.config` when no file exists there.
 - If `XDG_CONFIG_HOME` is unset or empty, `HOME` is used (it must be non-empty and absolute). Without either, no user config is searched.
-- There is no implicit `/etc/konex/config.json` lookup. System and rootful services should pass `--config /etc/konex/config.json` (or set `KNX_CONFIG`) so host configuration is only used when explicitly selected.
-- A discovered file that exists but cannot be read, including a dangling symlink at `config.json` or its `konex` directory, or a directory without search permission, is an error.
+- There is no implicit `/etc/kubelik/config.json` lookup. System and rootful services should pass `--config /etc/kubelik/config.json` (or set `KBK_CONFIG`) so host configuration is only used when explicitly selected.
+- A discovered file that exists but cannot be read, including a dangling symlink at `config.json` or its `kubelik` directory, or a directory without search permission, is an error.
 - If no file is selected or found, built-in defaults apply.
 
 ## Precedence
@@ -26,7 +26,7 @@ Rules:
 Settings are resolved in this order, highest first:
 
 1. CLI flags
-2. `KNX_*` environment variables
+2. `KBK_*` environment variables
 3. the configuration file
 4. defaults from the selected profile
 5. built-in defaults
@@ -42,7 +42,7 @@ Formatting and type errors are always errors. Setting values supplied by the fil
   "schemaVersion": 1,
   "profile": "home",
   "mode": "rootless",
-  "dataDir": "/home/alice/.local/share/konex",
+  "dataDir": "/home/alice/.local/share/kubelik",
   "logLevel": "info",
   "logFormat": "text",
   "auditLog": "off",
@@ -61,7 +61,7 @@ Formatting and type errors are always errors. Setting values supplied by the fil
     "storage": true
   },
   "updates": {
-    "source": "https://example.org/konex",
+    "source": "https://example.org/kubelik",
     "channel": "stable",
     "automatic": false
   }
@@ -85,35 +85,35 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | JSON key | Type | Default | Constraints and notes | Environment | CLI flag |
 | --- | --- | --- | --- | --- | --- |
 | `schemaVersion` | integer | `1` | Must be `1`. | — | — |
-| `profile` | string | `home` | `dev`, `home`, `edge`. | `KNX_PROFILE` | `--profile` |
-| `mode` | string | profile default | `rootless`, `rootful`. | `KNX_MODE` | `--mode` |
-| `dataDir` | string | derived | Absolute UTF-8 path, not `/`, and no `..` components. | `KNX_DATA_DIR` | `--data-dir` |
-| `logLevel` | string | profile default | `error`, `warn`, `info`, `debug`, `trace`. | `KNX_LOG_LEVEL` | `--log-level` |
-| `logFormat` | string | `text` | `text`, `json`. See [logs](monitoring.md#logs). | `KNX_LOG_FORMAT` | `--log-format` |
-| `auditLog` | string | `off` | `off`, `changes`, `all`. See [audit log](operations.md#audit-log). | `KNX_AUDIT_LOG` | `--audit-log` |
-| `api.bindAddress` | string | `127.0.0.1` | IPv4 or IPv6 literal. | `KNX_API_BIND` | `--api-bind` |
-| `api.port` | integer | `6443` | 1–65535. | `KNX_API_PORT` | `--api-port` |
-| `datastore.snapshotIntervalMinutes` | integer | `60` | At least 1. | `KNX_SNAPSHOT_INTERVAL_MINUTES` | `--snapshot-interval` |
-| `datastore.snapshotRetention` | integer | `24` | At least 1. | `KNX_SNAPSHOT_RETENTION` | `--snapshot-retention` |
-| `addons.dns` | boolean | `true` | Run the DNS server of the cluster. | `KNX_ADDON_DNS` | `--addon-dns` |
-| `addons.ingress` | boolean | `true` | Run an ingress controller at the ports 80 and 443 (10080 and 10443 in rootless mode). | `KNX_ADDON_INGRESS` | `--addon-ingress` |
-| `addons.loadBalancer` | boolean | `true` | Use this node for Services with the type `LoadBalancer`. | `KNX_ADDON_LOAD_BALANCER` | `--addon-load-balancer` |
-| `addons.storage` | boolean | `true` | Provide `local-path`, the default StorageClass, which creates [volumes](storage.md) in the data directory. | `KNX_ADDON_STORAGE` | `--addon-storage` |
-| `updates.source` | string | none | Where [new versions](operations.md#upgrades) come from: a URL that starts with `https://`, or an absolute path. Without it, Konex looks for nothing. | `KNX_UPDATE_SOURCE` | `--update-source` |
-| `updates.channel` | string | `stable` | `edge`, `stable`, `lts`. | `KNX_UPDATE_CHANNEL` | `--update-channel` |
-| `updates.publicKey` | string | key in the program | Second line of the minisign public key that must have signed new versions. | `KNX_UPDATE_PUBLIC_KEY` | `--update-public-key` |
-| `updates.automatic` | boolean | `false` | Install new versions without being asked. Needs `updates.source`. | `KNX_UPDATE_AUTOMATIC` | `--update-automatic` |
+| `profile` | string | `home` | `dev`, `home`, `edge`. | `KBK_PROFILE` | `--profile` |
+| `mode` | string | profile default | `rootless`, `rootful`. | `KBK_MODE` | `--mode` |
+| `dataDir` | string | derived | Absolute UTF-8 path, not `/`, and no `..` components. | `KBK_DATA_DIR` | `--data-dir` |
+| `logLevel` | string | profile default | `error`, `warn`, `info`, `debug`, `trace`. | `KBK_LOG_LEVEL` | `--log-level` |
+| `logFormat` | string | `text` | `text`, `json`. See [logs](monitoring.md#logs). | `KBK_LOG_FORMAT` | `--log-format` |
+| `auditLog` | string | `off` | `off`, `changes`, `all`. See [audit log](operations.md#audit-log). | `KBK_AUDIT_LOG` | `--audit-log` |
+| `api.bindAddress` | string | `127.0.0.1` | IPv4 or IPv6 literal. | `KBK_API_BIND` | `--api-bind` |
+| `api.port` | integer | `6443` | 1–65535. | `KBK_API_PORT` | `--api-port` |
+| `datastore.snapshotIntervalMinutes` | integer | `60` | At least 1. | `KBK_SNAPSHOT_INTERVAL_MINUTES` | `--snapshot-interval` |
+| `datastore.snapshotRetention` | integer | `24` | At least 1. | `KBK_SNAPSHOT_RETENTION` | `--snapshot-retention` |
+| `addons.dns` | boolean | `true` | Run the DNS server of the cluster. | `KBK_ADDON_DNS` | `--addon-dns` |
+| `addons.ingress` | boolean | `true` | Run an ingress controller at the ports 80 and 443 (10080 and 10443 in rootless mode). | `KBK_ADDON_INGRESS` | `--addon-ingress` |
+| `addons.loadBalancer` | boolean | `true` | Use this node for Services with the type `LoadBalancer`. | `KBK_ADDON_LOAD_BALANCER` | `--addon-load-balancer` |
+| `addons.storage` | boolean | `true` | Provide `local-path`, the default StorageClass, which creates [volumes](storage.md) in the data directory. | `KBK_ADDON_STORAGE` | `--addon-storage` |
+| `updates.source` | string | none | Where [new versions](operations.md#upgrades) come from: a URL that starts with `https://`, or an absolute path. Without it, kubelik looks for nothing. | `KBK_UPDATE_SOURCE` | `--update-source` |
+| `updates.channel` | string | `stable` | `edge`, `stable`, `lts`. | `KBK_UPDATE_CHANNEL` | `--update-channel` |
+| `updates.publicKey` | string | key in the program | Second line of the minisign public key that must have signed new versions. | `KBK_UPDATE_PUBLIC_KEY` | `--update-public-key` |
+| `updates.automatic` | boolean | `false` | Install new versions without being asked. Needs `updates.source`. | `KBK_UPDATE_AUTOMATIC` | `--update-automatic` |
 
 ### `dataDir` resolution
 
 When no source sets `dataDir`:
 
-- `mode: rootful` → `/var/lib/konex`
-- `mode: rootless` → `$XDG_DATA_HOME/konex` if `XDG_DATA_HOME` is set and non-empty; otherwise `$HOME/.local/share/konex`
+- `mode: rootful` → `/var/lib/kubelik`
+- `mode: rootless` → `$XDG_DATA_HOME/kubelik` if `XDG_DATA_HOME` is set and non-empty; otherwise `$HOME/.local/share/kubelik`
 - If `mode: rootless` and neither `XDG_DATA_HOME` nor `HOME` is usable, configuration resolution fails.
 - A non-empty `XDG_DATA_HOME` or `HOME` used for derivation must be absolute. Empty values are treated as unset.
 
-The resulting state directory is validated as an absolute path that is not the filesystem root and contains no `..` components. `knx config` commands do not create or probe the directory; runtime commands will enforce ownership and permissions.
+The resulting state directory is validated as an absolute path that is not the filesystem root and contains no `..` components. `kbk config` commands do not create or probe the directory; runtime commands will enforce ownership and permissions.
 
 ### Validation summary
 
@@ -123,20 +123,20 @@ The resulting state directory is validated as an absolute path that is not the f
 - `api.bindAddress` must parse as an IPv4 or IPv6 address.
 - `dataDir` must be valid UTF-8, absolute, not `/`, and free of `..` components.
 - Enum fields are case-sensitive in JSON: use `dev`, `home`, `edge`, `rootless`, `rootful`, `error`, `warn`, `info`, `debug`, `trace`, `text`, `json`, `off`, `changes`, `all`.
-- When used, `KNX_DATA_DIR` must not be empty.
-- Unrecognized `KNX_*` variables are ignored with a warning on stderr; the output and exit code do not change.
+- When used, `KBK_DATA_DIR` must not be empty.
+- Unrecognized `KBK_*` variables are ignored with a warning on stderr; the output and exit code do not change.
 - Semantic problems are collected and reported together, one per line.
 
 ## Inspecting configuration
 
 ```sh
-knx config show
+kbk config show
 ```
 
 Prints the effective configuration as JSON. This output is itself a valid configuration file.
 
 ```sh
-knx config show --sources
+kbk config show --sources
 ```
 
 Prints a wrapper object:
@@ -144,7 +144,7 @@ Prints a wrapper object:
 ```json
 {
   "config": { "...effective configuration..." },
-  "configFile": "/home/alice/.config/konex/config.json",
+  "configFile": "/home/alice/.config/kubelik/config.json",
   "sources": {
     "schemaVersion": "file",
     "profile": "file",
@@ -170,14 +170,14 @@ Prints a wrapper object:
 | Source | Meaning |
 | --- | --- |
 | `flag` | CLI flag |
-| `env` | `KNX_*` environment variable |
+| `env` | `KBK_*` environment variable |
 | `file` | Configuration file |
 | `profile` | Selected profile defaults |
 | `builtin` | Built-in default (including the default profile choice) |
 | `derived` | Computed from other settings (currently `dataDir`) |
 
 ```sh
-knx config validate
+kbk config validate
 ```
 
 Validates the effective configuration and prints `configuration is valid` on success.
@@ -188,10 +188,10 @@ Exit codes: `0` success, `1` configuration error, `2` command-line usage error.
 
 | Purpose | Path |
 | --- | --- |
-| User config | `$XDG_CONFIG_HOME/konex/config.json` (default `$HOME/.config/konex/config.json`) |
-| System config convention (explicit) | `/etc/konex/config.json` |
-| Rootless state (`dataDir`) | `$XDG_DATA_HOME/konex` (default `$HOME/.local/share/konex`) |
-| Rootful state (`dataDir`) | `/var/lib/konex` |
+| User config | `$XDG_CONFIG_HOME/kubelik/config.json` (default `$HOME/.config/kubelik/config.json`) |
+| System config convention (explicit) | `/etc/kubelik/config.json` |
+| Rootless state (`dataDir`) | `$XDG_DATA_HOME/kubelik` (default `$HOME/.local/share/kubelik`) |
+| Rootful state (`dataDir`) | `/var/lib/kubelik` |
 | Datastore snapshots | `$dataDir/snapshots` |
 
-The environment prefix is `KNX_`; project directories keep the name `konex`.
+The environment prefix is `KBK_`; project directories keep the name `kubelik`.

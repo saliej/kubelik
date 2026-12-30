@@ -348,7 +348,7 @@ fn random_patch(random: &mut Random, resource: &Resource, object: &Value) -> (Pa
 fn random_objects_do_no_harm() {
     repeat(10, |random| {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         let validations = [FieldValidation::Ignore, FieldValidation::Warn];
         for _ in 0..150 {
@@ -449,7 +449,7 @@ fn random_schemas_do_no_harm() {
         "any": "1",
     }});
     let dir = tempfile::tempdir().expect("create temp directory");
-    let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+    let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
     let registry = Registry::new(store).expect("create registry");
     let definitions = scope(&CUSTOM_RESOURCE_DEFINITIONS);
     let ignore = FieldValidation::Ignore;

@@ -28,7 +28,7 @@ provides types only:
 - Defaults are not applied. Some missing required fields become empty values instead.
 
 This corrects ADR 0001, which expects the crate to keep defaults and validation aligned with
-upstream. It keeps field names and types aligned; Konex must implement the rest.
+upstream. It keeps field names and types aligned; kubelik must implement the rest.
 
 ## Decision
 
@@ -44,7 +44,7 @@ upstream. It keeps field names and types aligned; Konex must implement the rest.
 
 - The baseline rule becomes: the newest stable Kubernetes minor supported by a published
   `k8s-openapi` release. This replaces "latest stable" in D7.
-- N-1 is 1.36. It matters for upgrades from older Konex releases; one Konex build serves one
+- N-1 is 1.36. It matters for upgrades from older kubelik releases; one kubelik build serves one
   Kubernetes minor.
 - Supported `kubectl` versions are 1.36 to 1.38, following the upstream policy of one minor
   either side of the API server.
@@ -55,7 +55,7 @@ upstream. It keeps field names and types aligned; Konex must implement the rest.
   validation, the scheduler, controllers, and the agent.
 - Writes from typed code must not remove fields the types do not know. Controllers use patches
   or merge changes into the stored document.
-- Defaulting and validation are explicit Konex code per resource, tested against the behavior
+- Defaulting and validation are explicit kubelik code per resource, tested against the behavior
   of an upstream 1.37 API server.
 - Unknown fields in requests follow the upstream `fieldValidation` modes (`Ignore`, `Warn`,
   `Strict`) and are never lost silently.
@@ -96,12 +96,12 @@ absent from discovery and return `404`.
   decision (through a new ADR) in one change.
 - Move to 1.38 once a `k8s-openapi` release supports it and the compatibility tests pass. If
   that happens before Phase 1 code depends on 1.37, adopt 1.38 directly.
-- Do not release a Konex version on a baseline that is past end of life. For 1.37 that date is
+- Do not release a kubelik version on a baseline that is past end of life. For 1.37 that date is
   2027-10-28.
 
 ## Consequences
 
-- Konex starts one minor behind upstream, with about ten months of upstream support left.
+- kubelik starts one minor behind upstream, with about ten months of upstream support left.
 - Storing JSON documents preserves unknown fields but requires care in every typed write path.
 - Defaulting and validation become visible work that Phase 1 estimates must include.
 - The crate declares no minimum Rust version. It is built with the Rust version pinned for the

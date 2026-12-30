@@ -25,25 +25,25 @@ const ENV_KEYS: &[&str] = &[
     "HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
-    "KNX_ADDON_DNS",
-    "KNX_ADDON_INGRESS",
-    "KNX_ADDON_LOAD_BALANCER",
-    "KNX_ADDON_STORAGE",
-    "KNX_API_BIND",
-    "KNX_API_PORT",
-    "KNX_AUDIT_LOG",
-    "KNX_CONFIG",
-    "KNX_DATA_DIR",
-    "KNX_LOG_FORMAT",
-    "KNX_LOG_LEVEL",
-    "KNX_MODE",
-    "KNX_PROFILE",
-    "KNX_SNAPSHOT_INTERVAL_MINUTES",
-    "KNX_SNAPSHOT_RETENTION",
-    "KNX_UPDATE_AUTOMATIC",
-    "KNX_UPDATE_CHANNEL",
-    "KNX_UPDATE_PUBLIC_KEY",
-    "KNX_UPDATE_SOURCE",
+    "KBK_ADDON_DNS",
+    "KBK_ADDON_INGRESS",
+    "KBK_ADDON_LOAD_BALANCER",
+    "KBK_ADDON_STORAGE",
+    "KBK_API_BIND",
+    "KBK_API_PORT",
+    "KBK_AUDIT_LOG",
+    "KBK_CONFIG",
+    "KBK_DATA_DIR",
+    "KBK_LOG_FORMAT",
+    "KBK_LOG_LEVEL",
+    "KBK_MODE",
+    "KBK_PROFILE",
+    "KBK_SNAPSHOT_INTERVAL_MINUTES",
+    "KBK_SNAPSHOT_RETENTION",
+    "KBK_UPDATE_AUTOMATIC",
+    "KBK_UPDATE_CHANNEL",
+    "KBK_UPDATE_PUBLIC_KEY",
+    "KBK_UPDATE_SOURCE",
 ];
 
 /// Capture the supported process environment without touching unrelated variables.
@@ -66,11 +66,11 @@ pub fn process_environment() -> Result<EnvMap, ConfigError> {
     Ok(environment)
 }
 
-/// Names of `KNX_*` variables in the process environment that Konex does not recognize.
+/// Names of `KBK_*` variables in the process environment that kubelik does not recognize.
 pub fn unknown_environment_keys() -> Vec<String> {
     let mut keys: Vec<_> = std::env::vars_os()
         .map(|(key, _)| key.to_string_lossy().into_owned())
-        .filter(|key| key.starts_with("KNX_") && !ENV_KEYS.contains(&key.as_str()))
+        .filter(|key| key.starts_with("KBK_") && !ENV_KEYS.contains(&key.as_str()))
         .collect();
     keys.sort();
     keys
@@ -111,7 +111,7 @@ pub fn resolve_config(
 
     let (profile, profile_source) = select(
         overrides.profile,
-        parse_env::<Profile>(env, "KNX_PROFILE")?,
+        parse_env::<Profile>(env, "KBK_PROFILE")?,
         file_profile,
         Profile::Home,
         Source::Builtin,
@@ -119,56 +119,56 @@ pub fn resolve_config(
     let defaults = profile.defaults();
     let (mode, mode_source) = select(
         overrides.mode,
-        parse_env::<Mode>(env, "KNX_MODE")?,
+        parse_env::<Mode>(env, "KBK_MODE")?,
         file_mode,
         defaults.mode,
         Source::Profile,
     );
     let (log_level, log_level_source) = select(
         overrides.log_level,
-        parse_env::<LogLevel>(env, "KNX_LOG_LEVEL")?,
+        parse_env::<LogLevel>(env, "KBK_LOG_LEVEL")?,
         file_log_level,
         defaults.log_level,
         Source::Profile,
     );
     let (log_format, log_format_source) = select(
         overrides.log_format,
-        parse_env::<LogFormat>(env, "KNX_LOG_FORMAT")?,
+        parse_env::<LogFormat>(env, "KBK_LOG_FORMAT")?,
         file_log_format,
         LogFormat::Text,
         Source::Builtin,
     );
     let (audit_log, audit_log_source) = select(
         overrides.audit_log,
-        parse_env::<AuditLog>(env, "KNX_AUDIT_LOG")?,
+        parse_env::<AuditLog>(env, "KBK_AUDIT_LOG")?,
         file_audit_log,
         AuditLog::Off,
         Source::Builtin,
     );
     let (bind_address, bind_source) = select(
         overrides.api_bind_address,
-        parse_env::<IpAddr>(env, "KNX_API_BIND")?,
+        parse_env::<IpAddr>(env, "KBK_API_BIND")?,
         api.bind_address,
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         Source::Builtin,
     );
     let (port, port_source) = select(
         overrides.api_port,
-        parse_env::<u16>(env, "KNX_API_PORT")?,
+        parse_env::<u16>(env, "KBK_API_PORT")?,
         api.port,
         DEFAULT_API_PORT,
         Source::Builtin,
     );
     let (snapshot_interval_minutes, snapshot_interval_source) = select(
         overrides.snapshot_interval_minutes,
-        parse_env::<u32>(env, "KNX_SNAPSHOT_INTERVAL_MINUTES")?,
+        parse_env::<u32>(env, "KBK_SNAPSHOT_INTERVAL_MINUTES")?,
         datastore.snapshot_interval_minutes,
         DEFAULT_DATASTORE_SNAPSHOT_INTERVAL_MINUTES,
         Source::Builtin,
     );
     let (snapshot_retention, snapshot_retention_source) = select(
         overrides.snapshot_retention,
-        parse_env::<u32>(env, "KNX_SNAPSHOT_RETENTION")?,
+        parse_env::<u32>(env, "KBK_SNAPSHOT_RETENTION")?,
         datastore.snapshot_retention,
         DEFAULT_DATASTORE_SNAPSHOT_RETENTION,
         Source::Builtin,
@@ -176,21 +176,21 @@ pub fn resolve_config(
 
     let (dns, dns_source) = select(
         overrides.addon_dns,
-        parse_env::<bool>(env, "KNX_ADDON_DNS")?,
+        parse_env::<bool>(env, "KBK_ADDON_DNS")?,
         addons.dns,
         true,
         Source::Builtin,
     );
     let (ingress, ingress_source) = select(
         overrides.addon_ingress,
-        parse_env::<bool>(env, "KNX_ADDON_INGRESS")?,
+        parse_env::<bool>(env, "KBK_ADDON_INGRESS")?,
         addons.ingress,
         true,
         Source::Builtin,
     );
     let (load_balancer, load_balancer_source) = select(
         overrides.addon_load_balancer,
-        parse_env::<bool>(env, "KNX_ADDON_LOAD_BALANCER")?,
+        parse_env::<bool>(env, "KBK_ADDON_LOAD_BALANCER")?,
         addons.load_balancer,
         true,
         Source::Builtin,
@@ -198,7 +198,7 @@ pub fn resolve_config(
 
     let (storage, storage_source) = select(
         overrides.addon_storage,
-        parse_env::<bool>(env, "KNX_ADDON_STORAGE")?,
+        parse_env::<bool>(env, "KBK_ADDON_STORAGE")?,
         addons.storage,
         true,
         Source::Builtin,
@@ -206,28 +206,28 @@ pub fn resolve_config(
 
     let (update_source, update_source_source) = select(
         overrides.update_source.clone().map(Some),
-        env.get("KNX_UPDATE_SOURCE").cloned().map(Some),
+        env.get("KBK_UPDATE_SOURCE").cloned().map(Some),
         updates.source.map(Some),
         None,
         Source::Builtin,
     );
     let (channel, channel_source) = select(
         overrides.update_channel,
-        parse_env::<Channel>(env, "KNX_UPDATE_CHANNEL")?,
+        parse_env::<Channel>(env, "KBK_UPDATE_CHANNEL")?,
         updates.channel,
         Channel::Stable,
         Source::Builtin,
     );
     let (public_key, public_key_source) = select(
         overrides.update_public_key.clone().map(Some),
-        env.get("KNX_UPDATE_PUBLIC_KEY").cloned().map(Some),
+        env.get("KBK_UPDATE_PUBLIC_KEY").cloned().map(Some),
         updates.public_key.map(Some),
         None,
         Source::Builtin,
     );
     let (automatic, automatic_source) = select(
         overrides.update_automatic,
-        parse_env::<bool>(env, "KNX_UPDATE_AUTOMATIC")?,
+        parse_env::<bool>(env, "KBK_UPDATE_AUTOMATIC")?,
         updates.automatic,
         false,
         Source::Builtin,
@@ -241,10 +241,10 @@ pub fn resolve_config(
 
     let (data_dir, data_dir_source) = if let Some(path) = &overrides.data_dir {
         (path.clone(), Source::Flag)
-    } else if let Some(path) = env.get("KNX_DATA_DIR") {
+    } else if let Some(path) = env.get("KBK_DATA_DIR") {
         if path.is_empty() {
             return Err(ConfigError::Env {
-                key: "KNX_DATA_DIR",
+                key: "KBK_DATA_DIR",
                 message: "must not be empty".to_owned(),
             });
         }
@@ -367,10 +367,10 @@ fn discover_config_file(
     if let Some(path) = &overrides.config_path {
         return Ok(Some(path.clone()));
     }
-    if let Some(raw) = env.get("KNX_CONFIG") {
+    if let Some(raw) = env.get("KBK_CONFIG") {
         if raw.is_empty() {
             return Err(ConfigError::Env {
-                key: "KNX_CONFIG",
+                key: "KBK_CONFIG",
                 message: "must not be empty".to_owned(),
             });
         }

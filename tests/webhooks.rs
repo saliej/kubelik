@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use konex::api::{
+use kubelik::api::{
     ApiError, CONFIG_MAPS, CUSTOM_RESOURCE_DEFINITIONS, Caller, DEPLOYMENTS, DeleteOptions,
     FieldValidation, Filter, MUTATING_WEBHOOKS, NAMESPACES, PODS, Part, PatchType, Registry,
     Resource, SERVICES, Scope, VALIDATING_WEBHOOKS,
 };
-use konex::datastore::Store;
+use kubelik::datastore::Store;
 use serde_json::{Value, json};
 
 type Answer = dyn Fn(&Registry, &Value) -> Result<Value, String> + Send + Sync;
@@ -62,7 +62,7 @@ impl Fixture {
         answer: impl Fn(&Registry, &Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Arc::new(Registry::new(store).expect("create registry"));
         let questions = Arc::<Mutex<Vec<Value>>>::default();
         registry.set_caller(Arc::new(Fake {
@@ -135,7 +135,7 @@ fn webhooks_cannot_prevent_the_start() {
         ..
     } = fixture;
     drop(registry);
-    let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+    let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
     let registry = Registry::new(store).expect("start again");
     // It still counts for everything else.
     let result = registry.create(&scope(&CONFIG_MAPS), map("a"), FieldValidation::Strict);
@@ -521,7 +521,7 @@ impl Caller for Converter {
 #[test]
 fn webhooks_convert_objects() {
     let dir = tempfile::tempdir().expect("create temp directory");
-    let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+    let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
     let registry = Registry::new(store).expect("create registry");
     let converter = Arc::new(Converter(Mutex::default(), Mutex::new(|_| {})));
     registry.set_caller(converter.clone());

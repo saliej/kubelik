@@ -1,4 +1,4 @@
-//! The state of the server and its add-ons, for `knx status`.
+//! The state of the server and its add-ons, for `kbk status`.
 
 use axum::Json;
 use axum::extract::State as Shared;
@@ -13,7 +13,7 @@ use crate::api::{ApiError, Filter, NODES, Scope, short_duration};
 use crate::upgrade::{self, UPDATES};
 use crate::{KUBERNETES_VERSION, VERSION};
 
-pub(crate) const PATH: &str = "/konex/v1/status";
+pub(crate) const PATH: &str = "/kubelik/v1/status";
 /// The name of the component that makes snapshots.
 pub(super) const SNAPSHOTS: &str = "snapshots";
 /// The name of the component that renews certificates.
@@ -169,7 +169,7 @@ fn describe_certificates(state: &AppState, now: OffsetDateTime) -> Component {
         (State::Failed, message)
     } else if authority_expires - now < AUTHORITY_WARNING {
         let message = format!(
-            "the certificate authority expires on {}; replace it with knx cert rotate --all",
+            "the certificate authority expires on {}; replace it with kbk cert rotate --all",
             authority_expires.date()
         );
         (State::Failed, message)

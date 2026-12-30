@@ -10,7 +10,7 @@ the objects have to be accepted even if a single machine rarely needs them.
 
 ## Decision
 
-- **Only `autoscaling/v2` is served.** Every group in Konex has exactly one version. The subresource
+- **Only `autoscaling/v2` is served.** Every group in kubelik has exactly one version. The subresource
   `scale` keeps its type `autoscaling/v1`, as upstream.
 - **A controller evaluates each HPA every 15 seconds,** as often as there are new measurements
   (ADR 0032), and immediately after a change of its `spec`. It uses the calculation of upstream: the
@@ -19,7 +19,7 @@ the objects have to be accepted even if a single machine rarely needs them.
   of the request or an average amount. The other types need another server that extends the API (ADR 0049). Without
   one, the condition `ScalingActive` says so. If other metrics of the same HPA work, it can still grow, but not
   shrink.
-- **One set of rules.** Without `behavior`, upstream uses an older calculation. Konex always uses the
+- **One set of rules.** Without `behavior`, upstream uses an older calculation. kubelik always uses the
   documented defaults: add up to 4 Pods or 100 percent in 15 seconds, and remove Pods only if the last
   5 minutes allow it.
 - **The history is kept in memory.** After a start, the current size counts as the first

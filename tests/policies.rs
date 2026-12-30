@@ -1,11 +1,11 @@
 //! Policies that decide about requests with expressions.
 
-use konex::api::{
+use kubelik::api::{
     ApiError, CONFIG_MAPS, CUSTOM_RESOURCE_DEFINITIONS, DEPLOYMENTS, DeleteOptions,
     FieldValidation, MUTATING_POLICIES, MUTATING_POLICY_BINDINGS, NAMESPACES, Part, PatchType,
     Registry, Resource, SERVICES, Scope, VALIDATING_POLICIES, VALIDATING_POLICY_BINDINGS,
 };
-use konex::datastore::Store;
+use kubelik::datastore::Store;
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -31,7 +31,7 @@ fn with(mut target: Value, changes: &Value) -> Value {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         Self {
             registry: Registry::new(store).expect("create registry"),
             _dir: dir,

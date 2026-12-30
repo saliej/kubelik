@@ -1,4 +1,4 @@
-//! `knx backup` and `knx restore`: the state of the cluster in one file.
+//! `kbk backup` and `kbk restore`: the state of the cluster in one file.
 //!
 //! A backup is a tar archive with the datastore, the certificates and keys, and a description. The
 //! files of volumes are not part of it.
@@ -21,7 +21,7 @@ use crate::{KUBERNETES_VERSION, VERSION};
 
 const FORMAT: u32 = 1;
 const DESCRIPTION: &str = "metadata.json";
-const DATABASE: &str = "konex.db";
+const DATABASE: &str = "kubelik.db";
 const PKI: &str = "pki";
 const SQLITE: &[u8] = b"SQLite format 3\0";
 /// The description and each key are much smaller.
@@ -29,15 +29,15 @@ const MAX_SMALL: u64 = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BackupError {
-    #[error("{0} does not contain the state of Konex; --mode and --data-dir select another one")]
+    #[error("{0} does not contain the state of kubelik; --mode and --data-dir select another one")]
     NoData(PathBuf),
     #[error("{0} already exists")]
     Exists(PathBuf),
-    #[error("{path} is not a backup of Konex: {reason}")]
+    #[error("{path} is not a backup of kubelik: {reason}")]
     NotABackup { path: PathBuf, reason: String },
     #[error("the server uses {0}; stop it first")]
     Running(PathBuf),
-    #[error("an upgrade is not complete; wait until the server confirms it, or run knx rollback")]
+    #[error("an upgrade is not complete; wait until the server confirms it, or run kbk rollback")]
     Upgrading,
     #[error("{path}: {source}")]
     Io {
@@ -61,7 +61,7 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> BackupError {
 #[serde(rename_all = "camelCase")]
 pub struct Description {
     format_version: u32,
-    pub konex_version: String,
+    pub kubelik_version: String,
     pub kubernetes_version: String,
     pub created_at: String,
     pub revision: Revision,
@@ -91,7 +91,7 @@ pub fn create(
     }
     let to_output = destination == Path::new("-");
     let destination = if destination.is_dir() {
-        destination.join(format!("konex-{}.tar", datastore::file_time(now)))
+        destination.join(format!("kubelik-{}.tar", datastore::file_time(now)))
     } else {
         destination.to_path_buf()
     };
@@ -110,7 +110,7 @@ pub fn create(
     let revision = datastore::copy(&database, &copy)?;
     let description = Description {
         format_version: FORMAT,
-        konex_version: VERSION.to_owned(),
+        kubelik_version: VERSION.to_owned(),
         kubernetes_version: KUBERNETES_VERSION.to_owned(),
         created_at: format_time(now),
         revision,

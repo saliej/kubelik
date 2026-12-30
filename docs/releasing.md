@@ -32,7 +32,7 @@ Before a release:
 
 ```sh
 cargo deny check                          # known vulnerabilities and licenses of dependencies
-KONEX_FUZZ_ROUNDS=50 KONEX_FUZZ_SEED=$RANDOM cargo test --lib fuzz
+KUBELIK_FUZZ_ROUNDS=50 KUBELIK_FUZZ_SEED=$RANDOM cargo test --lib fuzz
 scripts/check-reproducible.sh
 VM_TESTS=chaos tests/vm/run.sh
 VM_TESTS=benchmark tests/vm/run.sh
@@ -46,11 +46,11 @@ CI looks for known vulnerabilities every day, and runs `tests/vm/run.sh` for eac
 This is necessary once, before the first release:
 
 ```sh
-minisign -G -p packaging/konex.pub -s ~/.minisign/konex.key
+minisign -G -p packaging/kubelik.pub -s ~/.minisign/kubelik.key
 ```
 
 It asks for a password, which encrypts the secret key. Signatures of such a key are also safe from quantum computers,
-but only version 2 of `minisign` can check them. `knx` can as well. Commit `packaging/konex.pub`. The secret key and its password
+but only version 2 of `minisign` can check them. `kbk` can as well. Commit `packaging/kubelik.pub`. The secret key and its password
 must never be in the repository or in CI. Keep a copy of both in different places, one of them offline.
 
 Programs accept upgrades from one key only. If the key is lost or stolen, create another one, and publish it through a
@@ -61,15 +61,15 @@ channel that users trust. They have to pass it once with `--update-public-key`, 
 Compare `SHA256SUMS` with the one built by CI for the same commit, then:
 
 ```sh
-MINISIGN_SECRET_KEY=~/.minisign/konex.key scripts/build-release.sh
+MINISIGN_SECRET_KEY=~/.minisign/kubelik.key scripts/build-release.sh
 ```
 
-The public key belongs in `packaging/konex.pub`. The build adds it to the programs, which then only accept
+The public key belongs in `packaging/kubelik.pub`. The build adds it to the programs, which then only accept
 upgrades with a signature of this key. Without the file, users have to set `updates.publicKey`.
 
 This rebuilds the archives, asks for the password at the end, writes `dist/SHA256SUMS.minisig`, and checks it with
-`packaging/konex.pub`. Publish all files in `dist/`: the
-license of nftables requires that `knx-VERSION-sources.tar` is available with the archives.
+`packaging/kubelik.pub`. Publish all files in `dist/`: the
+license of nftables requires that `kbk-VERSION-sources.tar` is available with the archives.
 
 ## Publish
 
@@ -89,13 +89,13 @@ An upgrade can only follow the version before it if:
 - it increases the minor version of Kubernetes by one at most;
 - it can read `upgrade.json` of the previous version, which only gets new fields; and
 - `tests/vm/run.sh` passes, which upgrades the archive to one from `tests/vm/build-next.sh` and back. To test
-  the way from an earlier release, pass its archive: `tests/vm/run.sh knx-0.1.0-linux-amd64.tar.gz`.
+  the way from an earlier release, pass its archive: `tests/vm/run.sh kbk-0.1.0-linux-amd64.tar.gz`.
 
 For the container images, `docker load` and `docker push` publish them at a registry.
 
 ## Verify
 
 ```sh
-minisign -V -p konex.pub -m SHA256SUMS -x SHA256SUMS.minisig    # needs minisign 2
+minisign -V -p kubelik.pub -m SHA256SUMS -x SHA256SUMS.minisig    # needs minisign 2
 sha256sum --check --ignore-missing SHA256SUMS
 ```

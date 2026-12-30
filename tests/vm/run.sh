@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot a clean VM and run tests/vm/guest.sh in it, as root and as a regular user.
 #
-# Usage: tests/vm/run.sh [ARCHIVE]    (default: dist/knx-VERSION-linux-amd64.tar.gz)
+# Usage: tests/vm/run.sh [ARCHIVE]    (default: dist/kbk-VERSION-linux-amd64.tar.gz)
 #
 # The tests upgrade it to the archive of version 9.0.0, which build-next.sh creates.
 #
@@ -84,13 +84,13 @@ images=(
 )
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
+archive=${1:-dist/kbk-$version-linux-amd64.tar.gz}
 if [ ! -f "$archive" ]; then
     echo "error: $archive not found; run scripts/build-release.sh amd64 first" >&2
     exit 2
 fi
 
-next=$work/next/knx-9.0.0-linux-amd64.tar.gz
+next=$work/next/kbk-9.0.0-linux-amd64.tar.gz
 if [ ! -f "$next" ]; then
     echo "error: $next not found; run tests/vm/build-next.sh first" >&2
     exit 2
@@ -132,7 +132,7 @@ trap 'rm -rf "$run"' EXIT
 # The cloud-init seed disk also carries the files under test.
 seed=$run/seed
 mkdir "$seed"
-cp "$archive" "$seed/knx.tar.gz"
+cp "$archive" "$seed/kbk.tar.gz"
 cp "$next" "$seed/"
 cp "$work/images/$kubectl" "$seed/kubectl"
 mkdir "$seed/images"
@@ -145,8 +145,8 @@ echo "$tests" >"$seed/tests"
 cp docs/installation.md "$seed/"
 cp tests/vm/*.py tests/vm/guest.sh tests/vm/chaos.sh "$seed/"
 # The archive can be from an earlier release.
-basename "$archive" | sed 's/^knx-\(.*\)-linux-.*/\1/' >"$seed/version"
-printf 'instance-id: konex-test\nlocal-hostname: konex-test\n' >"$seed/meta-data"
+basename "$archive" | sed 's/^kbk-\(.*\)-linux-.*/\1/' >"$seed/version"
+printf 'instance-id: kubelik-test\nlocal-hostname: kubelik-test\n' >"$seed/meta-data"
 cat >"$seed/user-data" <<'USERDATA'
 #cloud-config
 users:
@@ -184,13 +184,13 @@ if command -v qemu-system-x86_64 >/dev/null && command -v qemu-img >/dev/null &&
     command -v genisoimage >/dev/null; then
     sh "$run/boot.sh" "$run" "$work/images/$image" "$timeout" || status=$?
 else
-    docker build --quiet --tag konex-vm-test tests/vm >/dev/null
+    docker build --quiet --tag kubelik-vm-test tests/vm >/dev/null
     devices=()
     if [ -e /dev/kvm ]; then
         devices=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)")
     fi
     docker run --rm --init --network none --user "$(id -u):$(id -g)" "${devices[@]}" \
-        --volume "$work:$work" konex-vm-test \
+        --volume "$work:$work" kubelik-vm-test \
         sh "$run/boot.sh" "$run" "$work/images/$image" "$timeout" || status=$?
 fi
 

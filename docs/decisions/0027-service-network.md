@@ -6,7 +6,7 @@
 ## Context
 
 Services need a data plane: something has to lead connections to the addresses and ports of a Service
-to its Pods. Upstream uses kube-proxy, and k3s adds a load balancer that consists of Pods. Konex has
+to its Pods. Upstream uses kube-proxy, and k3s adds a load balancer that consists of Pods. kubelik has
 one node, no process for either of them, and also has to work for regular users.
 
 ## Decision
@@ -15,7 +15,7 @@ one node, no process for either of them, and also has to work for regular users.
   packets pass through the firewall of the host, also those between two Pods. Replies always come back
   through the same translation, Pods see the address of their client, and rules between Pods are
   possible later.
-- **Rules.** The agent translates Services and EndpointSlices to one nftables table, `ip konex`, and
+- **Rules.** The agent translates Services and EndpointSlices to one nftables table, `ip kubelik`, and
   replaces it at once when something changes. Finding the Service takes the same time for any number of
   them. The rules are written again every minute, because other software can remove them.
 - **Choice of a Pod.** Each connection goes to a random ready Pod. If there is none, Pods that still

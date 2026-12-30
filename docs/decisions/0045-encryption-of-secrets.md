@@ -22,7 +22,7 @@ are safe for about four billion changes of Secrets with one key.
 **Lost keys.** If the datastore has Secrets and their key is missing, the server does not start, and does not create a
 new key. It also does not return to a snapshot, which would need the same key.
 
-**Rotation.** `knx cert rotate --all` also creates a new key for Secrets. The next start encrypts all Secrets with it.
+**Rotation.** `kbk cert rotate --all` also creates a new key for Secrets. The next start encrypts all Secrets with it.
 
 **Earlier datastores.** The server encrypts them when it starts for the first time, and then rewrites the file, because
 unused parts still contain the plain text. If the disk is too full for this, the next start tries it again. Earlier
@@ -32,6 +32,6 @@ versions cannot read the new datastore, so a rollback works as described in ADR 
 
 - This protects copies of the datastore and of snapshots. It does not protect against somebody who can read the whole
   data directory or a backup, or who is an administrator of the machine.
-- Earlier snapshots, `konex.db.replaced-N`, and the snapshot from before an upgrade keep the plain text until newer ones
+- Earlier snapshots, `kubelik.db.replaced-N`, and the snapshot from before an upgrade keep the plain text until newer ones
   replace them.
 - Names, namespaces, and the times of changes stay readable.

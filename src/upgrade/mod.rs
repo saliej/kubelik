@@ -1,7 +1,7 @@
-//! `knx upgrade` and `knx rollback`: replace the program without losing the cluster.
+//! `kbk upgrade` and `kbk rollback`: replace the program without losing the cluster.
 //!
 //! The new program starts on trial. The previous one stays next to it, and returns if the new one
-//! does not work: `knx upgrade` waits for the result, the server gives up after a time limit, and
+//! does not work: `kbk upgrade` waits for the result, the server gives up after a time limit, and
 //! the service first runs [`guard`] of the previous program, which counts the starts. Any of them is
 //! enough, so that an upgrade continues or ends when a part of it is interrupted.
 
@@ -38,13 +38,13 @@ const STATE: &str = "upgrade.json";
 const MAX_STARTS: u32 = 3;
 /// How long the new server can take until everything works. It may have to download images.
 pub const HEALTH_TIMEOUT: u32 = 600;
-/// How long the server itself has to notice a problem before `knx upgrade` takes over.
+/// How long the server itself has to notice a problem before `kbk upgrade` takes over.
 const MARGIN: Duration = Duration::from_secs(300);
 /// How long a server can take to answer, for example after a rollback.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 
-/// What a program is and which data it can read. `knx version --json` prints it.
+/// What a program is and which data it can read. `kbk version --json` prints it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
@@ -100,7 +100,7 @@ struct Upgrade {
     #[serde(default)]
     starts: u32,
     /// Whether the snapshot has the last state of the previous server, and not one from before
-    /// `knx upgrade`.
+    /// `kbk upgrade`.
     #[serde(default)]
     has_last_state: bool,
     /// Why the previous program returns.
@@ -110,24 +110,24 @@ struct Upgrade {
 
 #[derive(Debug, Error)]
 pub enum UpgradeError {
-    #[error("{0} does not contain the state of Konex; --mode and --data-dir select another one")]
+    #[error("{0} does not contain the state of kubelik; --mode and --data-dir select another one")]
     NoData(PathBuf),
     #[error("another upgrade or rollback runs at the moment")]
     Busy,
     #[error(
-        "the upgrade to {0} is not complete; wait until the server confirms it, or run knx rollback"
+        "the upgrade to {0} is not complete; wait until the server confirms it, or run kbk rollback"
     )]
     Unfinished(String),
     #[error("this is the previous version; run {0} instead")]
     IsPrevious(PathBuf),
-    #[error("Konex {version} cannot use the present configuration: {problem}")]
+    #[error("kubelik {version} cannot use the present configuration: {problem}")]
     Configuration { version: String, problem: String },
     #[error(
         "the server runs but does not answer, so that nothing can show later whether the new \
          version works; restart it, or stop it before the upgrade"
     )]
     NoAnswer,
-    #[error("Konex {to} cannot replace {from}: {reason}")]
+    #[error("kubelik {to} cannot replace {from}: {reason}")]
     Step {
         from: String,
         to: String,
@@ -143,7 +143,7 @@ pub enum UpgradeError {
     Program(String),
     #[error("{0}")]
     Service(String),
-    #[error("Konex {to} did not work, and {from} runs again: {problem}")]
+    #[error("kubelik {to} did not work, and {from} runs again: {problem}")]
     Reverted {
         from: String,
         to: String,
@@ -152,11 +152,11 @@ pub enum UpgradeError {
     #[error("there is no previous version")]
     NothingToReturnTo,
     #[error(
-        "Konex {version} cannot read the present state; --discard-changes returns to the state \
+        "kubelik {version} cannot read the present state; --discard-changes returns to the state \
          before the upgrade, and all later changes of API objects are lost"
     )]
     NeedsSnapshot { version: String },
-    #[error("Konex {0} is back, but does not answer; see the log of the service")]
+    #[error("kubelik {0} is back, but does not answer; see the log of the service")]
     NotRunning(String),
     #[error("{path}: {source}")]
     Io {
@@ -248,7 +248,7 @@ fn check_step(from: &Release, to: &Release) -> Result<(), UpgradeError> {
     }
     if new < old {
         return Err(refuse(
-            "it is older; knx rollback returns to the version before the last upgrade",
+            "it is older; kbk rollback returns to the version before the last upgrade",
         ));
     }
     let (old, new) = (
@@ -365,7 +365,7 @@ pub fn upgrade(
     report: &mut dyn FnMut(&str),
 ) -> Result<Outcome, UpgradeError> {
     let data_dir = &config.effective.data_dir;
-    let database = data_dir.join("konex.db");
+    let database = data_dir.join("kubelik.db");
     if !database.exists() {
         return Err(UpgradeError::NoData(data_dir.clone()));
     }
@@ -438,7 +438,7 @@ pub fn upgrade(
     let Some(service) = service else {
         return Ok(Outcome::Installed(version));
     };
-    report(&format!("starting Konex {version}"));
+    report(&format!("starting kubelik {version}"));
     service.restart()?;
     wait(config, &service, &state, report)?;
     Ok(Outcome::Running(version))
@@ -502,7 +502,7 @@ fn own_program() -> Result<PathBuf, UpgradeError> {
     let path = fs::read_link(link).map_err(io_error(link))?;
     if !path.is_file() {
         return Err(UpgradeError::Service(format!(
-            "{} is no longer the file of this program; start knx again",
+            "{} is no longer the file of this program; start kbk again",
             path.display()
         )));
     }
@@ -560,7 +560,7 @@ fn wait(
                 };
                 reason.to_owned()
             });
-            report(&format!("returning to Konex {}", state.from.version));
+            report(&format!("returning to kubelik {}", state.from.version));
             service.stop()?;
             let result = Upgrade::read(data_dir).and_then(|state| {
                 let mut state = state.ok_or(UpgradeError::NothingToReturnTo)?;
@@ -608,7 +608,7 @@ fn revert(data_dir: &Path, state: &mut Upgrade, problem: String) -> Result<(), U
     let old = previous(&state.program);
     if old.exists() {
         if needs_snapshot(data_dir, state) {
-            let database = data_dir.join("konex.db");
+            let database = data_dir.join("kubelik.db");
             let _lock = datastore::lock(&database)?;
             let snapshots = datastore::Snapshots::new(data_dir.join("snapshots"));
             datastore::replace(&state.snapshot, &database, None, snapshots.highest()?)?;
@@ -622,7 +622,7 @@ fn revert(data_dir: &Path, state: &mut Upgrade, problem: String) -> Result<(), U
 
 /// Whether the previous program cannot read the present datastore.
 fn needs_snapshot(data_dir: &Path, state: &Upgrade) -> bool {
-    match datastore::schema(&data_dir.join("konex.db")) {
+    match datastore::schema(&data_dir.join("kubelik.db")) {
         Ok(schema) => schema > state.from.datastore_schema,
         // The previous program repairs this itself, but not from snapshots of the new one.
         Err(_) => state.to.datastore_schema > state.from.datastore_schema,
@@ -636,7 +636,7 @@ pub fn rollback(
     report: &mut dyn FnMut(&str),
 ) -> Result<(String, bool), UpgradeError> {
     let data_dir = &config.effective.data_dir;
-    let database = data_dir.join("konex.db");
+    let database = data_dir.join("kubelik.db");
     if !database.exists() {
         return Err(UpgradeError::NoData(data_dir.clone()));
     }
@@ -653,7 +653,7 @@ pub fn rollback(
     }
     check_configuration(config, &previous(&state.program), &state.from)?;
     let service = Service::find(&state.program, &database)?;
-    report(&format!("returning to Konex {from}"));
+    report(&format!("returning to kubelik {from}"));
     if let Some(service) = &service {
         service.stop()?;
     }
@@ -669,7 +669,7 @@ pub fn rollback(
             let version = from.clone();
             return Err(UpgradeError::NeedsSnapshot { version });
         }
-        revert(data_dir, &mut state, "somebody ran knx rollback".to_owned())
+        revert(data_dir, &mut state, "somebody ran kbk rollback".to_owned())
     })();
     let Some(service) = service else {
         return result.map(|()| (from, false));
@@ -727,7 +727,7 @@ pub(crate) fn is_unfinished(data_dir: &Path) -> bool {
 /// Replace the snapshot when the new version starts for the first time, because the previous server
 /// could change something until now. The server must not run.
 fn keep_last_state(data_dir: &Path, state: &mut Upgrade) -> Result<(), UpgradeError> {
-    let schema = datastore::schema(&data_dir.join("konex.db"))?;
+    let schema = datastore::schema(&data_dir.join("kubelik.db"))?;
     // If this failed before, the new version can already have changed the datastore.
     if state.has_last_state || schema > state.from.datastore_schema {
         return Ok(());
@@ -741,7 +741,7 @@ fn keep_last_state(data_dir: &Path, state: &mut Upgrade) -> Result<(), UpgradeEr
 fn refresh(data_dir: &Path, snapshot: &Path) -> Result<(), UpgradeError> {
     let new = with_ending(snapshot, ".new");
     datastore::remove_if_exists(&new)?;
-    datastore::copy(&data_dir.join("konex.db"), &new)?;
+    datastore::copy(&data_dir.join("kubelik.db"), &new)?;
     files::rename(&new, snapshot).map_err(io_error(snapshot))
 }
 
@@ -791,10 +791,10 @@ mod tests {
         /// The state after the start of an upgrade.
         fn new(schema: i64) -> Self {
             let directory = tempfile::tempdir().expect("create temp directory");
-            let program = directory.path().join("knx");
+            let program = directory.path().join("kbk");
             fs::write(&program, "new").expect("write");
             fs::write(previous(&program), "old").expect("write");
-            let database = directory.path().join("konex.db");
+            let database = directory.path().join("kubelik.db");
             let store = datastore::Store::open(&database).expect("open");
             let snapshots = directory.path().join("snapshots");
             fs::create_dir(&snapshots).expect("create");
@@ -824,7 +824,7 @@ mod tests {
         }
 
         fn has_change(&self) -> bool {
-            let database = self.directory.path().join("konex.db");
+            let database = self.directory.path().join("kubelik.db");
             let store = datastore::Store::open(&database).expect("open");
             let key = datastore::ResourceKey::new("", "pods", "a", "late");
             store.get(&key).expect("get").is_some()

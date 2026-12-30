@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install Konex from the directory of this script, or replace an existing installation. To keep a way
-# back to the present version, use knx upgrade instead.
+# Install kubelik from the directory of this script, or replace an existing installation. To keep a way
+# back to the present version, use kbk upgrade instead.
 #
 # Usage: ./install.sh [--no-start]
 #
@@ -20,27 +20,27 @@ esac
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 if [ ! -d /run/systemd/system ]; then
-    echo "error: this script needs systemd; without it, run 'knx server' directly" >&2
+    echo "error: this script needs systemd; without it, run 'kbk server' directly" >&2
     exit 1
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
     systemctl=(systemctl)
-    binary=/usr/local/bin/knx
-    unit=/etc/systemd/system/konex.service
-    source=systemd/system/konex.service
-    config=/etc/konex/config.json
-    kubeconfig=/var/lib/konex/admin.kubeconfig
+    binary=/usr/local/bin/kbk
+    unit=/etc/systemd/system/kubelik.service
+    source=systemd/system/kubelik.service
+    config=/etc/kubelik/config.json
+    kubeconfig=/var/lib/kubelik/admin.kubeconfig
     if [ ! -f "$config" ]; then
-        install -d -m 0755 /etc/konex
+        install -d -m 0755 /etc/kubelik
         printf '{\n  "schemaVersion": 1\n}\n' >"$config"
     fi
 else
     systemctl=(systemctl --user)
-    binary=$HOME/.local/bin/knx
-    unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/konex.service
-    source=systemd/user/konex.service
-    kubeconfig=${XDG_DATA_HOME:-$HOME/.local/share}/konex/admin.kubeconfig
+    binary=$HOME/.local/bin/kbk
+    unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kubelik.service
+    source=systemd/user/kubelik.service
+    kubeconfig=${XDG_DATA_HOME:-$HOME/.local/share}/kubelik/admin.kubeconfig
     if [[ $binary == *[[:space:]%\\\"\'\&\|\$\`]* ]]; then
         echo "error: the path $binary contains characters that systemd units cannot use" >&2
         exit 1
@@ -51,30 +51,30 @@ else
 fi
 
 # A running program cannot be overwritten, but its file can be replaced.
-install -D -m 0755 knx "$binary.new"
+install -D -m 0755 kbk "$binary.new"
 mv "$binary.new" "$binary"
 # It belongs to an earlier upgrade.
 rm -f "$binary.previous" "$binary.next"
 install -d "$(dirname "$unit")"
-sed "s|/usr/local/bin/knx|$binary|g" "$source" >"$unit"
+sed "s|/usr/local/bin/kbk|$binary|g" "$source" >"$unit"
 chmod 0644 "$unit"
 if [ "$(id -u)" -eq 0 ]; then
     for slice in kubepods.slice kubepods-.slice; do
-        install -D -m 0644 systemd/system/kubepods.conf "/etc/systemd/system/$slice.d/konex.conf"
+        install -D -m 0644 systemd/system/kubepods.conf "/etc/systemd/system/$slice.d/kubelik.conf"
     done
 fi
 "${systemctl[@]}" daemon-reload
 echo "Installed $("$binary" version) as $binary"
 
 if $start; then
-    "${systemctl[@]}" --quiet enable konex.service
+    "${systemctl[@]}" --quiet enable kubelik.service
     # Several updates within a few minutes are fine.
-    "${systemctl[@]}" reset-failed konex.service 2>/dev/null || true
-    "${systemctl[@]}" restart konex.service
-    echo "The service konex is running. Use it with:"
+    "${systemctl[@]}" reset-failed kubelik.service 2>/dev/null || true
+    "${systemctl[@]}" restart kubelik.service
+    echo "The service kubelik is running. Use it with:"
     echo "  kubectl --kubeconfig $kubeconfig get nodes"
 else
-    echo "Start it with: ${systemctl[*]} enable --now konex.service"
+    echo "Start it with: ${systemctl[*]} enable --now kubelik.service"
 fi
 if [ "$(id -u)" -ne 0 ] &&
     [ "$(loginctl show-user "$(id -un)" --property Linger --value 2>/dev/null)" != yes ]; then

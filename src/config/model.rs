@@ -56,7 +56,7 @@ pub(crate) struct ProfileDefaults {
     pub(crate) log_level: LogLevel,
 }
 
-/// Execution mode for Konex.
+/// Execution mode for kubelik.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {

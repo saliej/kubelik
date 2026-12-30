@@ -23,20 +23,20 @@ read it.
 **Paths** are decoded for the check of the permissions. The server refuses those that the other side could
 understand differently, for example with an encoded slash or an empty part. Redirects are refused as well.
 
-**APIServices** exist for all groups of Konex and of custom types. A controller restores them. A server can replace
-the group `metrics.k8s.io`, or the group of a custom type, but no other group of Konex. There is no entry
+**APIServices** exist for all groups of kubelik and of custom types. A controller restores them. A server can replace
+the group `metrics.k8s.io`, or the group of a custom type, but no other group of kubelik. There is no entry
 for `metrics.k8s.io`, so that Helm can install one.
 
 **Discovery.** The server asks each other server every 30 seconds, and after changes of its Service, which types it has.
 This also decides about the condition `Available`. If a server does not answer, its last types stay visible and are marked as
-`Stale`. Groups have the priorities of upstream. Before, a custom type could hide one of Konex with the same name from
+`Stale`. Groups have the priorities of upstream. Before, a custom type could hide one of kubelik with the same name from
 kubectl.
 
 **Autoscaling** uses metrics of the types `External`, `Object`, and `Pods` from `external.metrics.k8s.io` and
 `custom.metrics.k8s.io`. Controllers never wait for another server. They ask, and calculate a second later.
 
 **FlowSchemas and PriorityLevelConfigurations** exist, because servers that are built with the libraries of Kubernetes
-wait for them before they start to work. Konex itself does not order requests in this way.
+wait for them before they start to work. kubelik itself does not order requests in this way.
 
 ## Consequences
 

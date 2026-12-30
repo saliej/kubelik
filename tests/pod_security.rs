@@ -1,10 +1,10 @@
 //! Labels of a namespace that limit its Pods.
 
-use konex::api::{
+use kubelik::api::{
     ApiError, DEPLOYMENTS, FieldValidation, NAMESPACES, PODS, Part, PatchType, Registry, Resource,
     Scope, Written,
 };
-use konex::datastore::Store;
+use kubelik::datastore::Store;
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -23,7 +23,7 @@ impl Fixture {
     /// The namespace has these labels.
     fn new(labels: &Value) -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         let fixture = Self {
             registry,

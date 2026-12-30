@@ -172,7 +172,7 @@ fn mirror(endpoints: &Value) -> Groups {
         let (_, list) = group.or_insert_with(|| (ports, Vec::new()));
         for (key, is_ready) in [("addresses", true), ("notReadyAddresses", false)] {
             for address in items(at(subset, &[key])) {
-                // Slices contain one address family, and Konex only supports this one.
+                // Slices contain one address family, and kubelik only supports this one.
                 if text(address, &["ip"]).contains(':') {
                     continue;
                 }

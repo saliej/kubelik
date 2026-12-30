@@ -13,7 +13,7 @@ implementations are additional agents, or network plugins that contain their own
 
 - **NetworkPolicy is part of v1**, in the form of the API `networking.k8s.io/v1`. All packets of Pods
   already pass through the firewall of the node (ADR 0027), so that no other component is necessary.
-- **Rules.** The agent translates policies to chains in its table `ip konex`: one for each policy and
+- **Rules.** The agent translates policies to chains in its table `ip kubelik`: one for each policy and
   direction, and one for each group of Pods with the same policies. The addresses of selected Pods
   are in a map, so that other Pods lose no time. The table is replaced at once if a policy, a Pod, or
   a namespace changes.

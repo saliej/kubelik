@@ -29,7 +29,7 @@ case $image in
         ;;
 esac
 
-stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-image.XXXXXX")
+stage=$(mktemp -d "${TMPDIR:-/tmp}/kubelik-image.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/blobs/sha256"
 

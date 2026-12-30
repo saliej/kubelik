@@ -4,8 +4,8 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use konex::kubeconfig;
-use konex::pki::{Pki, PkiError, ensure};
+use kubelik::kubeconfig;
+use kubelik::pki::{Pki, PkiError, ensure};
 use serde_json::Value;
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
@@ -102,7 +102,7 @@ fn first_start_creates_certificates_with_the_right_identities() {
 
     let admin = details(&pki.admin.certificate, &pki.ca_certificate);
     assert!(admin.client && !admin.server);
-    assert_eq!(admin.subject, "CN=konex-admin, O=system:masters");
+    assert_eq!(admin.subject, "CN=kubelik-admin, O=system:masters");
     let node = details(&pki.node.certificate, &pki.ca_certificate);
     assert!(node.client && !node.server);
     assert_eq!(node.subject, "CN=system:node:node-1, O=system:nodes");
@@ -162,7 +162,7 @@ fn certificates_for_another_purpose_are_replaced() {
         let mut params = CertificateParams::default();
         params.distinguished_name = rcgen::DistinguishedName::new();
         let names = &mut params.distinguished_name;
-        names.push(DnType::CommonName, "konex-admin");
+        names.push(DnType::CommonName, "kubelik-admin");
         names.push(DnType::OrganizationName, "system:masters");
         params.not_before = start() - Duration::days(1);
         params.not_after = start() + Duration::days(300);

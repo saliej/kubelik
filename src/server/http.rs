@@ -415,7 +415,7 @@ async fn version() -> Json<Value> {
     Json(json!({
         "major": parts.next(),
         "minor": parts.next(),
-        "gitVersion": format!("v{KUBERNETES_VERSION}+konex-{VERSION}"),
+        "gitVersion": format!("v{KUBERNETES_VERSION}+kubelik-{VERSION}"),
         "gitCommit": "",
         "gitTreeState": "",
         "buildDate": "",

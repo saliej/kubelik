@@ -135,7 +135,7 @@ pub(super) fn describe(
             .trim()
             .to_owned()
     };
-    let version = format!("v{KUBERNETES_VERSION}+konex-{VERSION}");
+    let version = format!("v{KUBERNETES_VERSION}+kubelik-{VERSION}");
     let patch = json!({"status": {
         "capacity": capacity,
         "allocatable": capacity,

@@ -1,6 +1,6 @@
 # Storage
 
-Konex creates volumes for PersistentVolumeClaims in directories of the machine. A claim without a class
+kubelik creates volumes for PersistentVolumeClaims in directories of the machine. A claim without a class
 gets the class `local-path`:
 
 ```yaml
@@ -35,7 +35,7 @@ The value is up to ten minutes old. Claims can become larger, but not smaller.
 ## Other disks, and volumes that stay
 
 Create another class. The directory in `path` must exist, and in rootless mode it must belong to your
-user. It cannot be the mount point of the disk itself, because Konex could then not notice that the
+user. It cannot be the mount point of the disk itself, because kubelik could then not notice that the
 disk is missing. With `Retain`, files stay when the claim is deleted:
 
 ```yaml
@@ -43,12 +43,12 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: big-disk
-provisioner: konex.dev/local-path
+provisioner: kubelik.dev/local-path
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 reclaimPolicy: Retain
 parameters:
-  path: /mnt/big/konex
+  path: /mnt/big/kubelik
 ```
 
 To make it the default, add the annotation `storageclass.kubernetes.io/is-default-class: "true"`, and
@@ -59,8 +59,8 @@ PersistentVolumes with the types `local` and `hostPath` also work. Other types, 
 
 ## Backup
 
-Volumes only exist on this machine. Konex does not copy them anywhere, and
-[`knx backup`](operations.md#backup-and-restore) only saves API objects and keys. Copy them yourself, regularly, to
+Volumes only exist on this machine. kubelik does not copy them anywhere, and
+[`kbk backup`](operations.md#backup-and-restore) only saves API objects and keys. Copy them yourself, regularly, to
 another machine or disk.
 
 **Databases** have their own tools, which work while the database runs and are the best choice. For a
@@ -112,10 +112,10 @@ all of them. That is why these steps use a Pod.
 
 ## Reset and uninstall
 
-`knx reset` and `uninstall.sh` keep volumes in the data directory, unless `--delete-volumes` is given.
+`kbk reset` and `uninstall.sh` keep volumes in the data directory, unless `--delete-volumes` is given.
 Volumes in directories of other classes always stay. Without the cluster, in rootless mode, this
 command deletes the files:
 
 ```sh
-unshare --map-auto --map-root-user rm -r ~/.local/share/konex/storage
+unshare --map-auto --map-root-user rm -r ~/.local/share/kubelik/storage
 ```

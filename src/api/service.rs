@@ -402,7 +402,7 @@ fn validate_address(spec: &Value, causes: &mut Vec<Cause>) {
     }
     let families = at(spec, &["ipFamilies"]);
     if !families.is_null() && *families != json!(["IPv4"]) {
-        let detail = "Konex only supports IPv4";
+        let detail = "kubelik only supports IPv4";
         causes.push(Cause::invalid("spec.ipFamilies", families, detail));
     }
 }

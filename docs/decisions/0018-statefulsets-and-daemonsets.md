@@ -23,7 +23,7 @@
 ## Differences from upstream
 
 - A StatefulSet with a broken version recovers when the template is corrected. Upstream waits for
-  the broken Pod until somebody deletes it. Konex replaces a Pod that is not ready and belongs
+  the broken Pod until somebody deletes it. kubelik replaces a Pod that is not ready and belongs
   neither to the version before the rollout nor to the new one.
 - The node must be ready before Pods of a DaemonSet start.
 - Pods that are shutting down count for `maxSurge`.

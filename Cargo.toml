@@ -1,18 +1,18 @@
 [package]
-name = "konex"
+name = "kubelik"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.101"
-description = "Konex — a lightweight Kubernetes distribution for your own machine"
+description = "kubelik — a lightweight Kubernetes distribution for your own machine"
 publish = false
 
 [[bin]]
-name = "knx"
-path = "src/bin/knx.rs"
+name = "kbk"
+path = "src/bin/kbk.rs"
 
 [lib]
-name = "konex"
+name = "kubelik"
 path = "src/lib.rs"
 
 [dependencies]

@@ -22,7 +22,7 @@ VM_TESTS=chaos tests/vm/run.sh      # faults, a busy cluster, and power failures
   `VM_TIMEOUT` (seconds).
 - The images are pinned by build and checksum in `run.sh` and stored in `target/vm/`. They are
   never modified.
-- The guest has no internet access, so tests also prove that Konex works offline.
+- The guest has no internet access, so tests also prove that kubelik works offline.
 - On failure the VM console log is kept in `target/vm/console.log`.
 
 Add checks to `guest.sh`, or faults to `chaos.sh`. Only amd64 is covered; arm64 needs an arm64 image, UEFI firmware, and

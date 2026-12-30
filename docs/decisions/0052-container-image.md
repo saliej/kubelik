@@ -6,15 +6,15 @@
 ## Context
 
 People want to try a distribution, or to test in a CI job, without changing the machine. Containers do this, and k3d
-and kind are popular for it. Konex expects that systemd starts it again after an error, that its containers continue
+and kind are popular for it. kubelik expects that systemd starts it again after an error, that its containers continue
 without the server, and that `/run` is empty after a reboot. A container has none of this.
 
 ## Decision
 
-**One layer without a system.** The image has `knx` and the certificate authorities of Mozilla, nothing else. The
-program already contains all others (ADR 0011). There is no shell, but `docker exec konex knx status` works.
+**One layer without a system.** The image has `kbk` and the certificate authorities of Mozilla, nothing else. The
+program already contains all others (ADR 0011). There is no shell, but `docker exec kubelik kbk status` works.
 
-**`knx server` is the first process.** If its number is 1, it does what systemd does elsewhere, and starts itself
+**`kbk server` is the first process.** If its number is 1, it does what systemd does elsewhere, and starts itself
 again as the server:
 
 - It mounts empty directories at `/run` and `/tmp`, because nothing from the last start is valid.
@@ -46,4 +46,4 @@ reproducible, as for the other files of a release (ADR 0005).
 ## Consequences
 
 - Whoever controls a Pod with enough rights controls the machine. The documentation says so.
-- Updates replace the container. `knx upgrade` with its way back needs systemd.
+- Updates replace the container. `kbk upgrade` with its way back needs systemd.

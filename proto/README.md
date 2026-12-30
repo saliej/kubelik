@@ -7,7 +7,7 @@ v0.37.4 (Apache License 2.0), which for example `https://proxy.golang.org/k8s.io
 name, and for each field `number:name:presence:container:type`, or
 `number:name:presence:container:type:merge`.
 
-`konex.txt` has the same form, and describes the types of Konex itself.
+`kubelik.txt` has the same form, and describes the types of kubelik itself.
 
 - Presence: `pointer` fields can be zero, `omitempty` fields have no value then, and the fields of
   `inline` messages belong to the message around them.

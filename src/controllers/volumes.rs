@@ -1,7 +1,7 @@
 //! Connects PersistentVolumeClaims with PersistentVolumes, and keeps both while they are used.
 //!
 //! The volumes themselves come from users or from provisioners. A provisioner acts on claims with the
-//! annotation that names it. Konex has one for directories of the node, which is part of the agent.
+//! annotation that names it. kubelik has one for directories of the node, which is part of the agent.
 
 use serde_json::{Value, json};
 
@@ -35,7 +35,7 @@ const CONTROLLER_ANNOTATION: &str = "pv.kubernetes.io/bound-by-controller";
 const NO_PROVISIONER: &str = "kubernetes.io/no-provisioner";
 
 /// The agent, which cannot be missing, provides volumes for these.
-const OWN_PROVISIONERS: &str = "konex.dev/";
+const OWN_PROVISIONERS: &str = "kubelik.dev/";
 
 /// Everything about storage in the cluster.
 pub(super) struct Storage {

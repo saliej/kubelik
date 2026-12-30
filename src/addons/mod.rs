@@ -1,7 +1,7 @@
 //! Software that belongs to the cluster, but runs in Pods like that of users.
 //!
-//! Each add-on is a list of objects. Konex creates those that are missing, and replaces them if a new
-//! version of Konex has other ones. Until then, users can change them.
+//! Each add-on is a list of objects. kubelik creates those that are missing, and replaces them if a new
+//! version of kubelik has other ones. Until then, users can change them.
 
 mod status;
 
@@ -16,11 +16,11 @@ use crate::controllers::{EventKind, record_once, short_hash};
 pub(crate) use status::{AddonStatus, State, status};
 
 const MANAGED_LABEL: &str = "app.kubernetes.io/managed-by";
-const MANAGER: &str = "konex";
+const MANAGER: &str = "kubelik";
 /// The add-on that an object belongs to.
-const ADDON_LABEL: &str = "konex.dev/addon";
-/// Identifies the version of the object that Konex wrote.
-const VERSION_ANNOTATION: &str = "konex.dev/version";
+const ADDON_LABEL: &str = "kubelik.dev/addon";
+/// Identifies the version of the object that kubelik wrote.
+const VERSION_ANNOTATION: &str = "kubelik.dev/version";
 
 /// An add-on: its name, its objects, and whether the configuration enables it.
 type Addon = (&'static str, &'static str, fn(&AddonsConfig) -> bool);
@@ -104,7 +104,7 @@ fn apply(registry: &Registry, object: &Value, addon: &str) -> Result<(), ApiErro
         Some(old) if is_deleting(&old) || version(&old) == version(object) => Ok(()),
         Some(old) if !is_own(&old, addon) => {
             let message = format!(
-                "The add-on {addon} has an object with this name, but this one is not from Konex. \
+                "The add-on {addon} has an object with this name, but this one is not from kubelik. \
                  It stays as it is."
             );
             let kind = EventKind::Warning;

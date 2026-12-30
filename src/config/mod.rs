@@ -16,14 +16,14 @@ pub use resolve::{process_environment, resolve_config, unknown_environment_keys}
 /// Environment values used during configuration resolution.
 pub type EnvMap = BTreeMap<String, String>;
 
-/// Directory name used for Konex configuration and state under XDG base directories.
-pub const CONFIG_DIR_NAME: &str = "konex";
+/// Directory name used for kubelik configuration and state under XDG base directories.
+pub const CONFIG_DIR_NAME: &str = "kubelik";
 
 /// Default configuration file name.
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
 /// Default state directory when running rootful.
-pub const SYSTEM_DATA_DIR: &str = "/var/lib/konex";
+pub const SYSTEM_DATA_DIR: &str = "/var/lib/kubelik";
 
 /// Default API server port.
 pub const DEFAULT_API_PORT: u16 = 6443;

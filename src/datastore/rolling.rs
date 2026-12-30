@@ -20,7 +20,7 @@ use super::{Revision, Store, StoreError};
 const TIME: &[BorrowedFormatItem<'_>] =
     format_description!("[year][month][day]T[hour][minute][second]Z");
 
-/// The directory with the snapshots that Konex makes on its own.
+/// The directory with the snapshots that kubelik makes on its own.
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshots {
     directory: PathBuf,
@@ -200,7 +200,7 @@ mod tests {
         }
 
         fn path(&self) -> PathBuf {
-            self.directory.path().join("konex.db")
+            self.directory.path().join("kubelik.db")
         }
 
         fn open(&self) -> (Store, Option<Recovery>) {
@@ -315,7 +315,7 @@ mod tests {
             fs::copy(from, with_suffix(&source, suffix)).expect("copy");
         }
         drop(store);
-        let target = directory.path().join("data").join("konex.db");
+        let target = directory.path().join("data").join("kubelik.db");
         let keys = |name: &str| target.with_file_name(name).join("ca.crt");
         for (name, content) in [("pki", "old"), ("new", "new")] {
             fs::create_dir_all(target.with_file_name(name)).expect("create");

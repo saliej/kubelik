@@ -50,7 +50,7 @@ MANIFEST
 
 # all_is_well: the server, its node, and the workload work again, and no confirmed change is lost.
 all_is_well() {
-    systemctl reset-failed konex.service 2>/dev/null
+    systemctl reset-failed kubelik.service 2>/dev/null
     server_returns &&
         admin rollout status deployment/chaos --timeout 90s &&
         web_answers &&
@@ -75,8 +75,8 @@ server_is_killed() {
     for _ in $(seq 10); do
         sleep "$((RANDOM % 4)).$((RANDOM % 10))"
         # Otherwise, systemd gives up after five times.
-        systemctl reset-failed konex.service
-        systemctl kill --kill-whom main --signal KILL konex.service
+        systemctl reset-failed kubelik.service
+        systemctl kill --kill-whom main --signal KILL kubelik.service
         for _ in $(seq 150); do
             admin get --raw /readyz >/dev/null 2>&1 && break
             sleep 0.1
@@ -125,7 +125,7 @@ containers_are_killed() {
 server_hangs() {
     local running process
     running=$(containers) || return 1
-    process=$(systemctl show --property MainPID --value konex.service)
+    process=$(systemctl show --property MainPID --value kubelik.service)
     kill -STOP "$process" && sleep 45 && kill -CONT "$process" || return 1
     all_is_well && same_containers "$running"
 }
@@ -167,10 +167,10 @@ disk_is_full() {
 # resources: what the server needs, to compare it before and after a long time.
 resources() {
     local process
-    process=$(systemctl show --property MainPID --value konex.service)
+    process=$(systemctl show --property MainPID --value kubelik.service)
     echo "memory $(awk '/^Rss:/ { print int($2 / 1024) }' "/proc/$process/smaps_rollup") MB," \
         "files $(find "/proc/$process/fd" | wc -l), threads $(find "/proc/$process/task" -maxdepth 1 | wc -l)," \
-        "mounts $(wc -l </proc/mounts), datastore $(du -m "$data_dir/konex.db" | cut -f 1) MB"
+        "mounts $(wc -l </proc/mounts), datastore $(du -m "$data_dir/kubelik.db" | cut -f 1) MB"
 }
 
 # stays_small BEFORE AFTER: compare two outputs of resources.
@@ -238,10 +238,10 @@ only_workload_remains() {
 # chaos_tests: everything until the power fails.
 chaos_tests() {
     echo "# chaos"
-    data_dir=/var/lib/konex
+    data_dir=/var/lib/kubelik
     install -d -m 0700 "$data_dir" "$data_dir/images"
     cp "$seed"/images/*.tar "$data_dir/images/"
-    check "installation as root" /tmp/knx/install.sh
+    check "installation as root" /tmp/kbk/install.sh
     wait_until_ready 0
     check "the workload runs" workload_runs
     check "nothing is lost when the server is killed" server_is_killed
@@ -256,7 +256,7 @@ chaos_tests() {
     printf '%s\n' "$soak_output" | sed 's/^/# /'
     check "the cluster can be busy for $soak_minutes minutes" test "$soak_result" = 0
     check "pods that are gone leave nothing behind" only_workload_remains
-    [ "$failures" -eq 0 ] || journalctl -o cat -u konex.service | tail -n 60
+    [ "$failures" -eq 0 ] || journalctl -o cat -u kubelik.service | tail -n 60
 }
 
 # power_fails: restart the machine without any warning while the server writes.
@@ -283,6 +283,6 @@ chaos_after_reboot() {
     if [ "$round" -lt 5 ]; then
         power_fails
     fi
-    check "the doctor finds no failure" knx doctor --mode rootful
-    [ "$failures" -eq 0 ] || journalctl -o cat -u konex.service | tail -n 60
+    check "the doctor finds no failure" kbk doctor --mode rootful
+    [ "$failures" -eq 0 ] || journalctl -o cat -u kubelik.service | tail -n 60
 }

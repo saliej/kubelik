@@ -32,24 +32,24 @@ pub fn render(server_url: &str, pki: &Pki) -> String {
         "apiVersion": "v1",
         "kind": "Config",
         "clusters": [{
-            "name": "konex",
+            "name": "kubelik",
             "cluster": {
                 "server": server_url,
                 "certificate-authority-data": STANDARD.encode(&pki.ca_certificate),
             },
         }],
         "users": [{
-            "name": "konex-admin",
+            "name": "kubelik-admin",
             "user": {
                 "client-certificate-data": STANDARD.encode(&pki.admin.certificate),
                 "client-key-data": STANDARD.encode(&pki.admin.key),
             },
         }],
         "contexts": [{
-            "name": "konex",
-            "context": {"cluster": "konex", "user": "konex-admin"},
+            "name": "kubelik",
+            "context": {"cluster": "kubelik", "user": "kubelik-admin"},
         }],
-        "current-context": "konex",
+        "current-context": "kubelik",
     });
     format!("{config:#}\n")
 }

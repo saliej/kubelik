@@ -97,7 +97,7 @@ fn remove_network(runtime: &Runtime) -> io::Result<()> {
     let nft = nft.to_string_lossy();
     let tables = output(&nft, &["list", "tables"])?;
     for (table, chains) in [
-        ("ip konex", &[][..]),
+        ("ip kubelik", &[][..]),
         ("ip nat", &[]),
         ("ip cni_hostport", &["hostports", "hostip_hostports"]),
     ] {

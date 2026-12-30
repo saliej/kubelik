@@ -116,7 +116,7 @@ pub(super) async fn v2(State(state): State<AppState>, headers: HeaderMap) -> Res
         let definitions: Map<_, _> = definitions.chain([metadata]).collect();
         return Json(json!({
             "swagger": "2.0",
-            "info": {"title": "Konex", "version": VERSION},
+            "info": {"title": "kubelik", "version": VERSION},
             "paths": {},
             "definitions": definitions,
         }))
@@ -144,7 +144,7 @@ pub(super) async fn v2(State(state): State<AppState>, headers: HeaderMap) -> Res
     let document = Document {
         swagger: "2.0".to_owned(),
         info: Some(Info {
-            title: "Konex".to_owned(),
+            title: "kubelik".to_owned(),
             version: VERSION.to_owned(),
         }),
         definitions: Some(Definitions {
@@ -426,7 +426,7 @@ fn document(types: &api::Types, group: &str, version: &str) -> Value {
     }
     let mut document = json!({
         "openapi": "3.0.0",
-        "info": {"title": "Konex", "version": VERSION},
+        "info": {"title": "kubelik", "version": VERSION},
         "paths": paths,
     });
     if !schemas.is_empty() {

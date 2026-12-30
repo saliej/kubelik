@@ -1,23 +1,23 @@
 # Operations
 
-`knx` finds the server with the same [configuration](configuration.md) as the service. For a system
+`kbk` finds the server with the same [configuration](configuration.md) as the service. For a system
 installation, add `sudo` and `--mode rootful` to the commands here, and
-`--config /etc/konex/config.json` if you changed the port or the data directory.
+`--config /etc/kubelik/config.json` if you changed the port or the data directory.
 
 ## Find problems
 
 ```sh
-knx doctor
+kbk doctor
 ```
 
-checks the machine, the files of Konex, and the server, and says what to do. It also works when the server
+checks the machine, the files of kubelik, and the server, and says what to do. It also works when the server
 does not start. The exit code is 1 if something fails, and 0 if there are only warnings. `--json` prints the
-same as JSON. [`knx status`](monitoring.md) only looks at the running server.
+same as JSON. [`kbk status`](monitoring.md) only looks at the running server.
 
 To ask somebody else for help, collect everything that explains a problem in one file:
 
 ```sh
-knx debug
+kbk debug
 ```
 
 The archive has logs, API objects, the configuration, and facts about the machine. Secrets, ConfigMaps, and
@@ -38,8 +38,8 @@ snapshot are lost:
 - Containers of Pods that the snapshot does not know are removed.
 - Files of newer PersistentVolumes stay in `storage`, but no claim leads to them.
 
-The log and `knx status` say which snapshot was used. The damaged files stay as
-`konex.db.replaced-NUMBER`, for the last three times.
+The log and `kbk status` say which snapshot was used. The damaged files stay as
+`kubelik.db.replaced-NUMBER`, for the last three times.
 
 ## Audit log
 
@@ -56,7 +56,7 @@ jq -r 'select(.objectRef.resource == "secrets") | [.stageTimestamp, .user.userna
 
 As in every Kubernetes, **whoever can create Pods can control the node**, unless you limit what Pods can do. A Pod can
 use files of the host, be privileged, or use the network of the host, where NetworkPolicies have no effect. The role
-`edit` is enough for this. With a rootless installation, such a Pod gets no further than the user who runs Konex.
+`edit` is enough for this. With a rootless installation, such a Pod gets no further than the user who runs kubelik.
 
 If others create Pods, limit the namespace that they use:
 
@@ -71,7 +71,7 @@ The level `baseline` refuses all of these, and `restricted` also refuses Pods th
 
 Secrets are encrypted in the database and in snapshots. The keys are in `pki/secrets.key` in the data directory.
 Without this file, nobody can read the Secrets, and the server does not start. [Backups](#backup-and-restore)
-contain it. If somebody could have copied the keys, stop the server and run `knx cert rotate --all`. This
+contain it. If somebody could have copied the keys, stop the server and run `kbk cert rotate --all`. This
 replaces all keys and certificates, so that earlier kubeconfigs stop working.
 
 ## Backup and restore
@@ -79,8 +79,8 @@ replaces all keys and certificates, so that earlier kubeconfigs stop working.
 Snapshots are on the same disk. For another place, save the state of the cluster in one file:
 
 ```sh
-knx backup /mnt/other-disk          # a new file in this directory
-ssh server knx backup - >konex.tar  # or through the network
+kbk backup /mnt/other-disk          # a new file in this directory
+ssh server kbk backup - >kubelik.tar  # or through the network
 ```
 
 The server can run meanwhile. The file contains all API objects, **including Secrets, and the private keys** of
@@ -90,13 +90,13 @@ images, or [files of volumes](storage.md#backup).
 To return to a backup, on the same or on another machine:
 
 ```sh
-systemctl --user stop konex
-knx restore konex.tar
-systemctl --user start konex
+systemctl --user stop kubelik
+kbk restore kubelik.tar
+systemctl --user start kubelik
 ```
 
 This needs free space for two copies of the database. The previous state stays in the data directory, and
-`knx restore` prints where. A file from `snapshots` works
+`kbk restore` prints where. A file from `snapshots` works
 as well, and leaves certificates and keys as they are. It needs the keys of the cluster that made it.
 
 On another machine, the node keeps its earlier name, because Pods and volumes belong to it. Copy the files of
@@ -106,8 +106,8 @@ directory must be the same as well, because PersistentVolumes contain it.
 ## Upgrades
 
 ```sh
-knx upgrade knx-0.2.0-linux-amd64.tar.gz    # this archive
-knx upgrade                                 # the latest version from updates.source
+kbk upgrade kbk-0.2.0-linux-amd64.tar.gz    # this archive
+kbk upgrade                                 # the latest version from updates.source
 ```
 
 The files `SHA256SUMS` and `SHA256SUMS.minisig` of the release must be next to the archive. The signature must
@@ -115,32 +115,32 @@ come from the key in the program, or from `updates.publicKey`. With `--allow-uns
 missing, and for an archive also the checksums. A wrong checksum is always an error, and so is a wrong signature
 if there is a key.
 
-Konex checks that the new version can follow the present one, saves all API objects, replaces the program, and
+kubelik checks that the new version can follow the present one, saves all API objects, replaces the program, and
 restarts the service. Containers continue. The new version then has ten minutes until everything works that
 worked before. `--health-timeout SECONDS` changes this, for example if it has to download images slowly. If it
-does not succeed, or ends three times, the previous version returns by itself, also if `knx upgrade` was
+does not succeed, or ends three times, the previous version returns by itself, also if `kbk upgrade` was
 interrupted or the machine restarted.
 
-`knx status` shows a running trial and why the last one failed. An automatic upgrade that ends before the trial, for
-example because of a wrong signature, only appears in `journalctl -u konex-upgrade`. Upgrades cannot skip a minor version of
+`kbk status` shows a running trial and why the last one failed. An automatic upgrade that ends before the trial, for
+example because of a wrong signature, only appears in `journalctl -u kubelik-upgrade`. Upgrades cannot skip a minor version of
 Kubernetes. If the server does not run as the service, the new version starts with the next
-`knx server`, and only `knx rollback` returns to the previous one.
+`kbk server`, and only `kbk rollback` returns to the previous one.
 
 ### Return to the previous version
 
 ```sh
-knx rollback
+kbk rollback
 ```
 
 This works until the next upgrade. Changes of API objects since the upgrade stay. If the previous version cannot
 read the new datastore, the command says so, and only continues with `--discard-changes`, which returns to the
 state before the upgrade. If the new program does not even start, use the previous one, which has the name
-`knx.previous` in the same directory: `knx.previous rollback`.
+`kbk.previous` in the same directory: `kbk.previous rollback`.
 
 ### Look for new versions
 
 With the setting `updates.source`, the server looks for new versions of `updates.channel` once a day, and
-`knx status` shows them. With `updates.automatic`, it also installs them, but not again after a failure. This
+`kbk status` shows them. With `updates.automatic`, it also installs them, but not again after a failure. This
 needs systemd and a public key.
 
 | Channel | Content |
@@ -160,8 +160,8 @@ server renews them a month before they expire, while everything continues to run
 use the original.
 
 ```sh
-knx cert rotate          # new certificates now
-knx cert rotate --all    # also a new authority and new keys for tokens and Secrets
+kbk cert rotate          # new certificates now
+kbk cert rotate --all    # also a new authority and new keys for tokens and Secrets
 ```
 
 Use `--all` if somebody else could have copied a key, a kubeconfig, or a backup, or before the authority
@@ -170,7 +170,7 @@ new tokens when the server starts. Restart those that read the certificate of th
 
 ## Full disks and memory
 
-Every ten seconds, Konex checks the disk with the data directory and the memory of the machine:
+Every ten seconds, kubelik checks the disk with the data directory and the memory of the machine:
 
 | Free space on the disk is below | What happens |
 | --- | --- |

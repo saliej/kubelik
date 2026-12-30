@@ -1,4 +1,4 @@
-//! `knx doctor`: looks for problems of the machine and the server, and says how to solve them.
+//! `kbk doctor`: looks for problems of the machine and the server, and says how to solve them.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -290,7 +290,7 @@ fn check_rootless() -> Finding {
     if read(restriction) == "1" && read("/proc/self/attr/current") == "unconfined" {
         return warning(
             "AppArmor blocks user namespaces for programs without a profile, so that Pods do not \
-             start; docs/installation.md contains a profile for knx",
+             start; docs/installation.md contains a profile for kbk",
         );
     }
     Ok("user namespaces are available".to_owned())
@@ -324,7 +324,7 @@ fn check_permissions(data_dir: &Path) -> Finding {
     let private = entries
         .into_iter()
         .filter(|path| path.extension().is_some_and(|extension| extension == "key"))
-        .chain(["admin.kubeconfig", "konex.db"].map(|name| data_dir.join(name)));
+        .chain(["admin.kubeconfig", "kubelik.db"].map(|name| data_dir.join(name)));
     let mut count = 0;
     for path in private {
         match fs::metadata(&path) {
@@ -349,7 +349,7 @@ fn check_certificates(data_dir: &Path, now: OffsetDateTime) -> Finding {
     let left = (expiry.authority - now).whole_days();
     if left < 60 {
         return failed(format!(
-            "the certificate authority expires on {}; stop the server and run knx cert rotate --all",
+            "the certificate authority expires on {}; stop the server and run kbk cert rotate --all",
             expiry.authority.date()
         ));
     }

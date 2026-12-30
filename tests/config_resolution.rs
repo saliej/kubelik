@@ -2,7 +2,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
-use konex::config::{
+use kubelik::config::{
     ApiConfig, ConfigError, ConfigOverrides, DatastoreConfig, EnvMap, LogFormat, LogLevel, Mode,
     Profile, ResolvedConfig, Source, resolve_config,
 };
@@ -62,19 +62,19 @@ fn profiles_supply_mode_log_level_and_data_dir_defaults() {
             Profile::Dev,
             Mode::Rootless,
             LogLevel::Debug,
-            xdg_data.join("konex"),
+            xdg_data.join("kubelik"),
         ),
         (
             Profile::Home,
             Mode::Rootless,
             LogLevel::Info,
-            xdg_data.join("konex"),
+            xdg_data.join("kubelik"),
         ),
         (
             Profile::Edge,
             Mode::Rootful,
             LogLevel::Info,
-            PathBuf::from("/var/lib/konex"),
+            PathBuf::from("/var/lib/kubelik"),
         ),
     ];
 
@@ -196,19 +196,25 @@ fn data_dir_derivation_follows_mode_and_xdg_rules() {
         ("XDG_DATA_HOME", path_str(&xdg_data)),
     ]);
     let resolved = resolve_config(&ConfigOverrides::default(), &with_xdg).expect("resolve");
-    assert_eq!(resolved.effective.data_dir, xdg_data.join("konex"));
+    assert_eq!(resolved.effective.data_dir, xdg_data.join("kubelik"));
     assert_eq!(resolved.sources["dataDir"], Source::Derived);
 
     let home_only = env(&[("HOME", path_str(&home))]);
     let resolved = resolve_config(&ConfigOverrides::default(), &home_only).expect("resolve");
-    assert_eq!(resolved.effective.data_dir, home.join(".local/share/konex"));
+    assert_eq!(
+        resolved.effective.data_dir,
+        home.join(".local/share/kubelik")
+    );
 
     let rootful = ConfigOverrides {
         mode: Some(Mode::Rootful),
         ..ConfigOverrides::default()
     };
     let resolved = resolve_config(&rootful, &with_xdg).expect("resolve");
-    assert_eq!(resolved.effective.data_dir, PathBuf::from("/var/lib/konex"));
+    assert_eq!(
+        resolved.effective.data_dir,
+        PathBuf::from("/var/lib/kubelik")
+    );
     assert_eq!(resolved.sources["dataDir"], Source::Derived);
 
     let error = resolve_config(&ConfigOverrides::default(), &EnvMap::new())
@@ -262,8 +268,8 @@ fn config_file_selection_prefers_flag_then_env_then_xdg_then_home() {
     let home = dir.path().join("home");
     let xdg_config = dir.path().join("xdg-config");
     let xdg_data = dir.path().join("xdg-data");
-    let home_file = home.join(".config/konex/config.json");
-    let xdg_file = xdg_config.join("konex/config.json");
+    let home_file = home.join(".config/kubelik/config.json");
+    let xdg_file = xdg_config.join("kubelik/config.json");
     write_file(&home_file, r#"{"api": {"port": 7004}}"#);
     write_file(&xdg_file, r#"{"api": {"port": 7003}}"#);
     let flag_file = write_config(&dir, "flag.json", r#"{"api": {"port": 7001}}"#);
@@ -275,7 +281,7 @@ fn config_file_selection_prefers_flag_then_env_then_xdg_then_home() {
         ("XDG_DATA_HOME", path_str(&xdg_data)),
     ]);
     let mut with_env_config = base.clone();
-    with_env_config.insert("KNX_CONFIG".to_owned(), path_str(&env_file).to_owned());
+    with_env_config.insert("KBK_CONFIG".to_owned(), path_str(&env_file).to_owned());
 
     let flag_overrides = ConfigOverrides {
         config_path: Some(flag_file.clone()),
@@ -321,10 +327,10 @@ fn config_discovery_errors_and_xdg_config_is_authoritative() {
     let xdg_config = dir.path().join("xdg-config");
     let xdg_data = dir.path().join("xdg-data");
     write_file(
-        &home.join(".config/konex/config.json"),
+        &home.join(".config/kubelik/config.json"),
         r#"{"api": {"port": 7004}}"#,
     );
-    fs::create_dir_all(xdg_config.join("konex")).expect("create empty xdg config dir");
+    fs::create_dir_all(xdg_config.join("kubelik")).expect("create empty xdg config dir");
 
     let base = env(&[
         ("HOME", path_str(&home)),
@@ -350,11 +356,11 @@ fn config_discovery_errors_and_xdg_config_is_authoritative() {
     }
 
     let mut empty_config_var = base.clone();
-    empty_config_var.insert("KNX_CONFIG".to_owned(), String::new());
+    empty_config_var.insert("KBK_CONFIG".to_owned(), String::new());
     let error = resolve_config(&ConfigOverrides::default(), &empty_config_var)
-        .expect_err("empty KNX_CONFIG must be rejected");
+        .expect_err("empty KBK_CONFIG must be rejected");
     match error {
-        ConfigError::Env { key, .. } => assert_eq!(key, "KNX_CONFIG"),
+        ConfigError::Env { key, .. } => assert_eq!(key, "KBK_CONFIG"),
         other => panic!("unexpected error: {other}"),
     }
 
@@ -372,11 +378,11 @@ fn config_discovery_errors_and_xdg_config_is_authoritative() {
     let missing_env_path = dir.path().join("also-missing.json");
     let mut missing_env = base.clone();
     missing_env.insert(
-        "KNX_CONFIG".to_owned(),
+        "KBK_CONFIG".to_owned(),
         path_str(&missing_env_path).to_owned(),
     );
     let error = resolve_config(&ConfigOverrides::default(), &missing_env)
-        .expect_err("missing KNX_CONFIG must fail");
+        .expect_err("missing KBK_CONFIG must fail");
     match error {
         ConfigError::Read { path, .. } => assert_eq!(path, missing_env_path),
         other => panic!("unexpected error: {other}"),
@@ -464,7 +470,10 @@ fn config_file_accepts_empty_and_partial_documents() {
         let resolved =
             resolve_with_file(&file, &environment).expect("partial config should be valid");
         assert_eq!(resolved.effective.api.port, 6443);
-        assert_eq!(resolved.effective.data_dir, home.join(".local/share/konex"));
+        assert_eq!(
+            resolved.effective.data_dir,
+            home.join(".local/share/kubelik")
+        );
         assert_eq!(resolved.sources["schemaVersion"], Source::Builtin);
     }
 }
@@ -569,13 +578,13 @@ fn invalid_environment_values_are_rejected() {
     fs::create_dir_all(&home).expect("create home");
     let base = env(&[("HOME", path_str(&home))]);
     let cases = [
-        ("KNX_PROFILE", "workstation"),
-        ("KNX_MODE", "sideways"),
-        ("KNX_LOG_LEVEL", "verbose"),
-        ("KNX_API_BIND", "not-an-ip"),
-        ("KNX_API_PORT", "not-a-port"),
-        ("KNX_SNAPSHOT_INTERVAL_MINUTES", "-1"),
-        ("KNX_SNAPSHOT_RETENTION", "-1"),
+        ("KBK_PROFILE", "workstation"),
+        ("KBK_MODE", "sideways"),
+        ("KBK_LOG_LEVEL", "verbose"),
+        ("KBK_API_BIND", "not-an-ip"),
+        ("KBK_API_PORT", "not-a-port"),
+        ("KBK_SNAPSHOT_INTERVAL_MINUTES", "-1"),
+        ("KBK_SNAPSHOT_RETENTION", "-1"),
     ];
 
     for (key, value) in cases {
@@ -596,7 +605,7 @@ fn invalid_environment_values_are_rejected() {
                 );
                 assert_eq!(
                     message.contains("expected one of: "),
-                    ["KNX_PROFILE", "KNX_MODE", "KNX_LOG_LEVEL"].contains(&key),
+                    ["KBK_PROFILE", "KBK_MODE", "KBK_LOG_LEVEL"].contains(&key),
                     "message for {key}: {message}"
                 );
             }
@@ -605,7 +614,7 @@ fn invalid_environment_values_are_rejected() {
     }
 
     let mut overridden = base.clone();
-    overridden.insert("KNX_API_PORT".to_owned(), "not-a-port".to_owned());
+    overridden.insert("KBK_API_PORT".to_owned(), "not-a-port".to_owned());
     let overrides = ConfigOverrides {
         api_port: Some(7000),
         ..ConfigOverrides::default()
@@ -615,7 +624,7 @@ fn invalid_environment_values_are_rejected() {
     assert!(matches!(
         error,
         ConfigError::Env {
-            key: "KNX_API_PORT",
+            key: "KBK_API_PORT",
             ..
         }
     ));
@@ -707,13 +716,13 @@ fn discovery_treats_a_non_directory_home_as_having_no_config() {
 #[test]
 fn empty_data_dir_variable_is_rejected_unless_overridden() {
     let dir = tempdir();
-    let environment = env(&[("KNX_DATA_DIR", "")]);
+    let environment = env(&[("KBK_DATA_DIR", "")]);
     let error = resolve_config(&ConfigOverrides::default(), &environment)
-        .expect_err("empty KNX_DATA_DIR must be rejected");
+        .expect_err("empty KBK_DATA_DIR must be rejected");
     assert!(matches!(
         error,
         ConfigError::Env {
-            key: "KNX_DATA_DIR",
+            key: "KBK_DATA_DIR",
             ..
         }
     ));
@@ -730,7 +739,7 @@ fn empty_data_dir_variable_is_rejected_unless_overridden() {
 fn discovery_reports_a_dangling_config_directory_symlink() {
     let dir = tempdir();
     let target = dir.path().join("dotfiles");
-    let link = dir.path().join("konex");
+    let link = dir.path().join("kubelik");
     std::os::unix::fs::symlink(&target, &link).expect("create symlink");
     let environment = env(&[
         ("XDG_CONFIG_HOME", path_str(dir.path())),
@@ -778,11 +787,11 @@ fn updates_need_a_safe_source() {
     let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
     for (updates, problem) in [
         (
-            r#"{"source": "https://example.org/konex"}"#.to_owned(),
+            r#"{"source": "https://example.org/kubelik"}"#.to_owned(),
             None,
         ),
         (
-            r#"{"source": "/srv/konex", "automatic": true}"#.to_owned(),
+            r#"{"source": "/srv/kubelik", "automatic": true}"#.to_owned(),
             None,
         ),
         (
@@ -793,7 +802,10 @@ fn updates_need_a_safe_source() {
             r#"{"source": "http://example.org"}"#.to_owned(),
             Some("updates.source"),
         ),
-        (r#"{"source": "konex"}"#.to_owned(), Some("updates.source")),
+        (
+            r#"{"source": "kubelik"}"#.to_owned(),
+            Some("updates.source"),
+        ),
         (
             r#"{"source": "https://"}"#.to_owned(),
             Some("updates.source"),
@@ -837,8 +849,8 @@ fn update_settings_follow_the_precedence() {
     );
     let environment = env(&[
         ("HOME", path_str(dir.path())),
-        ("KNX_UPDATE_SOURCE", "/environment"),
-        ("KNX_UPDATE_AUTOMATIC", "true"),
+        ("KBK_UPDATE_SOURCE", "/environment"),
+        ("KBK_UPDATE_AUTOMATIC", "true"),
     ]);
     let config = resolve_with_file(&file, &environment).expect("resolve");
     let updates = &config.effective.updates;

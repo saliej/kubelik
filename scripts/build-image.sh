@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Put the programs of release archives into container images: dist/knx-VERSION-image-linux-ARCH.tar.
+# Put the programs of release archives into container images: dist/kbk-VERSION-image-linux-ARCH.tar.
 #
 # Usage: scripts/build-image.sh [amd64] [arm64]    (default: both)
 #
@@ -10,9 +10,9 @@ set -euo pipefail
 umask 022
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-dist=$(realpath "${KONEX_DIST:-$PWD/dist}")
+dist=$(realpath "${KUBELIK_DIST:-$PWD/dist}")
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-version=${KONEX_VERSION:-$version}
+version=${KUBELIK_VERSION:-$version}
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
 created=$(date --utc --date "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
 
@@ -33,7 +33,7 @@ if [ ! -f "target/tools/$authorities" ]; then
 fi
 echo "$authorities_sha256  target/tools/$authorities" | sha256sum --check --quiet
 
-stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-image.XXXXXX")
+stage=$(mktemp -d "${TMPDIR:-/tmp}/kubelik-image.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 # pack DIRECTORY FILE: write a tar archive that only depends on the contents.
@@ -53,7 +53,7 @@ add() {
 size_of() { stat -c %s "$layout/blobs/sha256/$1"; }
 
 for arch in "$@"; do
-    name=knx-$version-linux-$arch
+    name=kbk-$version-linux-$arch
     archive=$dist/$name.tar.gz
     if [ ! -f "$archive" ]; then
         echo "error: $archive not found; run scripts/build-release.sh $arch first" >&2
@@ -63,13 +63,13 @@ for arch in "$@"; do
     layout=$stage/$arch-layout
     mkdir -p "$layout/blobs/sha256"
     install -d -m 0755 "$root" "$root"/{etc,etc/ssl,etc/ssl/certs,usr,usr/local,usr/local/bin,run,var,var/lib}
-    install -d -m 0700 "$root/var/lib/konex"
+    install -d -m 0700 "$root/var/lib/kubelik"
     install -d -m 1777 "$root/tmp"
-    tar --extract --gzip --file "$archive" --directory "$stage" "$name/knx" "$name/LICENSE" \
+    tar --extract --gzip --file "$archive" --directory "$stage" "$name/kbk" "$name/LICENSE" \
         "$name/licenses"
-    install -m 0755 "$stage/$name/knx" "$root/usr/local/bin/knx"
+    install -m 0755 "$stage/$name/kbk" "$root/usr/local/bin/kbk"
     cp -R "$stage/$name/licenses" "$root/licenses"
-    cp "$stage/$name/LICENSE" "$root/licenses/konex-LICENSE"
+    cp "$stage/$name/LICENSE" "$root/licenses/kubelik-LICENSE"
     install -m 0644 "target/tools/$authorities" "$root/etc/ssl/certs/ca-certificates.crt"
 
     pack "$root" "$stage/layer.tar"
@@ -78,10 +78,10 @@ for arch in "$@"; do
     layer=$(add "$stage/layer.tar")
     cat >"$stage/config.json" <<CONFIG
 {"architecture":"$arch","os":"linux","created":"$created","config":{
-"Env":["PATH=/usr/local/bin:/usr/bin:/bin","KNX_MODE=rootful","KNX_API_BIND=0.0.0.0"],
-"Entrypoint":["/usr/local/bin/knx"],"Cmd":["server"],"Volumes":{"/var/lib/konex":{}},
+"Env":["PATH=/usr/local/bin:/usr/bin:/bin","KBK_MODE=rootful","KBK_API_BIND=0.0.0.0"],
+"Entrypoint":["/usr/local/bin/kbk"],"Cmd":["server"],"Volumes":{"/var/lib/kubelik":{}},
 "ExposedPorts":{"6443/tcp":{}},"StopSignal":"SIGTERM",
-"Labels":{"org.opencontainers.image.title":"konex","org.opencontainers.image.version":"$version"}},
+"Labels":{"org.opencontainers.image.title":"kubelik","org.opencontainers.image.version":"$version"}},
 "rootfs":{"type":"layers","diff_ids":["sha256:$layer_content"]},
 "history":[{"created":"$created","created_by":"scripts/build-image.sh"}]}
 CONFIG
@@ -97,12 +97,12 @@ MANIFEST
 {"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{
 "mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:$manifest","size":$(size_of "$manifest"),
 "platform":{"architecture":"$arch","os":"linux"},
-"annotations":{"io.containerd.image.name":"docker.io/library/konex:$version","org.opencontainers.image.ref.name":"$version"}}]}
+"annotations":{"io.containerd.image.name":"docker.io/library/kubelik:$version","org.opencontainers.image.ref.name":"$version"}}]}
 INDEX
     # Older versions of Docker only read this one.
     cat >"$layout/manifest.json" <<LEGACY
-[{"Config":"blobs/sha256/$config","RepoTags":["konex:$version"],"Layers":["blobs/sha256/$layer"]}]
+[{"Config":"blobs/sha256/$config","RepoTags":["kubelik:$version"],"Layers":["blobs/sha256/$layer"]}]
 LEGACY
     chmod -R u=rwX,go=rX "$layout"
-    pack "$layout" "$dist/knx-$version-image-linux-$arch.tar"
+    pack "$layout" "$dist/kbk-$version-image-linux-$arch.tar"
 done

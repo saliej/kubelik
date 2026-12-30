@@ -17,7 +17,7 @@ pub(crate) const CLAIM_FINALIZER: &str = "kubernetes.io/pvc-protection";
 pub(crate) const VOLUME_FINALIZER: &str = "kubernetes.io/pv-protection";
 
 /// How much the files of a claim take. Set by the agent.
-pub(crate) const USED_ANNOTATION: &str = "konex.dev/used";
+pub(crate) const USED_ANNOTATION: &str = "kubelik.dev/used";
 
 const ACCESS_MODES: [&str; 4] = [
     "ReadOnlyMany",

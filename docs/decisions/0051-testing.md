@@ -5,7 +5,7 @@
 
 ## Context
 
-Konex implements an API with a specification that is mostly the behavior of another program. It also changes the
+kubelik implements an API with a specification that is mostly the behavior of another program. It also changes the
 network, control groups, and mounts of a machine, and must not lose data. No single kind of test covers this.
 
 ## Decision
@@ -20,7 +20,7 @@ network, control groups, and mounts of a machine, and must not lose data. No sin
 | Conformance tests of Kubernetes | Differences from upstream | Before a release |
 
 **Fuzz tests without a tool.** `src/fuzz.rs` makes random inputs from a seed, and damages valid ones. This runs with
-`cargo test` and the pinned compiler. On a failure, it prints the seed. `KONEX_FUZZ_SEED` repeats this case, and `KONEX_FUZZ_ROUNDS`
+`cargo test` and the pinned compiler. On a failure, it prints the seed. `KUBELIK_FUZZ_SEED` repeats this case, and `KUBELIK_FUZZ_ROUNDS`
 multiplies the number of cases. The tests check what must hold for any input:
 
 - Nothing panics, also not because of an overflow, which tests check.
@@ -42,7 +42,7 @@ budget is not kept. It uses nothing but Python, so that it can also run elsewher
 While 100 Pods start at once, both CPUs are overloaded. No budget applies to this, so it is only reported. A higher
 priority for the server would halve the slowest reads there (measured with `renice -n -10`), but then the Pods need a
 quarter longer to start, and every program that the server starts would have to give the priority back. The allocator
-mimalloc makes the server faster as well, but nearly triples its memory after such a load. Konex uses neither.
+mimalloc makes the server faster as well, but nearly triples its memory after such a load. kubelik uses neither.
 
 ## Alternatives considered
 

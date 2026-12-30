@@ -5,13 +5,13 @@
 
 ## Context
 
-Helm 4 applies charts on the side of the server unless the user turns this off. Until now, Konex refused
+Helm 4 applies charts on the side of the server unless the user turns this off. Until now, kubelik refused
 such patches (ADR 0004), so that the current version of Helm failed with its default settings. Operators
 also use them more and more.
 
 ## Decision
 
-- **Konex tracks owners of fields** in `metadata.managedFields` for all writes, including its own
+- **kubelik tracks owners of fields** in `metadata.managedFields` for all writes, including its own
   controllers (`kube-controller-manager`) and the node (`kubelet`). Without this, an apply could silently
   reverse what an autoscaler decided. Events are the exception, because nobody applies them and the owners
   would need more space than the event. The binding of a Pod, and what the server itself writes for

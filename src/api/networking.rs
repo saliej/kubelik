@@ -472,7 +472,7 @@ pub(super) fn prepare_service_network(network: &mut Value) {
 pub(super) fn validate_service_network(network: &Value, causes: &mut Vec<Cause>) {
     let expected = service_network();
     if name(network) != SERVICE_NETWORK || network["spec"] != expected["spec"] {
-        let detail = "Konex does not support other networks for Services";
+        let detail = "kubelik does not support other networks for Services";
         causes.push(Cause::forbidden("spec.cidrs", detail));
     }
 }

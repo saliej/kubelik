@@ -28,5 +28,5 @@ runs on it: its Pods stay in the phase `Pending`.
 
 ## Consequences
 
-- If the machine fails, the cluster fails. Backups (`knx backup`) are the way to another machine.
+- If the machine fails, the cluster fails. Backups (`kbk backup`) are the way to another machine.
 - Users who need several nodes should use another distribution, such as K3s. Their manifests work on both.

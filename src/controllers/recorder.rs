@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn similar_events_are_combined() {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         let object = json!({
             "apiVersion": "v1",

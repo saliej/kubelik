@@ -3,4 +3,4 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-KONEX_VERSION=9.0.0 KONEX_DIST=$PWD/target/vm/next scripts/build-release.sh amd64
+KUBELIK_VERSION=9.0.0 KUBELIK_DIST=$PWD/target/vm/next scripts/build-release.sh amd64

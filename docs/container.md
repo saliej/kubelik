@@ -1,14 +1,14 @@
-# Konex in a container
+# kubelik in a container
 
-A release has container images with `knx`, for Docker or Podman. They are useful to try Konex, or to test in a
+A release has container images with `kbk`, for Docker or Podman. They are useful to try kubelik, or to test in a
 CI job, because removing the container removes everything. For permanent use,
-[install](installation.md) Konex on the machine.
+[install](installation.md) kubelik on the machine.
 
 ```sh
-docker load --input knx-VERSION-image-linux-amd64.tar
-docker run --detach --name konex --privileged --stop-timeout 120 --restart unless-stopped \
-    --publish 127.0.0.1:6443:6443 --volume konex:/var/lib/konex konex:VERSION
-docker cp konex:/var/lib/konex/admin.kubeconfig .
+docker load --input kbk-VERSION-image-linux-amd64.tar
+docker run --detach --name kubelik --privileged --stop-timeout 120 --restart unless-stopped \
+    --publish 127.0.0.1:6443:6443 --volume kubelik:/var/lib/kubelik kubelik:VERSION
+docker cp kubelik:/var/lib/kubelik/admin.kubeconfig .
 kubectl --kubeconfig admin.kubeconfig get nodes
 ```
 
@@ -20,9 +20,9 @@ such rights.
 - For Ingresses, also publish the ports 80 and 443, and for other Services with the type `LoadBalancer` or
   `NodePort` theirs.
 - `docker stop` ends Pods in order, for which 10 seconds, the default of Docker, can be too short.
-- Set the [configuration](configuration.md) with variables, for example `--env KNX_ADDON_INGRESS=false`.
-- Run other commands inside: `docker exec konex knx status`.
-- To update, load the new image, and create the container again with the same volume. `knx upgrade` would
+- Set the [configuration](configuration.md) with variables, for example `--env KBK_ADDON_INGRESS=false`.
+- Run other commands inside: `docker exec kubelik kbk status`.
+- To update, load the new image, and create the container again with the same volume. `kbk upgrade` would
   only change this container. There is no automatic way back, so make a
   [backup](operations.md#backup-and-restore) before.
 

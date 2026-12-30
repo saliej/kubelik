@@ -90,7 +90,7 @@ fn request_labels(kind: &RequestKind) -> [(&'static str, &'static str); 5] {
 #[allow(clippy::cast_precision_loss)]
 fn render(state: &AppState) -> Result<String, ApiError> {
     let mut output = Output::default();
-    let name = "konex_build_info";
+    let name = "kubelik_build_info";
     output.describe(name, "gauge", "The version of the server.");
     let labels = [
         ("version", VERSION),
@@ -98,7 +98,7 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     ];
     output.value(name, &labels, 1.0);
 
-    let name = "konex_component_healthy";
+    let name = "kubelik_component_healthy";
     output.describe(name, "gauge", "Whether a part of the server works.");
     for component in components(state)? {
         if component.state != State::Disabled {
@@ -109,11 +109,11 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     let store = state.registry.store();
     let help = "The size of the database file.";
     let size = store.size()? as f64;
-    output.single("konex_datastore_size_bytes", "gauge", help, size);
+    output.single("kubelik_datastore_size_bytes", "gauge", help, size);
     let help = "The number of changes since the cluster was created.";
     let revision = store.revision() as f64;
-    output.single("konex_datastore_revision", "counter", help, revision);
-    let metric = "konex_certificate_expiration_timestamp_seconds";
+    output.single("kubelik_datastore_revision", "counter", help, revision);
+    let metric = "kubelik_certificate_expiration_timestamp_seconds";
     output.describe(
         metric,
         "gauge",
@@ -134,7 +134,7 @@ fn render(state: &AppState) -> Result<String, ApiError> {
         let help = "When the latest snapshot of the database was made.";
         let time = last.time.unix_timestamp() as f64;
         output.single(
-            "konex_datastore_snapshot_timestamp_seconds",
+            "kubelik_datastore_snapshot_timestamp_seconds",
             "gauge",
             help,
             time,
@@ -142,10 +142,10 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     }
 
     let telemetry = &state.telemetry;
-    let name = "konex_controller_pass_duration_seconds";
+    let name = "kubelik_controller_pass_duration_seconds";
     output.describe(name, "histogram", "How long all controllers need together.");
     output.durations(name, &[], &telemetry.passes());
-    let name = "konex_controller_errors_total";
+    let name = "kubelik_controller_errors_total";
     output.describe(
         name,
         "counter",

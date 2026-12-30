@@ -16,7 +16,7 @@ for copy in first second-with-another-name; do
     echo "Building in $work/$copy"
     (
         cd "$work/$copy"
-        unset CARGO_TARGET_DIR KONEX_DIST KONEX_VERSION SOURCE_DATE_EPOCH MINISIGN_SECRET_KEY
+        unset CARGO_TARGET_DIR KUBELIK_DIST KUBELIK_VERSION SOURCE_DATE_EPOCH MINISIGN_SECRET_KEY
         [ "$copy" = first ] || umask 077
         TMPDIR=$work/tmp-$copy scripts/build-release.sh "$@"
     ) >"$work/$copy.log" 2>&1 || {

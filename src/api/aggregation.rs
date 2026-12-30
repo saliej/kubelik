@@ -264,7 +264,7 @@ mod tests {
         let groups = types.groups();
         assert_eq!(&groups[..3], [GROUP, "apps", "events.k8s.io"]);
         let position = |name: &str| groups.iter().position(|group| *group == name);
-        assert!(position("a.example.org") < position("helm.konex.dev"));
+        assert!(position("a.example.org") < position("helm.kubelik.dev"));
         assert_eq!(groups.last(), Some(&USAGE_GROUP));
         assert_eq!(types.versions("a.example.org"), ["v1beta1", "v2", "v1"]);
         assert_eq!(types.versions(USAGE_GROUP), ["v2", "v1beta1"]);

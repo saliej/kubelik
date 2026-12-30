@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ::aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use konex::pki;
+use kubelik::pki;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -58,7 +58,7 @@ impl Setup {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knx"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kbk"));
         command
             .env_clear()
             .env("HOME", self.dir.path())
@@ -115,12 +115,12 @@ impl Setup {
 }
 
 /// Run another command for the data directory. Returns the exit code, the output, and the errors.
-fn knx(setup: &Setup, arguments: &[&str]) -> (Option<i32>, String, String) {
+fn kbk(setup: &Setup, arguments: &[&str]) -> (Option<i32>, String, String) {
     let Output {
         status,
         stdout,
         stderr,
-    } = Command::new(env!("CARGO_BIN_EXE_knx"))
+    } = Command::new(env!("CARGO_BIN_EXE_kbk"))
         .env_clear()
         .env("HOME", setup.dir.path())
         .current_dir(setup.dir.path())
@@ -128,7 +128,7 @@ fn knx(setup: &Setup, arguments: &[&str]) -> (Option<i32>, String, String) {
         .arg("--data-dir")
         .arg(setup.data_dir())
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     (status.code(), text(stdout), text(stderr))
 }
@@ -297,7 +297,7 @@ fn health_and_version_are_public() {
     assert!(
         version["gitVersion"]
             .as_str()
-            .is_some_and(|version| version.starts_with("v1.37.4+konex"))
+            .is_some_and(|version| version.starts_with("v1.37.4+kubelik"))
     );
 }
 
@@ -434,7 +434,7 @@ fn discovery_lists_the_resources() {
             "node.k8s.io",
             "discovery.k8s.io",
             "flowcontrol.apiserver.k8s.io",
-            "helm.konex.dev",
+            "helm.kubelik.dev",
             "metrics.k8s.io",
         ]
     );
@@ -550,7 +550,7 @@ fn the_data_directory_is_private() {
     let (code, log) = setup.fail(&[]);
     assert_eq!(code, Some(1));
     assert!(log.contains("chmod 700"), "{log}");
-    assert!(!directory.join("konex.db").exists());
+    assert!(!directory.join("kubelik.db").exists());
 
     fs::remove_dir(directory.join("documents")).expect("remove directory");
     let _server = setup.start();
@@ -1208,14 +1208,14 @@ fn controllers_act_on_changes() {
 }
 
 #[test]
-fn reset_deletes_only_the_state_of_konex() {
+fn reset_deletes_only_the_state_of_kubelik() {
     let setup = Setup::new();
     let reset = |arguments: &[&str]| {
         let Output {
             status,
             stdout,
             stderr,
-        } = Command::new(env!("CARGO_BIN_EXE_knx"))
+        } = Command::new(env!("CARGO_BIN_EXE_kbk"))
             .env_clear()
             .env("HOME", setup.dir.path())
             .args(["reset", "--data-dir"])
@@ -1230,7 +1230,10 @@ fn reset_deletes_only_the_state_of_konex() {
     fs::create_dir_all(setup.data_dir().join("pki")).expect("create directory");
     let (code, _, log) = reset(&["--yes"]);
     assert_eq!(code, Some(1));
-    assert!(log.contains("does not contain the state of Konex"), "{log}");
+    assert!(
+        log.contains("does not contain the state of kubelik"),
+        "{log}"
+    );
     assert!(setup.data_dir().join("pki").exists());
     fs::remove_dir_all(setup.data_dir()).expect("remove directory");
     assert_eq!(reset(&["--yes"]).0, Some(0), "there is nothing to delete");
@@ -1378,7 +1381,7 @@ fn tokens_identify_service_accounts() {
     // The client certificate counts if there are both.
     let response = server.send(Some("admin"), "POST", &who, &bearer(&token), "{}");
     let info = response.json()["status"]["userInfo"].clone();
-    assert_eq!(info["username"], "konex-admin");
+    assert_eq!(info["username"], "kubelik-admin");
 
     let review = |token: &str, audiences: Value| {
         let spec = json!({"token": token, "audiences": audiences});
@@ -1717,10 +1720,10 @@ fn the_server_describes_its_state() {
     let setup = Setup::new();
     let server = setup.start();
     let ask = |arguments: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knx"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kbk"));
         command.env_clear().arg("status").args(arguments);
         command.arg("--data-dir").arg(setup.data_dir());
-        command.output().expect("run knx status")
+        command.output().expect("run kbk status")
     };
     // The controllers need a moment for their first pass.
     let start = Instant::now();
@@ -1742,7 +1745,7 @@ fn the_server_describes_its_state() {
     assert!(text.contains("\ndatastore     ok "), "{text}");
 
     // Others must not learn how the cluster is doing.
-    for path in ["/konex/v1/status", "/metrics"] {
+    for path in ["/kubelik/v1/status", "/metrics"] {
         assert_eq!(server.get(None, path).status, 401, "{path}");
     }
     server.get(Some("admin"), PODS);
@@ -1750,7 +1753,7 @@ fn the_server_describes_its_state() {
     let metrics = server.get(Some("admin"), "/metrics").body;
     let pods = "group=\"\",version=\"v1\",resource=\"pods\"";
     for line in [
-        "konex_component_healthy{component=\"controllers\"} 1".to_owned(),
+        "kubelik_component_healthy{component=\"controllers\"} 1".to_owned(),
         format!("apiserver_request_total{{verb=\"LIST\",{pods},subresource=\"\",code=\"200\"}} 1"),
         format!(
             "apiserver_request_total{{verb=\"GET\",{pods},subresource=\"other\",code=\"404\"}} 1"
@@ -1780,7 +1783,7 @@ fn log_messages_can_be_json() {
     let line = log.lines().next().expect("a message");
     let message: Value = serde_json::from_str(line).expect("JSON");
     assert_eq!(message["level"], "INFO");
-    assert_eq!(message["target"], "konex::server");
+    assert_eq!(message["target"], "kubelik::server");
     let text = message["message"].as_str().expect("message");
     assert!(text.starts_with("issued certificates"), "{text}");
 }
@@ -1856,10 +1859,10 @@ fn objects_can_be_applied() {
 #[test]
 fn a_backup_restores_the_whole_cluster() {
     let setup = Setup::new();
-    let (code, _, error) = knx(&setup, &["backup"]);
+    let (code, _, error) = kbk(&setup, &["backup"]);
     assert_eq!(code, Some(1));
     assert!(
-        error.contains("does not contain the state of Konex"),
+        error.contains("does not contain the state of kubelik"),
         "{error}"
     );
 
@@ -1868,17 +1871,17 @@ fn a_backup_restores_the_whole_cluster() {
     let secrets = "/api/v1/namespaces/default/secrets";
     let secret = json!({"metadata": {"name": "s"}, "stringData": {"key": "value"}});
     assert_eq!(server.create(secrets, &secret).status, 201);
-    let (code, output, error) = knx(&setup, &["backup", "saved.tar"]);
+    let (code, output, error) = kbk(&setup, &["backup", "saved.tar"]);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("saved.tar"), "{output}");
     let file = setup.dir.path().join("saved.tar");
     let mode = fs::metadata(&file).expect("metadata").permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "it contains private keys");
-    let (code, _, error) = knx(&setup, &["backup", "saved.tar"]);
+    let (code, _, error) = kbk(&setup, &["backup", "saved.tar"]);
     assert_eq!(code, Some(1));
     assert!(error.contains("already exists"), "{error}");
     assert_eq!(server.create(PODS, &pod("after")).status, 201);
-    let (code, _, error) = knx(&setup, &["restore", "saved.tar"]);
+    let (code, _, error) = kbk(&setup, &["restore", "saved.tar"]);
     assert_eq!(code, Some(1));
     assert!(error.contains("stop it first"), "{error}");
     server.signal("TERM");
@@ -1888,9 +1891,9 @@ fn a_backup_restores_the_whole_cluster() {
     // Another machine has another authority at first.
     fs::remove_dir_all(setup.data_dir()).expect("remove");
     drop(setup.start());
-    let (code, output, error) = knx(&setup, &["restore", "saved.tar"]);
+    let (code, output, error) = kbk(&setup, &["restore", "saved.tar"]);
     assert_eq!(code, Some(0), "{error}");
-    for name in ["pki.replaced-1", "konex.db.replaced-1"] {
+    for name in ["pki.replaced-1", "kubelik.db.replaced-1"] {
         assert!(output.contains(name), "{output}");
         assert!(setup.data_dir().join(name).exists());
     }
@@ -1903,7 +1906,7 @@ fn a_backup_restores_the_whole_cluster() {
     let secret = server.get(Some("admin"), &format!("{secrets}/s"));
     assert_eq!(secret.status, 200, "the backup contains its key");
     drop(server);
-    assert_eq!(knx(&setup, &["reset", "--yes"]).0, Some(0));
+    assert_eq!(kbk(&setup, &["reset", "--yes"]).0, Some(0));
     assert!(!setup.data_dir().exists());
 }
 
@@ -1912,7 +1915,7 @@ fn only_complete_backups_are_restored() {
     let setup = Setup::new();
     let server = setup.start();
     assert_eq!(server.create(PODS, &pod("web")).status, 201);
-    let mut output = knx(&setup, &["backup", "good.tar"]);
+    let mut output = kbk(&setup, &["backup", "good.tar"]);
     assert_eq!(output.0, Some(0));
     drop(server);
     let good = fs::read(setup.dir.path().join("good.tar")).expect("read");
@@ -1927,7 +1930,7 @@ fn only_complete_backups_are_restored() {
         ("empty.tar", b""),
     ] {
         fs::write(setup.dir.path().join(name), contents).expect("write");
-        output = knx(&setup, &["restore", name]);
+        output = kbk(&setup, &["restore", name]);
         assert_eq!(output.0, Some(1), "{name}: {}", output.1);
     }
     assert!(!setup.data_dir().join("pki.replaced-1").exists());
@@ -1948,10 +1951,10 @@ fn a_damaged_datastore_is_replaced_at_the_next_start() {
         pod["metadata"]["annotations"] = json!({"note": "a".repeat(100_000)});
         assert_eq!(server.create(PODS, &pod).status, 201);
     }
-    let database = setup.data_dir().join("konex.db");
+    let database = setup.data_dir().join("kubelik.db");
     server.signal("TERM");
     assert_eq!(server.wait().0, Some(0));
-    let store = konex::datastore::Store::open(&database).expect("open");
+    let store = kubelik::datastore::Store::open(&database).expect("open");
     let directory = setup.data_dir().join("snapshots");
     fs::create_dir_all(&directory).expect("create directory");
     let revision = store.revision();
@@ -1975,7 +1978,7 @@ fn a_damaged_datastore_is_replaced_at_the_next_start() {
     let server = setup.start();
     let path = format!("{PODS}/web-49");
     assert_eq!(server.get(Some("admin"), &path).status, 200);
-    let (_, status, _) = knx(&setup, &["status"]);
+    let (_, status, _) = kbk(&setup, &["status"]);
     assert!(
         status.contains("continued with the snapshot of 2026-01-01T00:00:00Z"),
         "{status}"
@@ -1983,7 +1986,7 @@ fn a_damaged_datastore_is_replaced_at_the_next_start() {
 }
 
 fn log_changes(setup: &Setup) {
-    let config = setup.dir.path().join(".config/konex");
+    let config = setup.dir.path().join(".config/kubelik");
     fs::create_dir_all(&config).expect("create directory");
     let content = r#"{"schemaVersion": 1, "auditLog": "changes"}"#;
     fs::write(config.join("config.json"), content).expect("write");
@@ -2140,7 +2143,7 @@ fn changes_are_in_the_audit_log() {
     let expected = expected.map(|(verb, plural, code)| (verb.to_owned(), plural.to_owned(), code));
     assert_eq!(summary, expected);
     let created = &events[1];
-    assert_eq!(created["user"]["username"], "konex-admin");
+    assert_eq!(created["user"]["username"], "kubelik-admin");
     assert_eq!(created["requestURI"], format!("{pods}?fieldManager=test"));
     assert_eq!(created["objectRef"]["namespace"], "a");
     assert_eq!(created["sourceIPs"], json!(["127.0.0.1"]));
@@ -2176,12 +2179,12 @@ fn certificates_can_be_replaced() {
     let kubeconfig = setup.data_dir().join("admin.kubeconfig");
     let read = || fs::read_to_string(&kubeconfig).expect("read kubeconfig");
     let before = read();
-    let (code, _, error) = knx(&setup, &["cert", "rotate", "--all"]);
+    let (code, _, error) = kbk(&setup, &["cert", "rotate", "--all"]);
     assert_eq!(code, Some(1));
     assert!(error.contains("in use by another process"), "{error}");
 
     // The server continues with new ones, and still accepts the others.
-    assert_eq!(knx(&setup, &["cert", "rotate"]).0, Some(0));
+    assert_eq!(kbk(&setup, &["cert", "rotate"]).0, Some(0));
     let start = Instant::now();
     while read() == before && start.elapsed() < LIMIT {
         std::thread::sleep(Duration::from_millis(50));
@@ -2196,7 +2199,7 @@ fn certificates_can_be_replaced() {
     server.signal("TERM");
     assert_eq!(server.wait().0, Some(0));
     let authority = fs::read(setup.data_dir().join("pki/ca.crt")).expect("read");
-    let (code, output, error) = knx(&setup, &["cert", "rotate", "--all"]);
+    let (code, output, error) = kbk(&setup, &["cert", "rotate", "--all"]);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("pki.replaced-1"), "{output}");
     let server = setup.start();
@@ -2213,7 +2216,7 @@ fn certificates_can_be_replaced() {
 #[test]
 fn problems_can_be_examined() {
     let setup = Setup::new();
-    let (_, output, _) = knx(&setup, &["doctor", "--json"]);
+    let (_, output, _) = kbk(&setup, &["doctor", "--json"]);
     let checks: Value = serde_json::from_str(&output).expect("JSON");
     let find = |checks: &Value, name: &str| {
         let mut checks = checks.as_array().expect("list").iter();
@@ -2230,7 +2233,7 @@ fn problems_can_be_examined() {
     let mut web = pod("web");
     web["spec"]["containers"][0]["env"] = json!([{"name": "PASSWORD", "value": "hunter2"}]);
     assert_eq!(server.create(PODS, &web).status, 201);
-    let (_, output, _) = knx(&setup, &["doctor", "--json"]);
+    let (_, output, _) = kbk(&setup, &["doctor", "--json"]);
     let checks: Value = serde_json::from_str(&output).expect("JSON");
     assert!(find(&checks, "ports").is_none());
     for name in ["certificates", "file permissions"] {
@@ -2240,11 +2243,11 @@ fn problems_can_be_examined() {
     let kubeconfig = setup.data_dir().join("admin.kubeconfig");
     let mode = fs::Permissions::from_mode(0o644);
     fs::set_permissions(kubeconfig, mode).expect("set permissions");
-    let (code, output, _) = knx(&setup, &["doctor"]);
+    let (code, output, _) = kbk(&setup, &["doctor"]);
     assert_eq!(code, Some(1));
     assert!(output.contains("chmod 600"), "{output}");
 
-    let (code, output, error) = knx(&setup, &["debug", "bundle.tar.gz"]);
+    let (code, output, error) = kbk(&setup, &["debug", "bundle.tar.gz"]);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("bundle.tar.gz"), "{output}");
     let listing = Command::new("tar")
@@ -2279,14 +2282,14 @@ fn installed(setup: &Setup, program: &str, arguments: &[&str]) -> (Option<i32>, 
 
 /// Create a release whose program is a script, and return the path of the archive.
 fn release(setup: &Setup, version: &str) -> String {
-    let (_, own, _) = installed(setup, "knx", &["version", "--json"]);
+    let (_, own, _) = installed(setup, "kbk", &["version", "--json"]);
     let mut description: Value = serde_json::from_str(&own).expect("JSON");
     description["version"] = json!(version);
-    let name = format!("knx-{version}");
+    let name = format!("kbk-{version}");
     let directory = setup.dir.path().join(&name);
     fs::create_dir(&directory).expect("create");
     let script = format!("#!/bin/sh\n[ \"$1\" = config ] || echo '{description}'\n");
-    fs::write(directory.join("knx"), script).expect("write");
+    fs::write(directory.join("kbk"), script).expect("write");
     let archive = setup.dir.path().join(format!("{name}.tar.gz"));
     let status = Command::new("tar")
         .arg("-czf")
@@ -2305,52 +2308,52 @@ fn a_broken_version_is_replaced_by_the_previous_one() {
     let setup = Setup::new();
     let bin = setup.dir.path().join("bin");
     fs::create_dir(&bin).expect("create");
-    fs::copy(env!("CARGO_BIN_EXE_knx"), bin.join("knx")).expect("copy");
-    let own = fs::read(bin.join("knx")).expect("read");
+    fs::copy(env!("CARGO_BIN_EXE_kbk"), bin.join("kbk")).expect("copy");
+    let own = fs::read(bin.join("kbk")).expect("read");
     let archive = release(&setup, "9.0.0");
     let upgrade = ["upgrade", "--allow-unsigned", &archive];
-    let (code, _, error) = installed(&setup, "knx", &upgrade);
+    let (code, _, error) = installed(&setup, "kbk", &upgrade);
     assert_eq!(code, Some(1));
     assert!(error.contains("does not contain the state"), "{error}");
     drop(setup.start());
 
-    let (code, _, error) = installed(&setup, "knx", &["upgrade", &archive]);
+    let (code, _, error) = installed(&setup, "kbk", &["upgrade", &archive]);
     assert_eq!(code, Some(1));
     assert!(error.contains("cannot verify"), "{error}");
-    let (code, _, error) = installed(&setup, "knx", &["rollback"]);
+    let (code, _, error) = installed(&setup, "kbk", &["rollback"]);
     assert_eq!(code, Some(1));
     assert!(error.contains("no previous version"), "{error}");
     let old = release(&setup, "0.0.1");
-    let (code, _, error) = installed(&setup, "knx", &["upgrade", "--allow-unsigned", &old]);
+    let (code, _, error) = installed(&setup, "kbk", &["upgrade", "--allow-unsigned", &old]);
     assert_eq!(code, Some(1));
     assert!(error.contains("older"), "{error}");
-    assert!(!bin.join("knx.next").exists() && !bin.join("knx.previous").exists());
+    assert!(!bin.join("kbk.next").exists() && !bin.join("kbk.previous").exists());
 
-    let (code, output, error) = installed(&setup, "knx", &upgrade);
+    let (code, output, error) = installed(&setup, "kbk", &upgrade);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("9.0.0 is installed"), "{output}");
-    assert!(fs::read(bin.join("knx")).expect("read").starts_with(b"#!"));
-    let (code, _, error) = installed(&setup, "knx.previous", &upgrade);
+    assert!(fs::read(bin.join("kbk")).expect("read").starts_with(b"#!"));
+    let (code, _, error) = installed(&setup, "kbk.previous", &upgrade);
     assert_eq!(code, Some(1));
     assert!(error.contains("this is the previous version"), "{error}");
     // The service runs this before each start.
     for _ in 0..3 {
-        let (code, output, error) = installed(&setup, "knx.previous", &["guard"]);
+        let (code, output, error) = installed(&setup, "kbk.previous", &["guard"]);
         assert_eq!((code, output.as_str()), (Some(0), ""), "{error}");
-        assert!(bin.join("knx.previous").exists());
+        assert!(bin.join("kbk.previous").exists());
     }
-    let (code, output, error) = installed(&setup, "knx.previous", &["guard"]);
+    let (code, output, error) = installed(&setup, "kbk.previous", &["guard"]);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("it ended 3 times"), "{output}");
-    assert!(fs::read(bin.join("knx")).expect("read") == own);
-    assert!(!bin.join("knx.previous").exists());
+    assert!(fs::read(bin.join("kbk")).expect("read") == own);
+    assert!(!bin.join("kbk.previous").exists());
 
     // Users can also decide this.
-    assert_eq!(installed(&setup, "knx", &upgrade).0, Some(0));
-    let (code, output, error) = installed(&setup, "knx.previous", &["rollback"]);
+    assert_eq!(installed(&setup, "kbk", &upgrade).0, Some(0));
+    let (code, output, error) = installed(&setup, "kbk.previous", &["rollback"]);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("is back"), "{output}");
-    assert!(fs::read(bin.join("knx")).expect("read") == own);
+    assert!(fs::read(bin.join("kbk")).expect("read") == own);
     drop(setup.start());
 }
 
@@ -2360,7 +2363,7 @@ fn keys_stay_without_a_datastore() {
     let server = setup.start();
     server.signal("TERM");
     server.wait();
-    for name in ["konex.db", "konex.db-wal", "konex.db-shm"] {
+    for name in ["kubelik.db", "kubelik.db-wal", "kubelik.db-shm"] {
         let _ = fs::remove_file(setup.data_dir().join(name));
     }
     let names = || {
@@ -2371,8 +2374,8 @@ fn keys_stay_without_a_datastore() {
         names
     };
     let before = names();
-    let (code, _, error) = knx(&setup, &["cert", "rotate", "--all"]);
+    let (code, _, error) = kbk(&setup, &["cert", "rotate", "--all"]);
     assert_eq!(code, Some(1));
-    assert!(error.contains("konex.db"), "{error}");
+    assert!(error.contains("kubelik.db"), "{error}");
     assert_eq!(names(), before);
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::Resource;
 use super::document::{at, items, name, now_timestamp, object_mut};
 
-/// Konex removes contents itself, so that this one never has to be waited for.
+/// kubelik removes contents itself, so that this one never has to be waited for.
 const OWN_FINALIZER: &str = "kubernetes";
 const NAME_LABEL: &str = "kubernetes.io/metadata.name";
 /// Namespaces that the system needs.

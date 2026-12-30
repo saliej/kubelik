@@ -10,8 +10,8 @@ use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
 use crate::tree;
 
-/// Marks the file systems that Konex mounts for volumes, so that it only unmounts its own.
-const MEMORY: &str = "konex-volume";
+/// Marks the file systems that kubelik mounts for volumes, so that it only unmounts its own.
+const MEMORY: &str = "kubelik-volume";
 /// Contains the mounted parts of volumes in the directory of a Pod.
 pub(crate) const SUB_PATHS: &str = "sub_paths";
 
@@ -88,7 +88,7 @@ pub(crate) fn mount_memory(directory: &Path, size: u64) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Unmount what Konex has mounted for Pods at or below a directory, if that exists.
+/// Unmount what kubelik has mounted for Pods at or below a directory, if that exists.
 pub(crate) fn unmount_own(directory: &Path) -> io::Result<()> {
     let directory = match fs::canonicalize(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

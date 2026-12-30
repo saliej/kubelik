@@ -28,7 +28,7 @@ Upstream caches these objects in the kubelet and updates files with a delay of u
 ## Limitations
 
 - **Secrets of running Pods are not encrypted.** Their files are in `$dataDir/agent/pods/`. In the datastore, they
-  are encrypted (ADR 0045). Only the user that runs Konex can read these directories.
+  are encrypted (ADR 0045). Only the user that runs kubelik can read these directories.
   Upstream keeps the files in memory.
 - `kubectl apply` also stores the values of a Secret in an annotation of the object, as with upstream
   Kubernetes. `kubectl create secret` does not.

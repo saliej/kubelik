@@ -5,7 +5,7 @@
 
 ## Context
 
-Konex runs containers with containerd through CRI (D3 in the implementation plan). A fresh
+kubelik runs containers with containerd through CRI (D3 in the implementation plan). A fresh
 installation must not depend on packages of the host, and versions must fit together.
 
 ## Decision
@@ -23,13 +23,13 @@ installation must not depend on packages of the host, and versions must fit toge
 - **Versions.** containerd 2.4.4, runc 1.6.1, and CNI plugins 1.10.0. `scripts/build-payload.sh` pins
   versions and SHA-256 checksums, which were compared with the checksum files of the releases.
 - **Embedding.** `scripts/build-release.sh` packs the programs into a reproducible archive, and
-  `build.rs` includes it in the binary if `KONEX_PAYLOAD_DIR` is set. Other builds have no runtime.
+  `build.rs` includes it in the binary if `KUBELIK_PAYLOAD_DIR` is set. Other builds have no runtime.
 - **Installation.** The agent unpacks the archive to `$dataDir/runtime/<checksum>/` when it is
   missing, and removes other versions. The directory gets its name only after everything is on disk.
 
 ## Alternatives considered
 
-- **Use containerd of the host.** Its version and configuration are unknown, and changes for Konex
+- **Use containerd of the host.** Its version and configuration are unknown, and changes for kubelik
   could break Docker or other users.
 - **Download at first start.** Fails without a network, and moves trust from build to run time.
 - **Use nft of the host.** Pods would have no outgoing connections on a clean Debian system.
@@ -39,10 +39,10 @@ installation must not depend on packages of the host, and versions must fit toge
 ## Consequences
 
 - The binary grows from 9 MB to about 62 MB, and the unpacked runtime needs 113 MB on disk.
-- Konex has to publish a release when a component has a security problem.
+- kubelik has to publish a release when a component has a security problem.
 - nftables, libnftnl, and slirp4netns are under the GPL, libmnl under the LGPL. They stay separate programs, but
   whoever distributes the binaries has to provide their source. `dist/` therefore contains
-  `knx-VERSION-sources.tar`, which must be published with the archives.
+  `kbk-VERSION-sources.tar`, which must be published with the archives.
 - The upstream binary of slirp4netns also contains parts of Ubuntu packages, such as GLib and glibc,
   under the LGPL. Their source is not in this file yet. This has to be settled before the first
   public release, for example by building slirp4netns like nft.

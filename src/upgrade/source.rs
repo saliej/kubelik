@@ -25,7 +25,7 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 /// Checksums, signatures, and channels are much smaller.
 const MAX_TEXT: u64 = 1024 * 1024;
 /// The key of the maintainers, which `scripts/build-release.sh` adds.
-const PUBLIC_KEY: Option<&str> = option_env!("KONEX_PUBLIC_KEY");
+const PUBLIC_KEY: Option<&str> = option_env!("KUBELIK_PUBLIC_KEY");
 
 /// Where to get a new version.
 #[derive(Debug, Clone)]
@@ -130,9 +130,9 @@ pub(super) fn obtain(
             let directory = url(source, &version.to_string());
             let checksums = read(&directory, CHECKSUMS)?;
             let signature = find(&directory, SIGNATURE)?;
-            let name = format!("knx-{version}-linux-{}.tar.gz", crate::architecture());
+            let name = format!("kbk-{version}-linux-{}.tar.gz", crate::architecture());
             let archive = if source.starts_with("https://") {
-                report(&format!("downloading Konex {version}"));
+                report(&format!("downloading kubelik {version}"));
                 // Checked early, before the download.
                 verify(
                     key.as_ref(),
@@ -282,7 +282,7 @@ fn unpack(path: &Path, expected: Option<&str>, destination: &Path) -> Result<(),
     for entry in archive.entries().map_err(broken)? {
         let mut entry = entry.map_err(broken)?;
         let name = entry.path().map_err(broken)?.into_owned();
-        let is_program = name.file_name().is_some_and(|name| name == "knx")
+        let is_program = name.file_name().is_some_and(|name| name == "kbk")
             && name.components().count() == 2
             && entry.header().entry_type() == EntryType::Regular;
         if !is_program || is_found {
@@ -307,7 +307,7 @@ fn unpack(path: &Path, expected: Option<&str>, destination: &Path) -> Result<(),
     }
     drop(archive);
     if !is_found {
-        return Err(broken(io::Error::other("it does not contain knx")));
+        return Err(broken(io::Error::other("it does not contain kbk")));
     }
     // Somebody could have changed the file in the meantime.
     if input.finish().map_err(io_error(path))? != sum {
@@ -326,18 +326,18 @@ mod tests {
 
     #[test]
     fn checksums_belong_to_names() {
-        let sums = "ab  knx-1.tar.gz\ncd *knx-2.tar.gz\n";
-        assert_eq!(checksum(sums, "knx-1.tar.gz").as_deref(), Some("ab"));
-        assert_eq!(checksum(sums, "knx-2.tar.gz").as_deref(), Some("cd"));
-        assert_eq!(checksum(sums, "knx-3.tar.gz"), None);
+        let sums = "ab  kbk-1.tar.gz\ncd *kbk-2.tar.gz\n";
+        assert_eq!(checksum(sums, "kbk-1.tar.gz").as_deref(), Some("ab"));
+        assert_eq!(checksum(sums, "kbk-2.tar.gz").as_deref(), Some("cd"));
+        assert_eq!(checksum(sums, "kbk-3.tar.gz"), None);
     }
 
     #[test]
     fn the_checksum_covers_the_whole_archive() {
         let directory = tempfile::tempdir().expect("create temp directory");
-        let path = directory.path().join("knx.tar.gz");
+        let path = directory.path().join("kbk.tar.gz");
         let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Default::default()));
-        for (name, content) in [("knx-1/README.md", "text"), ("knx-1/knx", "program")] {
+        for (name, content) in [("kbk-1/README.md", "text"), ("kbk-1/kbk", "program")] {
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
             header.set_mode(0o755);
@@ -350,7 +350,7 @@ mod tests {
             .and_then(GzEncoder::finish)
             .expect("finish");
         fs::write(&path, &bytes).expect("write");
-        let program = directory.path().join("knx");
+        let program = directory.path().join("kbk");
         let digest = aws_lc_rs::digest::digest(&SHA256, &bytes);
         let expected: String = digest
             .as_ref()

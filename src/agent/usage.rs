@@ -15,7 +15,7 @@ use crate::usage::{Counter, Meter, Reading};
 
 /// The same as in the metrics server.
 const INTERVAL: Duration = Duration::from_secs(15);
-/// The unit of times in `/proc/stat`. It is the same on all architectures that Konex supports.
+/// The unit of times in `/proc/stat`. It is the same on all architectures that kubelik supports.
 const TICK: u64 = 10_000_000;
 
 /// Read all counters regularly.

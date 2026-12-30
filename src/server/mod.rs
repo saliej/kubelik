@@ -1,4 +1,4 @@
-//! The `knx server` process.
+//! The `kbk server` process.
 
 mod aggregation;
 mod audit;
@@ -120,7 +120,7 @@ pub enum ServerError {
     Store(#[from] StoreError),
     #[error("cannot prepare the API: {}", .0.message)]
     Api(ApiError),
-    #[error("{0} does not contain the state of Konex")]
+    #[error("{0} does not contain the state of kubelik")]
     NoData(PathBuf),
     #[error("this build has no container runtime, or XDG_RUNTIME_DIR is not set")]
     NoRuntime,
@@ -134,7 +134,7 @@ pub enum ServerError {
     AuthorityChanged,
     #[error("the datastore is damaged; the next start returns to the latest snapshot")]
     Damaged,
-    #[error("the new version does not work: {0}; knx rollback returns to the previous one")]
+    #[error("the new version does not work: {0}; kbk rollback returns to the previous one")]
     Unhealthy(String),
 }
 
@@ -146,7 +146,7 @@ fn protect(data_dir: &Path) -> io::Result<()> {
     }
     // Somebody created it, for example as a volume or a mount point. It can also be a directory with other
     // files that others need.
-    let is_own = data_dir.join("konex.db").exists()
+    let is_own = data_dir.join("kubelik.db").exists()
         || fs::read_dir(data_dir)?.all(|entry| {
             entry.is_ok_and(|entry| {
                 ["images", "lost+found", "storage"]
@@ -182,7 +182,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
     // Opening the store takes a lock, so nothing below runs twice for the same directory.
     let snapshots = Snapshots::new(data_dir.join("snapshots"));
     upgrade::save_state(data_dir);
-    let (store, recovery) = datastore::open(&data_dir.join("konex.db"), &snapshots)?;
+    let (store, recovery) = datastore::open(&data_dir.join("kubelik.db"), &snapshots)?;
     if let Some(recovery) = &recovery {
         report_recovery(recovery);
     }
@@ -341,7 +341,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
 }
 
 /// Delete all containers and the state of the server. Returns files in the data directory that
-/// do not belong to Konex and are therefore still there, and the directory of the volumes if they
+/// do not belong to kubelik and are therefore still there, and the directory of the volumes if they
 /// should stay.
 pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathBuf>, ServerError> {
     init_logging(config.log_level, config.log_format);
@@ -350,9 +350,9 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
     if !data_dir.exists() {
         return Ok(Vec::new());
     }
-    let database = data_dir.join("konex.db");
+    let database = data_dir.join("kubelik.db");
     // Never touch a directory that only happens to have the same names inside.
-    if !database.exists() && !data_dir.join("konex.db.lock").exists() {
+    if !database.exists() && !data_dir.join("kubelik.db.lock").exists() {
         let volumes = data_dir.join(agent::VOLUMES);
         // An earlier reset kept them.
         if volumes.exists() {
@@ -388,7 +388,7 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
         {
             files::remove_tree(&path).map_err(io_error(&path))?;
         } else if name == "upgrade.json.partial"
-            || name.starts_with("konex.db.") && name != "konex.db.lock"
+            || name.starts_with("kubelik.db.") && name != "kubelik.db.lock"
         {
             fs::remove_file(&path).map_err(io_error(&path))?;
         }
@@ -398,10 +398,10 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
         "upgrade.json",
         "upgrade.lock",
         "admin.kubeconfig",
-        "konex.db-shm",
-        "konex.db-wal",
-        "konex.db",
-        "konex.db.lock",
+        "kubelik.db-shm",
+        "kubelik.db-wal",
+        "kubelik.db",
+        "kubelik.db.lock",
     ] {
         let path = data_dir.join(name);
         match fs::remove_file(&path) {
@@ -431,7 +431,7 @@ pub fn residue(config: &EffectiveConfig) -> Result<Vec<String>, ServerError> {
     found.extend(entries.flatten().filter_map(|entry| {
         let name = entry.file_name();
         let name = name.to_str()?;
-        let is_own = name.starts_with("konex.db")
+        let is_own = name.starts_with("kubelik.db")
             || name.starts_with("pki.replaced-")
             || name.starts_with("upgrade")
             || [
@@ -627,7 +627,7 @@ pub fn rotate_certificates(
         pki::remove_issued(&directory)?;
         return Ok(None);
     }
-    let database = data_dir.join("konex.db");
+    let database = data_dir.join("kubelik.db");
     let _lock = datastore::lock(&database)?;
     Ok(Some(datastore::rotate_keys(&database)?))
 }
@@ -943,7 +943,7 @@ fn init_logging(level: LogLevel, format: LogFormat) {
         .with(
             Targets::new()
                 .with_default(level.min(LevelFilter::WARN))
-                .with_target("konex", level),
+                .with_target("kubelik", level),
         )
         .try_init();
 }
@@ -972,7 +972,7 @@ fn node_name(store: &Store) -> Result<String, ServerError> {
     let nodes = store.list(&Selector::new("", NODES.plural, None))?.items;
     let mut own = nodes.iter().map(|node| &node.value).filter(|node| {
         // Tests can create other nodes.
-        text(node, &["status", "nodeInfo", "kubeletVersion"]).contains("+konex-")
+        text(node, &["status", "nodeInfo", "kubeletVersion"]).contains("+kubelik-")
     });
     if !own.clone().any(|node| name_of(node) == name)
         && let Some(node) = own.next()

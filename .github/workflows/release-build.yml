@@ -15,9 +15,9 @@ jobs:
       # Installs the version pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - run: scripts/build-release.sh
-      - run: target/x86_64-unknown-linux-musl/release/knx version
+      - run: target/x86_64-unknown-linux-musl/release/kbk version
       - uses: actions/upload-artifact@v4
         with:
-          name: knx-unsigned
+          name: kbk-unsigned
           path: dist/
           if-no-files-found: error

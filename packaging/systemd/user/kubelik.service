@@ -1,17 +1,17 @@
-# User service. Install as ~/.config/systemd/user/konex.service.
+# User service. Install as ~/.config/systemd/user/kubelik.service.
 [Unit]
-Description=Konex Kubernetes (rootless)
+Description=kubelik Kubernetes (rootless)
 # Stop retrying when the service keeps failing, for example on an invalid configuration.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
 Type=notify
-Environment=KNX_MODE=rootless
+Environment=KBK_MODE=rootless
 # After an upgrade, the previous version returns if the new one does not start.
-ExecStartPre=-/bin/sh -c '[ ! -x "/usr/local/bin/knx.previous" ] || exec "/usr/local/bin/knx.previous" guard'
-ExecStartPre=/usr/local/bin/knx config validate
-ExecStart=/usr/local/bin/knx server
+ExecStartPre=-/bin/sh -c '[ ! -x "/usr/local/bin/kbk.previous" ] || exec "/usr/local/bin/kbk.previous" guard'
+ExecStartPre=/usr/local/bin/kbk config validate
+ExecStart=/usr/local/bin/kbk server
 Restart=on-failure
 RestartSec=5s
 TasksMax=infinity

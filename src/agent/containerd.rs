@@ -119,7 +119,7 @@ impl Runtime {
         fs::create_dir_all(&networks)?;
         let network = network_config(&self.state);
         files::write_atomically(
-            &networks.join("10-konex.conflist"),
+            &networks.join("10-kubelik.conflist"),
             network.as_bytes(),
             0o600,
         )?;
@@ -421,7 +421,7 @@ pub(super) async fn remove_cgroups(cgroups: &[String], systemd: bool) {
 fn network_config(state: &Path) -> String {
     json!({
         "cniVersion": "1.0.0",
-        "name": "konex",
+        "name": "kubelik",
         "plugins": [
             {
                 "type": "ptp",

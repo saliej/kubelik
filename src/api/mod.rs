@@ -277,8 +277,8 @@ impl Registry {
         let registry = Self {
             store,
             locks: Arc::default(),
-            manager: "konex".into(),
-            requester: Requester::internal("konex"),
+            manager: "kubelik".into(),
+            requester: Requester::internal("kubelik"),
             duplicates: Arc::default(),
         };
         let scope = Scope {

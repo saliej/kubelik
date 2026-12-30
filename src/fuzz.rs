@@ -1,7 +1,7 @@
 //! Random input for tests of everything that reads what somebody else wrote.
 //!
-//! The input is the same in each run. `KONEX_FUZZ_ROUNDS` multiplies the number of rounds, and
-//! `KONEX_FUZZ_SEED` starts with another one, for example to repeat the round that failed.
+//! The input is the same in each run. `KUBELIK_FUZZ_ROUNDS` multiplies the number of rounds, and
+//! `KUBELIK_FUZZ_SEED` starts with another one, for example to repeat the round that failed.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
@@ -206,12 +206,12 @@ impl Random {
 /// Run a test many times with other input.
 pub(crate) fn repeat(rounds: u64, test: impl Fn(&mut Random)) {
     let read = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
-    let factor: u64 = read("KONEX_FUZZ_ROUNDS").unwrap_or(1);
-    let first: u64 = read("KONEX_FUZZ_SEED").unwrap_or(0);
+    let factor: u64 = read("KUBELIK_FUZZ_ROUNDS").unwrap_or(1);
+    let first: u64 = read("KUBELIK_FUZZ_SEED").unwrap_or(0);
     for seed in first..first + rounds * factor {
         let result = catch_unwind(AssertUnwindSafe(|| test(&mut Random::new(seed))));
         if let Err(panic) = result {
-            eprintln!("this was the round with KONEX_FUZZ_SEED={seed}");
+            eprintln!("this was the round with KUBELIK_FUZZ_SEED={seed}");
             resume_unwind(panic);
         }
     }
@@ -249,7 +249,7 @@ mod tests {
             let Ok(resolved) = resolve_config(&overrides, &environment) else {
                 return;
             };
-            // What `knx config show` prints has the same meaning.
+            // What `kbk config show` prints has the same meaning.
             let shown = serde_json::to_string(&resolved.effective).expect("JSON");
             fs::write(&path, &shown).expect("write");
             let again = resolve_config(&overrides, &environment).expect("round trip");
@@ -293,7 +293,7 @@ mod tests {
         let whole = fs::read(&copy).expect("read");
         repeat(300, |random| {
             let path = tempfile::tempdir_in(directory.path()).expect("directory");
-            let path = path.path().join("konex.db");
+            let path = path.path().join("kubelik.db");
             if random.one_in(2) {
                 // Only the last writes can be missing after a power failure.
                 let mut log = parts[1].clone();

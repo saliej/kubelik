@@ -451,9 +451,9 @@ fn table(sets: &str, chains: &str, view: &View) -> String {
     };
     // The first lines remove the previous rules in the same transaction.
     format!(
-        "add table ip konex
-delete table ip konex
-table ip konex {{
+        "add table ip kubelik
+delete table ip kubelik
+table ip kubelik {{
 {sets}{chains}    chain services {{
         ip daddr . meta l4proto . th dport vmap @addresses
         ip daddr != {services} fib daddr type local meta l4proto . th dport vmap @ports
@@ -944,7 +944,7 @@ impl Proxy {
                 if is_new_problem && let Some(problem) = messages.get(uid(&service)) {
                     let message = format!("the load balancer has to wait: {problem}");
                     let kind = EventKind::Warning;
-                    record(&registry, &service, "konex", kind, "PortInUse", &message);
+                    record(&registry, &service, "kubelik", kind, "PortInUse", &message);
                 }
                 let Some(first_port) = moved.filter(|_| is_wanted) else {
                     continue;
@@ -958,7 +958,14 @@ impl Proxy {
                         );
                         info!("{}: {message}", name(&service));
                         let kind = EventKind::Normal;
-                        record(&registry, &service, "konex", kind, "PortChanged", &message);
+                        record(
+                            &registry,
+                            &service,
+                            "kubelik",
+                            kind,
+                            "PortChanged",
+                            &message,
+                        );
                     }
                 }
             }
@@ -1082,7 +1089,7 @@ fn check(table: &str) {
 /// Like [`check`], for the parts that the rules for connections consist of.
 #[cfg(test)]
 pub(super) fn check_table(parts: &str) {
-    check(&format!("table ip konex {{\n{parts}}}\n"));
+    check(&format!("table ip kubelik {{\n{parts}}}\n"));
 }
 
 #[cfg(test)]

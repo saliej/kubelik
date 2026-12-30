@@ -11,7 +11,7 @@ answer.
 
 ## Decision
 
-**The registry asks**, and not the HTTP layer, because controllers of Konex create objects without HTTP. Pods
+**The registry asks**, and not the HTTP layer, because controllers of kubelik create objects without HTTP. Pods
 of a Deployment go through webhooks like the ones that users create. The parts of the server appear as the users
 `system:kube-controller-manager` and `system:kubelet`.
 
@@ -45,4 +45,4 @@ its `failurePolicy` decides. Otherwise, one that is gone would delay all control
 
 ## Alternatives considered
 
-- **Asking in the HTTP layer:** the controllers of Konex would bypass all policies.
+- **Asking in the HTTP layer:** the controllers of kubelik would bypass all policies.

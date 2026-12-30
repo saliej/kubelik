@@ -79,7 +79,7 @@ fetch "libslirp-v$libslirp.tar.gz" \
     8e6419aba575d9b35a188ae3c1f2c4ba5140469100823561122bd890e5b94bae \
     "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$libslirp/libslirp-v$libslirp.tar.gz"
 
-stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-payload.XXXXXX")
+stage=$(mktemp -d "${TMPDIR:-/tmp}/kubelik-payload.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 # Build nft again only if its sources or the way to build it change.
@@ -131,7 +131,7 @@ build() {
     fetch "helm-$helm-$arch.tar.gz" "$helm_sha256" \
         "https://get.helm.sh/helm-v$helm-linux-$arch.tar.gz"
 
-    # Only the programs that Konex uses, which keeps the binary small.
+    # Only the programs that kubelik uses, which keeps the binary small.
     tree=$stage/$arch
     mkdir -p "$tree/bin" "$tree/images" "$tree/licenses"
     if [ ! -f "$downloads/pause-$pause-$arch.tar" ]; then

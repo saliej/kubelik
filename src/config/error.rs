@@ -21,7 +21,7 @@ pub enum ConfigError {
     #[error("invalid environment variable {key}: {message}")]
     Env { key: &'static str, message: String },
     #[error(
-        "cannot determine rootless dataDir: set KNX_DATA_DIR, dataDir in the config file, or HOME"
+        "cannot determine rootless dataDir: set KBK_DATA_DIR, dataDir in the config file, or HOME"
     )]
     RootlessDataDir,
     #[error("invalid configuration:\n{}", format_issues(.0))]

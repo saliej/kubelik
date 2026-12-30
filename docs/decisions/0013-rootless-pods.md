@@ -5,7 +5,7 @@
 
 ## Context
 
-Rootless mode is the default of Konex. A regular user can only run containers in a user namespace, and
+Rootless mode is the default of kubelik. A regular user can only run containers in a user namespace, and
 needs help for several user IDs, a network, and control groups. Containers must continue while the
 server restarts, as in rootful mode.
 
@@ -15,9 +15,9 @@ server restarts, as in rootful mode.
   groups, the host name, and shared memory. Root in there is the user on the host, other IDs come
   from `/etc/subuid` and `/etc/subgid`. containerd enters the namespaces when it starts, and
   otherwise works as in rootful mode.
-- **Lifetime.** The holder and the network run in the scope `konex-pods.scope` of the systemd user
+- **Lifetime.** The holder and the network run in the scope `kubelik-pods.scope` of the systemd user
   manager, together with all containers. They are independent of the server, which finds them with
-  `$XDG_RUNTIME_DIR/konex/namespace.json`. If they end, the server creates new ones and starts all
+  `$XDG_RUNTIME_DIR/kubelik/namespace.json`. If they end, the server creates new ones and starts all
   Pods again.
 - **Control groups.** systemd delegates the scope to the user, so that resource limits work.
 - **Network.** slirp4netns connects the namespace to the host without privileges. It uses
@@ -26,16 +26,16 @@ server restarts, as in rootful mode.
 - **Host ports** are forwarded by slirp4netns. Its loopback access to the host is disabled, so that
   Pods cannot reach services that only listen on 127.0.0.1.
 - **Files.** Containers can create files that belong to other IDs. Steps that need access to them run
-  in the namespaces, with hidden subcommands of `knx`.
+  in the namespaces, with hidden subcommands of `kbk`.
 
 ## Requirements
 
 - `newuidmap` and `newgidmap` (package `uidmap` or `shadow`). They need special permissions, so that
-  Konex cannot bring them along.
+  kubelik cannot bring them along.
 - Entries for the user in `/etc/subuid` and `/etc/subgid`, which most distributions create.
 - systemd with a user session, control groups version 2, and Linux 5.11 or later.
 - The kernel must allow unprivileged user namespaces. Ubuntu 24.04 and later restrict them with
-  AppArmor, and need a profile for `knx`.
+  AppArmor, and need a profile for `kbk`.
 
 If something is missing, the API works and `kubectl describe node` shows the reason.
 

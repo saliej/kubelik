@@ -13,7 +13,8 @@ import shutil
 import subprocess
 import sys
 
-KEY_ID = b"konextst"
+# Always 8 bytes.
+KEY_ID = b"kubelikt"
 
 
 def openssl(*arguments):
@@ -36,13 +37,13 @@ def main():
         message.write_bytes(data)
         return openssl("pkeyutl", "-sign", "-inkey", str(key), "-rawin", "-in", str(message))
 
-    name = f"knx-{version}-linux-amd64.tar.gz"
+    name = f"kbk-{version}-linux-amd64.tar.gz"
     shutil.copyfile(archive, release / name)
     digest = hashlib.sha256((release / name).read_bytes()).hexdigest()
     sums = f"{digest}  {name}\n".encode()
     (release / "SHA256SUMS").write_bytes(sums)
     signature = sign(hashlib.blake2b(sums).digest())
-    comment = f"konex {version}".encode()
+    comment = f"kubelik {version}".encode()
     lines = [
         b"untrusted comment: test",
         base64.b64encode(b"ED" + KEY_ID + signature),

@@ -12,14 +12,14 @@ passes these requests from the API server to the kubelet, and from there to cont
 
 - **Sessions.** containerd has a streaming server that speaks the protocols of kubectl, both WebSocket
   and the older SPDY. The API server checks the request, asks containerd for a URL, and connects both
-  sides without looking at the data. Konex implements none of the protocols, except for logs, which
+  sides without looking at the data. kubelik implements none of the protocols, except for logs, which
   clients can also read over a WebSocket.
 - **Proxy.** The `proxy` subresource of Pods and Services passes requests on to a server in a Pod,
   without the credentials of the client. Addresses that only the host should reach are refused, and
   so are endpoints of a Service that do not belong to a Pod. Absolute links in HTML pages are changed
   so that they lead through the proxy again. For this, servers are asked not to compress anything.
 - **Regular users.** The streaming server only listens in the namespace of the containers. A helper
-  process, `knx internal connect`, connects from there. There is one per session.
+  process, `kbk internal connect`, connects from there. There is one per session.
 - **Logs** are read from the files that containerd writes. Unlike upstream, the output includes
   rotated files, and following continues after a rotation.
 - **Rotation.** Files are moved when they reach 10 MiB, and the last five are kept, as in upstream.

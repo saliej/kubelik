@@ -2,11 +2,11 @@
 
 use std::thread;
 
-use konex::api::{
+use kubelik::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, PODS, Page, Part, PatchType,
     Propagation, RESOURCES, Registry, Resource, RowObject, Scope, table,
 };
-use konex::datastore::{ResourceKey, Store};
+use kubelik::datastore::{ResourceKey, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
@@ -53,7 +53,7 @@ fn grace(seconds: i64) -> DeleteOptions {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         Self { registry, dir }
     }
@@ -62,7 +62,7 @@ impl Fixture {
     fn restart(self) -> Self {
         let Self { registry, dir } = self;
         drop(registry);
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         Self { registry, dir }
     }
@@ -711,7 +711,7 @@ fn jobs_and_charts_leave_a_namespace_before_what_they_need() {
     };
     let chart = held(json!({"spec": {"chart": "oci://example.com/web"}}));
     let charts = Scope {
-        resource: Resource::find("helm.konex.dev", "helmcharts").expect("type"),
+        resource: Resource::find("helm.kubelik.dev", "helmcharts").expect("type"),
         namespace: Some("demo".to_owned()),
     };
     let jobs = Scope {
@@ -2321,7 +2321,7 @@ fn profiles_of_containers_are_checked() {
         assert_eq!(fields(&error), [field(key, wrong)]);
     }
     create("one", "seccompProfile", local("a/b.json")).expect("a relative path");
-    create("two", "appArmorProfile", local("konex-web")).expect("a name");
+    create("two", "appArmorProfile", local("kubelik-web")).expect("a name");
 }
 
 #[test]
@@ -2770,7 +2770,7 @@ fn storage_has_tables() {
     );
     let mut claim = fixture.create(&claims, claim("a", "1Gi"));
     claim["spec"]["volumeName"] = "b".into();
-    claim["metadata"]["annotations"]["konex.dev/used"] = "12Mi".into();
+    claim["metadata"]["annotations"]["kubelik.dev/used"] = "12Mi".into();
     claim["status"] = json!({
         "phase": "Bound",
         "accessModes": ["ReadWriteOnce", "ReadOnlyMany"],
@@ -3161,7 +3161,7 @@ fn owners_can_be_removed_but_not_damaged() {
     let mut map = fixture.create(&maps, map);
     let managed = map["metadata"]["managedFields"].clone();
     assert_eq!(
-        owners(&map)["konex Update"],
+        owners(&map)["kubelik Update"],
         json!({"f:data": {".": {}, "f:a": {}}})
     );
     for wrong in [Value::Null, json!("text"), json!([{"manager": "a"}])] {
@@ -3219,7 +3219,7 @@ fn helm_charts_are_checked() {
     let fixture = Fixture::new();
     let scope = scope("helmcharts", Some("default"));
     let chart = json!({
-        "apiVersion": "helm.konex.dev/v1",
+        "apiVersion": "helm.kubelik.dev/v1",
         "kind": "HelmChart",
         "metadata": {"name": "web"},
         "spec": {

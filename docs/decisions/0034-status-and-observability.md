@@ -6,11 +6,11 @@
 ## Context
 
 Users need to know whether the server and its add-ons work, and what they changed. Other programs need the
-same as numbers. Konex is one process, so that the usual ways to look at each component do not exist.
+same as numbers. kubelik is one process, so that the usual ways to look at each component do not exist.
 
 ## Decision
 
-- **`knx status` asks the running server** at `/konex/v1/status`, with the administrator credentials in the
+- **`kbk status` asks the running server** at `/kubelik/v1/status`, with the administrator credentials in the
   data directory. The server knows more than the files show, for example whether the last pass of the
   controllers succeeded.
 - **Parts report their own result.** The controllers and the network tell a shared record whether their last
@@ -29,7 +29,7 @@ same as numbers. Konex is one process, so that the usual ways to look at each co
 
 ## Consequences
 
-- `knx status` does not work if the server does not run, but says so. `knx doctor` (Phase 6) will look at
+- `kbk status` does not work if the server does not run, but says so. `kbk doctor` (Phase 6) will look at
   the machine itself.
 - A disabled add-on is not compared, because its objects are deleted.
 - There are no histograms for watches and sessions, because their duration says nothing about the server.

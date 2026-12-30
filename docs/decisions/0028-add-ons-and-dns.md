@@ -6,16 +6,16 @@
 ## Context
 
 Programs expect that a cluster has a DNS server for Services, and users expect an ingress controller.
-Good implementations of both exist as container images. Konex has to install and update them without
+Good implementations of both exist as container images. kubelik has to install and update them without
 taking them away from users who want something else.
 
 ## Decision
 
 - **Add-ons** are lists of objects in the binary (`src/addons/`). A controller creates what is missing.
-  The objects have the label `app.kubernetes.io/managed-by=konex`, and `konex.dev/addon` with the name
+  The objects have the label `app.kubernetes.io/managed-by=kubelik`, and `kubelik.dev/addon` with the name
   of the add-on.
-- **Changes by users** stay until a version of Konex has another definition of the same object. The
-  annotation `konex.dev/version` identifies the definition. Deleted objects come back.
+- **Changes by users** stay until a version of kubelik has another definition of the same object. The
+  annotation `kubelik.dev/version` identifies the definition. Deleted objects come back.
 - **Settings.** `addons.dns` disables the add-on, which deletes its objects. Objects with the same name
   that somebody else created are never touched. A server without a container runtime leaves add-ons
   alone.
@@ -30,7 +30,7 @@ taking them away from users who want something else.
 
 ## Consequences
 
-- The image of CoreDNS (24 MB) is downloaded when Konex starts for the first time. Without internet
+- The image of CoreDNS (24 MB) is downloaded when kubelik starts for the first time. Without internet
   access, it has to be in the directory `images`, like all other images.
 - In rootful mode, Pods cannot reach a resolver that only listens at a loopback address of the host.
   The upstream servers of systemd-resolved are used directly. With other local resolvers, names

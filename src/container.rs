@@ -1,4 +1,4 @@
-//! What systemd does on other machines: `knx server` as the first process of a container (ADR 0052).
+//! What systemd does on other machines: `kbk server` as the first process of a container (ADR 0052).
 
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -12,7 +12,7 @@ use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Tells the server that nothing continues without it.
-const VARIABLE: &str = "KONEX_CONTAINER";
+const VARIABLE: &str = "KUBELIK_CONTAINER";
 const CGROUPS: &str = "/sys/fs/cgroup";
 
 /// Whether this process has to act for a whole container.

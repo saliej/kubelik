@@ -23,7 +23,7 @@ use crate::api::{
 use crate::controllers::changed_since;
 
 /// Keeps a HelmChart until its release is gone.
-const FINALIZER: &str = "helm.konex.dev/release";
+const FINALIZER: &str = "helm.kubelik.dev/release";
 /// How many programs run at the same time. Each needs up to about 100 MB of memory.
 const LIMIT: usize = 2;
 /// The pause after a failure, which doubles every time.
@@ -31,8 +31,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(10);
 const LAST_RETRY: Duration = Duration::from_secs(600);
 /// Helm applies its time limit to each step, such as a hook. No chart has this many slow ones.
 const MAX_STEPS: u32 = 10;
-/// Marks releases that Konex installed or changed. Only these are repaired without asking.
-const OWN_LABEL: &str = "helm.konex.dev/managed";
+/// Marks releases that kubelik installed or changed. Only these are repaired without asking.
+const OWN_LABEL: &str = "helm.kubelik.dev/managed";
 /// Everything longer is of no use in a condition.
 const MAX_MESSAGE: usize = 1024;
 /// Helm gets no other variables of the server.

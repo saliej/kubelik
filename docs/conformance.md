@@ -39,7 +39,7 @@ All other failures come from features that do not exist:
 - Scheduling: affinity between Pods and topology spread constraints have no effect. Replicas that must not share a
   node still run on the only one.
 - StatefulSets: the update strategy `Recreate`, which is not enabled by default in upstream either.
-- The test of the architecture, and one for the rollback of a DaemonSet, need two nodes, which Konex does not
+- The test of the architecture, and one for the rollback of a DaemonSet, need two nodes, which kubelik does not
   support.
 
 "should support continue listing from the last key if the original version has been compacted away" passes if other

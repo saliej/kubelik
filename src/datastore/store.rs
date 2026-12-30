@@ -20,8 +20,8 @@ use super::snapshot;
 use super::watch::{EventType, Watch};
 use super::{Revision, StoreError};
 
-/// Marks the file as a Konex datastore ("KNEX").
-const APPLICATION_ID: i64 = 0x4b4e_4558;
+/// Marks the file as a kubelik datastore ("KBLK").
+const APPLICATION_ID: i64 = 0x4b42_4c4b;
 /// How many reads can run at the same time.
 const READERS: usize = 4;
 /// How much each of them remembers, in KiB if negative. The system has the file in memory as well.

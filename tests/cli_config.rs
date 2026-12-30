@@ -33,7 +33,7 @@ impl TestEnv {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knx"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kbk"));
         command
             .env_clear()
             .env("HOME", &self.home)
@@ -43,7 +43,7 @@ impl TestEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command().args(args).output().expect("run knx")
+        self.command().args(args).output().expect("run kbk")
     }
 
     fn write_config(&self, name: &str, contents: &str) -> PathBuf {
@@ -53,7 +53,7 @@ impl TestEnv {
     }
 
     fn data_dir_string(&self) -> String {
-        self.xdg_data.join("konex").display().to_string()
+        self.xdg_data.join("kubelik").display().to_string()
     }
 }
 
@@ -87,7 +87,7 @@ fn version_subcommand_reports_package_version() {
     assert_success(&output);
     assert_eq!(
         String::from_utf8(output.stdout).expect("utf8"),
-        format!("knx {}\n", env!("CARGO_PKG_VERSION"))
+        format!("kbk {}\n", env!("CARGO_PKG_VERSION"))
     );
     assert!(output.stderr.is_empty());
 }
@@ -144,7 +144,7 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
         .arg(&config)
         .args(["config", "show", "--sources"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     let json = stdout_json(&output);
 
@@ -225,17 +225,17 @@ fn config_show_honors_flag_env_file_precedence() {
         ])
         .arg("--data-dir")
         .arg(&data_dir)
-        .env("KNX_MODE", "rootful")
-        .env("KNX_LOG_LEVEL", "debug")
-        .env("KNX_API_PORT", "7100")
-        .env("KNX_SNAPSHOT_RETENTION", "7")
-        .env("KNX_ADDON_DNS", "false")
-        .env("KNX_ADDON_INGRESS", "false")
-        .env("KNX_ADDON_LOAD_BALANCER", "false")
-        .env("KNX_ADDON_STORAGE", "false")
+        .env("KBK_MODE", "rootful")
+        .env("KBK_LOG_LEVEL", "debug")
+        .env("KBK_API_PORT", "7100")
+        .env("KBK_SNAPSHOT_RETENTION", "7")
+        .env("KBK_ADDON_DNS", "false")
+        .env("KBK_ADDON_INGRESS", "false")
+        .env("KBK_ADDON_LOAD_BALANCER", "false")
+        .env("KBK_ADDON_STORAGE", "false")
         .args(["config", "show", "--sources"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     let json = stdout_json(&output);
 
@@ -321,7 +321,7 @@ fn config_show_sources_without_config_reports_derived_and_builtin_origins() {
 fn config_show_discovers_xdg_config_and_applies_edge_profile_defaults() {
     let env = TestEnv::new();
     write_file(
-        &env.xdg_config.join("konex/config.json"),
+        &env.xdg_config.join("kubelik/config.json"),
         r#"{"profile": "edge"}"#,
     );
 
@@ -331,14 +331,14 @@ fn config_show_discovers_xdg_config_and_applies_edge_profile_defaults() {
     assert_eq!(json["profile"], "edge");
     assert_eq!(json["mode"], "rootful");
     assert_eq!(json["logLevel"], "info");
-    assert_eq!(json["dataDir"], "/var/lib/konex");
+    assert_eq!(json["dataDir"], "/var/lib/kubelik");
 }
 
 #[test]
 fn explicit_config_flag_overrides_env_path_and_discovered_file() {
     let env = TestEnv::new();
     write_file(
-        &env.xdg_config.join("konex/config.json"),
+        &env.xdg_config.join("kubelik/config.json"),
         r#"{"api": {"port": 7003}}"#,
     );
     let bad_env_path = env.dir.path().join("does-not-exist.json");
@@ -346,12 +346,12 @@ fn explicit_config_flag_overrides_env_path_and_discovered_file() {
 
     let output = env
         .command()
-        .env("KNX_CONFIG", &bad_env_path)
+        .env("KBK_CONFIG", &bad_env_path)
         .arg("--config")
         .arg(&config)
         .args(["config", "show"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     let json = stdout_json(&output);
     assert_eq!(json["api"]["port"], 7001);
@@ -359,20 +359,20 @@ fn explicit_config_flag_overrides_env_path_and_discovered_file() {
 }
 
 #[test]
-fn config_show_loads_config_specified_by_knx_config_env() {
+fn config_show_loads_config_specified_by_kbk_config_env() {
     let env = TestEnv::new();
     write_file(
-        &env.xdg_config.join("konex/config.json"),
+        &env.xdg_config.join("kubelik/config.json"),
         r#"{"api": {"port": 7003}}"#,
     );
     let config = env.write_config("env-config.json", r#"{"profile": "dev"}"#);
 
     let output = env
         .command()
-        .env("KNX_CONFIG", &config)
+        .env("KBK_CONFIG", &config)
         .args(["config", "show"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     let json = stdout_json(&output);
     assert_eq!(json["profile"], "dev");
@@ -384,7 +384,7 @@ fn config_show_loads_config_specified_by_knx_config_env() {
 fn config_show_uses_home_config_and_data_defaults_without_xdg_vars() {
     let env = TestEnv::new();
     write_file(
-        &env.home.join(".config/konex/config.json"),
+        &env.home.join(".config/kubelik/config.json"),
         r#"{"api": {"port": 7555}}"#,
     );
 
@@ -394,13 +394,13 @@ fn config_show_uses_home_config_and_data_defaults_without_xdg_vars() {
         .env_remove("XDG_DATA_HOME")
         .args(["config", "show"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     let json = stdout_json(&output);
     assert_eq!(json["api"]["port"], 7555);
     assert_eq!(
         json["dataDir"],
-        json!(env.home.join(".local/share/konex").display().to_string())
+        json!(env.home.join(".local/share/kubelik").display().to_string())
     );
 }
 
@@ -433,7 +433,7 @@ fn config_validate_accepts_a_valid_configuration() {
         .arg(&config)
         .args(["config", "validate"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     assert_eq!(
         String::from_utf8(output.stdout).expect("utf8"),
@@ -464,7 +464,7 @@ fn config_validate_reports_all_semantic_problems() {
         .arg(&config)
         .args(["config", "validate"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
@@ -503,7 +503,7 @@ fn config_validate_reports_unknown_field_parse_errors_with_the_path() {
         .arg(&config)
         .args(["config", "validate"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
@@ -524,7 +524,7 @@ fn config_validate_reports_unknown_field_parse_errors_with_the_path() {
 fn explicit_config_flag_missing_file_fails_without_falling_back() {
     let env = TestEnv::new();
     write_file(
-        &env.xdg_config.join("konex/config.json"),
+        &env.xdg_config.join("kubelik/config.json"),
         r#"{"api": {"port": 7003}}"#,
     );
     let missing = env.dir.path().join("missing.json");
@@ -535,7 +535,7 @@ fn explicit_config_flag_missing_file_fails_without_falling_back() {
         .arg(&missing)
         .args(["config", "show"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
@@ -555,14 +555,14 @@ fn config_show_reports_invalid_environment_values() {
     let env = TestEnv::new();
     let output = env
         .command()
-        .env("KNX_API_PORT", "not-a-port")
+        .env("KBK_API_PORT", "not-a-port")
         .args(["config", "show"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(
-        stderr_text(&output).contains("invalid environment variable KNX_API_PORT"),
+        stderr_text(&output).contains("invalid environment variable KBK_API_PORT"),
         "stderr: {}",
         stderr_text(&output)
     );
@@ -577,7 +577,7 @@ fn config_show_reports_missing_home_for_rootless_data_dir() {
         .env_remove("XDG_DATA_HOME")
         .args(["config", "show"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
@@ -592,7 +592,7 @@ fn config_show_reports_missing_home_for_rootless_data_dir() {
 #[test]
 fn config_validate_reports_a_discovered_dangling_symlink() {
     let env = TestEnv::new();
-    let config = env.xdg_config.join("konex/config.json");
+    let config = env.xdg_config.join("kubelik/config.json");
     fs::create_dir_all(config.parent().expect("parent")).expect("create config directory");
     symlink(env.dir.path().join("missing.json"), &config).expect("create symlink");
 
@@ -616,7 +616,7 @@ fn config_commands_reject_a_non_utf8_data_dir() {
             .args(["config", subcommand, "--data-dir"])
             .arg(OsStr::from_bytes(b"/tmp/\xff"))
             .output()
-            .expect("run knx");
+            .expect("run kbk");
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let stderr = stderr_text(&output);
@@ -628,23 +628,23 @@ fn config_commands_reject_a_non_utf8_data_dir() {
 }
 
 #[test]
-fn config_validate_warns_about_unknown_knx_variables_without_failing() {
+fn config_validate_warns_about_unknown_kbk_variables_without_failing() {
     let env = TestEnv::new();
     let output = env
         .command()
-        .env("KNX_LOG_LEVEL", "info")
-        .env("KNX_LOGLEVEL", "secret-value")
-        .env(OsStr::from_bytes(b"KNX_\xff"), "secret-value")
+        .env("KBK_LOG_LEVEL", "info")
+        .env("KBK_LOGLEVEL", "secret-value")
+        .env(OsStr::from_bytes(b"KBK_\xff"), "secret-value")
         .env("UNRELATED", "secret-value")
         .args(["config", "validate"])
         .output()
-        .expect("run knx");
+        .expect("run kbk");
     assert_success(&output);
     assert_eq!(output.stdout, b"configuration is valid\n");
     let stderr = stderr_text(&output);
     assert_eq!(stderr.lines().count(), 2, "stderr: {stderr}");
     assert!(
-        stderr.contains("warning: ignoring unknown environment variable \"KNX_LOGLEVEL\""),
+        stderr.contains("warning: ignoring unknown environment variable \"KBK_LOGLEVEL\""),
         "stderr: {stderr}"
     );
     assert!(!stderr.contains("secret-value"), "stderr: {stderr}");

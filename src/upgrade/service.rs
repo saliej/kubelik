@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use super::UpgradeError;
 
-const UNIT: &str = "konex.service";
+const UNIT: &str = "kubelik.service";
 
 /// States in which systemd runs the service or is about to start it again.
 const RUNNING: [&str; 4] = ["active", "activating", "deactivating", "reloading"];
@@ -147,12 +147,12 @@ mod tests {
 
     #[test]
     fn the_service_is_recognized() {
-        let show = "MainPID=12\nActiveState=active\nExecStart={ path=/usr/local/bin/knx ; argv[]=/usr/local/bin/knx \
+        let show = "MainPID=12\nActiveState=active\nExecStart={ path=/usr/local/bin/kbk ; argv[]=/usr/local/bin/kbk \
                     server ; ignore_errors=no ; start_time=[n/a] ; pid=0 }\n";
         let expected = Show {
             state: "active",
             process: 12,
-            programs: vec![Path::new("/usr/local/bin/knx")],
+            programs: vec![Path::new("/usr/local/bin/kbk")],
         };
         assert_eq!(parse(show), expected);
         assert_eq!(parse("MainPID=0\n"), Show::default());
@@ -164,20 +164,20 @@ mod tests {
         let directory = fs::canonicalize(directory.path()).expect("canonicalize");
         let (real, link) = (directory.join("real"), directory.join("link"));
         fs::create_dir(&real).expect("create");
-        fs::write(real.join("knx"), "").expect("write");
+        fs::write(real.join("kbk"), "").expect("write");
         std::os::unix::fs::symlink(&real, &link).expect("link");
-        std::os::unix::fs::symlink(real.join("knx"), directory.join("k")).expect("link");
-        assert!(is_same(&link.join("knx"), &real.join("knx")));
-        assert!(is_same(&directory.join("k"), &real.join("knx")));
+        std::os::unix::fs::symlink(real.join("kbk"), directory.join("k")).expect("link");
+        assert!(is_same(&link.join("kbk"), &real.join("kbk")));
+        assert!(is_same(&directory.join("k"), &real.join("kbk")));
         assert!(is_same(
-            &link.join("knx.previous"),
-            &real.join("knx.previous")
+            &link.join("kbk.previous"),
+            &real.join("kbk.previous")
         ));
         assert!(!is_same(
             &directory.join("k.previous"),
-            &real.join("knx.previous")
+            &real.join("kbk.previous")
         ));
-        assert!(!is_same(Path::new("knx"), &real.join("knx")));
+        assert!(!is_same(Path::new("kbk"), &real.join("kbk")));
     }
 
     #[test]

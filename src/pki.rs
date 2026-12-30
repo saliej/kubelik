@@ -26,7 +26,7 @@ use crate::api::service::API_ADDRESS;
 use crate::auth::tokens::new_key;
 use crate::files::write_atomically;
 
-const CA_NAME: &str = "konex-ca";
+const CA_NAME: &str = "kubelik-ca";
 /// Another authority, which only servers in Pods trust that extend the API.
 const FRONT_CA: &str = "front-proxy-ca";
 /// The name that these servers accept.
@@ -163,7 +163,7 @@ pub fn ensure(
     // Kubernetes grants full access to the group system:masters.
     let admin = ensure(Profile {
         name: "admin",
-        common_name: "konex-admin".to_owned(),
+        common_name: "kubelik-admin".to_owned(),
         organization: Some("system:masters"),
         hosts: BTreeSet::new(),
         usage: ExtendedKeyUsagePurpose::ClientAuth,

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use konex::datastore::{
+use kubelik::datastore::{
     EventType, RESTORE_REVISION_GAP, ResourceKey, Selector, Store, StoreError, Watch, restore,
 };
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ impl Fixture {
     }
 
     fn database(&self) -> PathBuf {
-        self.file("state/konex.db")
+        self.file("state/kubelik.db")
     }
 
     fn open(&self) -> Store {
@@ -787,7 +787,7 @@ fn opening_completes_an_interrupted_restore() {
     }
 }
 
-const WRITER_PATH: &str = "KONEX_TEST_WRITER_PATH";
+const WRITER_PATH: &str = "KUBELIK_TEST_WRITER_PATH";
 
 /// Not a test by itself: `committed_writes_survive_kill` runs it in a separate process.
 #[test]

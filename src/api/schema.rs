@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 const FILES: [&str; 2] = [
     include_str!("../../proto/kubernetes.txt"),
-    include_str!("../../proto/konex.txt"),
+    include_str!("../../proto/kubelik.txt"),
 ];
 
 /// The fields of all messages by name.

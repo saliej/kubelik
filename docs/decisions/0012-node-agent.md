@@ -6,12 +6,12 @@
 ## Context
 
 Something has to run the Pods that the scheduler assigns to the node. Upstream uses the kubelet, a
-large program with many features that a personal machine does not need. Konex supports a single node.
+large program with many features that a personal machine does not need. kubelik supports a single node.
 
 ## Decision
 
-- **One process.** The agent is a part of `knx server` and uses the resource store directly. It
-  starts containerd as a child process, and starts it again if it ends. A separate `knx agent` is
+- **One process.** The agent is a part of `kbk server` and uses the resource store directly. It
+  starts containerd as a child process, and starts it again if it ends. A separate `kbk agent` is
   only useful with several nodes and is not planned for version 1.
 - **Workers.** Each Pod has its own task. It compares the Pod with the state that containerd reports
   and does what is missing, so a slow image download does not delay other Pods. There is no state on

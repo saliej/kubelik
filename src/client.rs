@@ -1,4 +1,4 @@
-//! `knx status`: asks a running server about its state.
+//! `kbk status`: asks a running server about its state.
 
 use std::fmt::Write;
 use std::fs;
@@ -185,7 +185,7 @@ pub fn is_ok(status: &Value) -> bool {
 /// Describe a status for people.
 pub fn describe(status: &Value, now: OffsetDateTime) -> String {
     let mut lines = format!(
-        "Konex {} (Kubernetes {}): {}",
+        "kubelik {} (Kubernetes {}): {}",
         text(status, &["version"]),
         text(status, &["kubernetesVersion"]),
         text(status, &["state"]),
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(
             describe(&status, now),
             "\
-Konex 1.2.3 (Kubernetes 1.37.4): starting, running for 5m
+kubelik 1.2.3 (Kubernetes 1.37.4): starting, running for 5m
 
 COMPONENT     STATE      DETAILS
 datastore     ok         4 KiB

@@ -7,7 +7,7 @@
 
 Deployments, ReplicaSets, and Pods need controllers and a scheduler. Upstream runs these as separate
 processes with caches, work queues, and leader election, because clusters are large and have several
-control plane nodes. Konex has one server and at most a few hundred objects.
+control plane nodes. kubelik has one server and at most a few hundred objects.
 
 ## Decision
 

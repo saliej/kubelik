@@ -86,7 +86,7 @@ fn check(registry: &Registry, object: &Value, status: &mut AddonStatus) -> Resul
         return Ok(());
     };
     if !is_own(&found, status.name) {
-        set(State::Failed, format!("{label} is not from Konex"));
+        set(State::Failed, format!("{label} is not from kubelik"));
         return Ok(());
     }
     if scope.resource.is(&DEPLOYMENTS) {
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn changed_and_foreign_objects_are_reported() {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         let config = AddonsConfig {
             dns: true,
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(found[0].state, State::Failed);
         assert_eq!(
             found[0].message,
-            "ConfigMap kube-system/coredns is not from Konex"
+            "ConfigMap kube-system/coredns is not from kubelik"
         );
         // The server fills in some fields, but they are no changes.
         assert!(

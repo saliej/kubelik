@@ -3,13 +3,13 @@
 ## Status
 
 ```sh
-knx status
+kbk status
 ```
 
 shows whether each part of the server and each add-on works:
 
 ```text
-Konex 0.1.0 (Kubernetes 1.37.4): ok, running for 28s
+kubelik 0.1.0 (Kubernetes 1.37.4): ok, running for 28s
 
 COMPONENT     STATE      DETAILS
 datastore     ok         4739 KiB
@@ -37,30 +37,30 @@ The states are `ok`, `disabled`, `starting`, and `failed`. The exit code is 0 on
 `updates` shows new versions and the result of the last [upgrade](operations.md#upgrades). It is `starting` while a
 new version is on trial, and `disabled` without an update source.
 
-If the server does not run, or a part fails, [`knx doctor`](operations.md#find-problems) says more.
+If the server does not run, or a part fails, [`kbk doctor`](operations.md#find-problems) says more.
 
 The command reads the administrator credentials from the data directory. It finds the server with the same
-[configuration](configuration.md) as `knx server`, for example `sudo knx status --mode rootful` for the
+[configuration](configuration.md) as `kbk server`, for example `sudo kbk status --mode rootful` for the
 system service.
 
 ### Changed add-ons
 
-Users can change the objects of add-ons. Changes stay until a new version of Konex has another definition of
+Users can change the objects of add-ons. Changes stay until a new version of kubelik has another definition of
 the same object. The status names the changed fields. Labels and annotations that somebody added do not count.
 
-To return to the definition, delete the object. Konex creates it again:
+To return to the definition, delete the object. kubelik creates it again:
 
 ```sh
 kubectl --namespace kube-system delete deployment traefik
 ```
 
-All objects of add-ons have the label `konex.dev/addon` with the name of the add-on:
+All objects of add-ons have the label `kubelik.dev/addon` with the name of the add-on:
 
 ```sh
-kubectl get all --all-namespaces --selector konex.dev/addon=ingress
+kubectl get all --all-namespaces --selector kubelik.dev/addon=ingress
 ```
 
-An object with the same name that is not from Konex stays as it is. The status of the add-on is `failed` then.
+An object with the same name that is not from kubelik stays as it is. The status of the add-on is `failed` then.
 
 ## Usage of nodes and Pods
 
@@ -76,11 +76,11 @@ The API server has metrics in the text format of Prometheus at `/metrics`:
 
 | Metrics | Content |
 | --- | --- |
-| `konex_component_healthy` | 1 for each part of the server that works, otherwise 0 |
-| `konex_controller_pass_duration_seconds`, `konex_controller_errors_total` | Work of the controllers |
-| `konex_datastore_size_bytes`, `konex_datastore_revision` | Size of the database, and number of changes |
-| `konex_datastore_snapshot_timestamp_seconds` | Time of the latest [snapshot](operations.md#snapshots) |
-| `konex_certificate_expiration_timestamp_seconds` | When certificates expire |
+| `kubelik_component_healthy` | 1 for each part of the server that works, otherwise 0 |
+| `kubelik_controller_pass_duration_seconds`, `kubelik_controller_errors_total` | Work of the controllers |
+| `kubelik_datastore_size_bytes`, `kubelik_datastore_revision` | Size of the database, and number of changes |
+| `kubelik_datastore_snapshot_timestamp_seconds` | Time of the latest [snapshot](operations.md#snapshots) |
+| `kubelik_certificate_expiration_timestamp_seconds` | When certificates expire |
 | `apiserver_request_total`, `apiserver_request_duration_seconds` | Requests to the API |
 | `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` | Usage of each container |
 | `node_cpu_usage_seconds_total`, `node_memory_working_set_bytes` | Usage of the node |
@@ -99,7 +99,7 @@ A Prometheus in the cluster then uses this configuration:
 
 ```yaml
 scrape_configs:
-  - job_name: konex
+  - job_name: kubelik
     scheme: https
     tls_config:
       ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
@@ -120,8 +120,8 @@ count. If more than 10 events within 10 minutes only differ in their message, on
 The server writes its messages to standard error, which systemd keeps:
 
 ```sh
-journalctl --unit konex            # as root
-journalctl --user --unit konex     # as a regular user
+journalctl --unit kubelik            # as root
+journalctl --user --unit kubelik     # as a regular user
 ```
 
 `logLevel` selects how much it writes. With `"logFormat": "json"`, each message is a JSON object on its own

@@ -1,4 +1,4 @@
-//! Charts that the server installs with Helm (`helm.konex.dev`).
+//! Charts that the server installs with Helm (`helm.kubelik.dev`).
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use super::document::{at, set_default, text};
 use super::error::Cause;
 use super::validation::is_dns_label;
 
-pub(super) const GROUP: &str = "helm.konex.dev";
+pub(super) const GROUP: &str = "helm.kubelik.dev";
 /// Helm itself has this limit for the names of releases.
 const MAX_NAME: usize = 53;
 /// In seconds. A step that hangs also blocks other HelmCharts.

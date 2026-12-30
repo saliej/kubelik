@@ -109,7 +109,7 @@ struct Node {
     address: watch::Receiver<IpAddr>,
     /// Contains a directory for each Pod.
     pods: PathBuf,
-    /// Contains a directory for each volume from Konex.
+    /// Contains a directory for each volume from kubelik.
     storage: PathBuf,
     /// The resources of this machine.
     capacity: Value,
@@ -573,5 +573,5 @@ pub fn state_dir(rootless: bool) -> Option<PathBuf> {
     } else {
         PathBuf::from("/run")
     };
-    parent.is_absolute().then(|| parent.join("konex"))
+    parent.is_absolute().then(|| parent.join("kubelik"))
 }

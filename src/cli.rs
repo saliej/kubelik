@@ -26,9 +26,9 @@ use crate::{container, debug, doctor};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "knx",
+    name = "kbk",
     version,
-    about = "Konex — a lightweight Kubernetes distribution for your own machine",
+    about = "kubelik — a lightweight Kubernetes distribution for your own machine",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -40,13 +40,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Print the knx version
+    /// Print the kbk version
     Version {
         /// Print more details as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Run the Konex server
+    /// Run the kubelik server
     Server,
     /// Show whether the server and its add-ons work
     ///
@@ -87,7 +87,7 @@ enum Command {
     Restore { path: PathBuf },
     /// Install a newer version, and return to the present one if it does not work
     ///
-    /// Containers continue meanwhile. The files of the previous version stay for knx rollback.
+    /// Containers continue meanwhile. The files of the previous version stay for kbk rollback.
     Upgrade {
         /// A release archive, with SHA256SUMS and SHA256SUMS.minisig next to it
         ///
@@ -114,7 +114,7 @@ enum Command {
         #[command(subcommand)]
         command: CertCommand,
     },
-    /// Delete all containers, images, and data of Konex on this machine
+    /// Delete all containers, images, and data of kubelik on this machine
     Reset {
         /// Confirm the deletion, which cannot be undone
         #[arg(long)]
@@ -166,7 +166,7 @@ enum CertCommand {
 
 #[derive(Debug, Args, Default)]
 struct GlobalOverrides {
-    /// Path to the JSON configuration file (overrides KNX_CONFIG and discovery)
+    /// Path to the JSON configuration file (overrides KBK_CONFIG and discovery)
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 
@@ -300,7 +300,7 @@ struct ShowOutput<'a> {
     sources: &'a BTreeMap<String, Source>,
 }
 
-/// Run the `knx` command line with the provided arguments.
+/// Run the `kbk` command line with the provided arguments.
 pub fn run<I, T>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = T>,
@@ -327,7 +327,7 @@ where
 fn execute(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
         Command::Version { json: false } => {
-            write_stdout(format!("knx {VERSION}\n").as_bytes())?;
+            write_stdout(format!("kbk {VERSION}\n").as_bytes())?;
         }
         Command::Version { json: true } => write_json(&Release::own())?,
         Command::Server if container::is_first() => {
@@ -383,8 +383,8 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             let restored = backup::restore(&config.data_dir, &path, OffsetDateTime::now_utc())?;
             let mut text = match restored.description {
                 Some(backup) => format!(
-                    "restored the state of {} from Konex {}\n",
-                    backup.created_at, backup.konex_version
+                    "restored the state of {} from kubelik {}\n",
+                    backup.created_at, backup.kubelik_version
                 ),
                 None => "restored the datastore; certificates and keys are unchanged\n".to_owned(),
             };
@@ -415,10 +415,10 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             };
             let outcome = upgrade::upgrade(&resolve(cli.overrides)?, &request, &mut print_step)?;
             let text = match outcome {
-                Outcome::UpToDate => format!("Konex {VERSION} is the latest version\n"),
-                Outcome::Running(version) => format!("Konex {version} works\n"),
+                Outcome::UpToDate => format!("kubelik {VERSION} is the latest version\n"),
+                Outcome::Running(version) => format!("kubelik {version} works\n"),
                 Outcome::Installed(version) => {
-                    format!("Konex {version} is installed; start the server again to use it\n")
+                    format!("kubelik {version} is installed; start the server again to use it\n")
                 }
             };
             write_stdout(text.as_bytes())?;
@@ -428,9 +428,9 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             let (version, is_running) =
                 upgrade::rollback(&config, discard_changes, &mut print_step)?;
             let text = if is_running {
-                format!("Konex {version} works again\n")
+                format!("kubelik {version} works again\n")
             } else {
-                format!("Konex {version} is back; start the server to use it\n")
+                format!("kubelik {version} is back; start the server to use it\n")
             };
             write_stdout(text.as_bytes())?;
         }
@@ -465,7 +465,7 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
                 let found = server::residue(&config)?;
                 if found.is_empty() {
                     let path = config.data_dir.display();
-                    let text = format!("nothing of Konex is left, also not in {path}\n");
+                    let text = format!("nothing of kubelik is left, also not in {path}\n");
                     write_stdout(text.as_bytes())?;
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -486,7 +486,7 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
                 let reason = if path == volumes {
                     "kept the files of persistent volumes"
                 } else {
-                    "kept, because it is not from Konex"
+                    "kept, because it is not from kubelik"
                 };
                 write_stdout(format!("{reason}: {}\n", path.display()).as_bytes())?;
             }

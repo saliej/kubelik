@@ -2,10 +2,10 @@
 
 ## With the Helm command
 
-[Helm](https://helm.sh) 3 and 4 work with the credentials that Konex writes, for example:
+[Helm](https://helm.sh) 3 and 4 work with the credentials that kubelik writes, for example:
 
 ```sh
-export KUBECONFIG=~/.local/share/konex/admin.kubeconfig
+export KUBECONFIG=~/.local/share/kubelik/admin.kubeconfig
 helm install web podinfo/podinfo
 ```
 
@@ -13,11 +13,11 @@ Charts can contain CustomResourceDefinitions.
 
 ## Without the Helm command
 
-Konex contains Helm, and installs the charts that objects of the type `HelmChart` describe. This is useful for
+kubelik contains Helm, and installs the charts that objects of the type `HelmChart` describe. This is useful for
 machines that are set up by files or by another program, because `kubectl apply` is enough:
 
 ```yaml
-apiVersion: helm.konex.dev/v1
+apiVersion: helm.kubelik.dev/v1
 kind: HelmChart
 metadata:
   name: web
@@ -50,21 +50,21 @@ kubectl describe helmchart web
 ```
 
 - `Ready` means that Helm installed the chart, not that its Pods run.
-- Konex runs Helm when the object changes, and repeats it with increasing pauses if it fails. The condition
+- kubelik runs Helm when the object changes, and repeats it with increasing pauses if it fails. The condition
   `Ready` contains the message of Helm.
 - Changes that somebody else makes to the objects of the release stay until then. If they affect the same
   fields, Helm reports a conflict.
 - Deleting the HelmChart removes the release, and interrupts Helm if it still installs. The namespace stays.
 - Deleting the namespace of the HelmChart removes the release without running its hooks, because they could
   not create anything there. Deleting only `targetNamespace` also deletes what Helm knows about the release.
-- If the first installation fails, Konex removes what exists of it and starts again.
+- If the first installation fails, kubelik removes what exists of it and starts again.
 - A change of the object waits until Helm has finished with the earlier state.
 - If a release with this name exists already, it is changed and belongs to the HelmChart from then on. If
-  another Helm command has not finished with it, Konex waits and says so in the condition.
+  another Helm command has not finished with it, kubelik waits and says so in the condition.
 - Repositories that need a password are not supported, and URLs with a user name are refused.
 - Everyone who can read a HelmChart can read its values. Refer to a Secret instead of writing passwords there.
 
 **Permissions.** Charts are installed with all permissions of the administrator. Creating HelmCharts is
 therefore as powerful as the ClusterRole `cluster-admin`, and the ClusterRoles `admin` and `edit` do not allow
 it. Helm keeps its releases in Secrets of the target namespace. Whoever can write Secrets there can change what
-Konex restores after an interrupted run, and should be trusted in the same way.
+kubelik restores after an interrupted run, and should be trusted in the same way.

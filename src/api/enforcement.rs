@@ -799,7 +799,7 @@ mod tests {
     #[test]
     fn writers_can_read_the_parameters() {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         let create = |registry: &Registry, resource, document| {
             let scope = Scope {
@@ -882,7 +882,7 @@ mod tests {
     #[test]
     fn policies_write_to_the_audit_log() {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         let notes = Notes::new(true);
         let requester = Requester {

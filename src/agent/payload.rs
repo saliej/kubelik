@@ -21,16 +21,16 @@ pub struct Payload<'a> {
 }
 
 /// The runtime of this binary. Development builds do not have one.
-#[cfg(konex_payload)]
+#[cfg(kubelik_payload)]
 pub fn embedded() -> Option<Payload<'static>> {
     Some(Payload {
-        id: env!("KONEX_PAYLOAD_ID"),
-        archive: include_bytes!(env!("KONEX_PAYLOAD")),
+        id: env!("KUBELIK_PAYLOAD_ID"),
+        archive: include_bytes!(env!("KUBELIK_PAYLOAD")),
     })
 }
 
 /// The runtime of this binary. Development builds do not have one.
-#[cfg(not(konex_payload))]
+#[cfg(not(kubelik_payload))]
 pub fn embedded() -> Option<Payload<'static>> {
     None
 }

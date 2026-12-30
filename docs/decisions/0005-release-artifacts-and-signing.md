@@ -13,7 +13,7 @@ Phase 0 includes a spike to show how they are built and signed.
 - Releases are built by `scripts/build-release.sh` for the `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl` targets, using the linker shipped with Rust. No C cross
   toolchain is needed while all dependencies are pure Rust.
-- Each archive is `knx-VERSION-linux-ARCH.tar.gz`. `SHA256SUMS` covers all archives.
+- Each archive is `kbk-VERSION-linux-ARCH.tar.gz`. `SHA256SUMS` covers all archives.
 - Builds are reproducible for a given commit and Rust version: timestamps come from the commit,
   and local paths are remapped.
 - `SHA256SUMS` is signed with **minisign**. The secret key stays with the maintainer and is
@@ -22,7 +22,7 @@ Phase 0 includes a spike to show how they are built and signed.
 
 ## Consequences
 
-- One small public key can be embedded in the installer and in `knx upgrade`, and signatures can
+- One small public key can be embedded in the installer and in `kbk upgrade`, and signatures can
   be verified offline.
 - Losing the key requires publishing a new one through a trusted channel. The key must be backed
   up before the first public release.
@@ -39,7 +39,7 @@ Phase 0 includes a spike to show how they are built and signed.
 
 ## Follow-ups
 
-- Done: the public half of the release key is in `packaging/konex.pub`. It has the format of minisign 2 (SLH-DSA).
-  `knx upgrade` checks signatures since ADR 0040.
+- Done: the public half of the release key is in `packaging/kubelik.pub`. It has the format of minisign 2 (SLH-DSA).
+  `kbk upgrade` checks signatures since ADR 0040.
 - Done: the license is Apache-2.0, as for Kubernetes and containerd. It is part of the archives and images. Bundled
   programs keep their own licenses.

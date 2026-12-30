@@ -1,6 +1,6 @@
-# Konex
+# kubelik
 
-Konex is a lightweight Kubernetes distribution for your own machine. One program, `knx`, contains everything: the
+kubelik is a lightweight Kubernetes distribution for your own machine. One program, `kbk`, contains everything: the
 API, controllers, a scheduler, a node with containerd, networking, DNS, an Ingress controller, storage, and
 Helm charts. It is written in Rust.
 
@@ -12,8 +12,8 @@ Helm charts. It is written in Rust.
   from filling up, and returns to the previous version if an upgrade does not work.
 - **Leaves nothing behind.** The uninstaller checks this.
 
-The name comes from **CONEX** (Container Express), the steel container that the U.S. Army introduced around
-1950, a forerunner of the shipping container.
+The name honors Rafael Kubelík, the Czech conductor, because Kubernetes is an orchestrator. The project has no
+connection to him or his family.
 
 **Status:** version 0.1, for one Linux machine (amd64 or arm64). A cluster has one node. See the
 [known gaps](docs/conformance.md#known-gaps) and the [changes](CHANGELOG.md).
@@ -24,19 +24,19 @@ Unpack a release archive, or [build one](docs/releasing.md), and install it for 
 
 ```sh
 ./install.sh
-export KUBECONFIG=~/.local/share/konex/admin.kubeconfig
+export KUBECONFIG=~/.local/share/kubelik/admin.kubeconfig
 kubectl get nodes
 kubectl create deployment web --image nginx
 ```
 
-Regular users need `newuidmap`, from the package `uidmap` or `shadow`. `knx doctor` finds this and other problems.
-With `sudo ./install.sh`, Konex runs for the whole system. To try it without installing, use the
+Regular users need `newuidmap`, from the package `uidmap` or `shadow`. `kbk doctor` finds this and other problems.
+With `sudo ./install.sh`, kubelik runs for the whole system. To try it without installing, use the
 [container image](docs/container.md). More is in [installation](docs/installation.md).
 
 ```sh
-knx status     # whether the server and its add-ons work
-knx doctor     # what is wrong, and what to do
-knx backup .   # the state of the cluster in one file
+kbk status     # whether the server and its add-ons work
+kbk doctor     # what is wrong, and what to do
+kbk backup .   # the state of the cluster in one file
 ```
 
 ## Documentation
@@ -51,7 +51,7 @@ knx backup .   # the state of the cluster in one file
 | [Monitoring](docs/monitoring.md) | Status, metrics, and logs |
 | [Helm charts](docs/helm.md) | Charts as objects of the cluster |
 | [systemd](docs/systemd.md) | The service without the installer |
-| [Container image](docs/container.md) | Konex in Docker or Podman |
+| [Container image](docs/container.md) | kubelik in Docker or Podman |
 | [Conformance](docs/conformance.md) | What works, and what does not |
 
 | For developers | |
@@ -76,5 +76,5 @@ cargo fmt --check
 
 ## License
 
-Konex has the [Apache License 2.0](LICENSE). The programs that it contains, such as containerd and slirp4netns, have
-their own licenses. `knx` unpacks them next to these programs, in the directory `licenses`.
+kubelik has the [Apache License 2.0](LICENSE). The programs that it contains, such as containerd and slirp4netns, have
+their own licenses. `kbk` unpacks them next to these programs, in the directory `licenses`.

@@ -34,10 +34,10 @@ pub enum StoreError {
     InUse(PathBuf),
     #[error("datastore {path} is corrupt: {detail}")]
     Corrupt { path: PathBuf, detail: String },
-    #[error("{0} is not a Konex datastore")]
+    #[error("{0} is not a kubelik datastore")]
     NotADatastore(PathBuf),
     #[error(
-        "datastore {path} has schema version {found}; this version of knx supports {supported}"
+        "datastore {path} has schema version {found}; this version of kbk supports {supported}"
     )]
     UnsupportedSchema {
         path: PathBuf,

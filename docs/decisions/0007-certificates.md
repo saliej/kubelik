@@ -16,7 +16,7 @@ calls for a certificate authority, component certificates, and a kubeconfig.
   | Certificate | Subject | Use |
   | --- | --- | --- |
   | `apiserver` | `CN=kube-apiserver` | TLS server |
-  | `admin` | `CN=konex-admin, O=system:masters` | Client with full access |
+  | `admin` | `CN=kubelik-admin, O=system:masters` | Client with full access |
   | `node` | `CN=system:node:NAME, O=system:nodes` | Client for the agent |
   | `front-proxy-client` | `CN=front-proxy-client` | Client for servers that extend the API |
 
@@ -31,7 +31,7 @@ calls for a certificate authority, component certificates, and a kubeconfig.
 - Private keys have mode `0600`. Startup fails if a key can be accessed by other users, because it
   may already have been copied.
 - The administrator kubeconfig is `$dataDir/admin.kubeconfig`. It embeds its credentials, is
-  written as JSON (which is valid YAML), and is managed by Konex: manual edits are overwritten.
+  written as JSON (which is valid YAML), and is managed by kubelik: manual edits are overwritten.
 - `rcgen` creates certificates and `x509-parser` reads them, both using `aws-lc-rs`, like the
   TLS library (ADR 0008).
 
@@ -39,9 +39,9 @@ calls for a certificate authority, component certificates, and a kubeconfig.
 
 - The kubeconfig gives full control of the cluster and must be protected like a root password.
 - Certificates cannot be revoked. Replacing the authority is the only way to invalidate a leaked
-  client certificate before it expires, which `knx cert rotate --all` does.
+  client certificate before it expires, which `kbk cert rotate --all` does.
 - The authority itself is not renewed automatically, because all copies of the kubeconfig contain it.
-  `knx status` and `knx doctor` fail when it expires within 60 days.
+  `kbk status` and `kbk doctor` fail when it expires within 60 days.
 - With a wildcard bind address, the certificate covers only loopback addresses and the node name.
   Reaching the API through another address needs a setting for additional names.
 - Bootstrap tokens are only needed when other nodes join, so they are deferred with multi-node

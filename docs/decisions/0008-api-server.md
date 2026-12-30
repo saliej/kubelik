@@ -5,7 +5,7 @@
 
 ## Context
 
-`knx server` needs an HTTPS server that identifies clients and that `kubectl` accepts. RBAC and
+`kbk server` needs an HTTPS server that identifies clients and that `kubectl` accepts. RBAC and
 resources follow later, but access must be restricted from the start.
 
 ## Decision
@@ -13,7 +13,7 @@ resources follow later, but access must be restricted from the start.
 - **Stack.** tokio, hyper, axum, and rustls. HTTP/1.1 and HTTP/2 are supported.
 - **Cryptography.** `aws-lc-rs` everywhere, including certificates. rustls has deprecated `ring`,
   because it lacks post-quantum key exchange.
-- **State.** The datastore is `$dataDir/konex.db`. Its lock ensures that one server uses a data
+- **State.** The datastore is `$dataDir/kubelik.db`. Its lock ensures that one server uses a data
   directory. The kubeconfig is written only after the port is bound.
 - **Authentication.** Client certificates of the cluster authority: the common name is the user and
   organizations are groups. Clients without a certificate are anonymous. Certificates of other

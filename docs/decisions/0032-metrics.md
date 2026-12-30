@@ -7,12 +7,12 @@
 
 `kubectl top` and autoscaling need to know how much CPU time and memory Pods use. The plan names the
 metrics-server as an add-on. It asks the kubelet of each node over HTTPS, and extends the API with an
-APIService, which needs a server that forwards requests to other servers (API aggregation). Konex has no
+APIService, which needs a server that forwards requests to other servers (API aggregation). kubelik has no
 kubelet API and no aggregation yet, and its one node is part of the same process.
 
 ## Decision
 
-- **Konex serves `metrics.k8s.io/v1beta1` itself,** with the same answers as the metrics-server:
+- **kubelik serves `metrics.k8s.io/v1beta1` itself,** with the same answers as the metrics-server:
   `nodes` and `pods`, `get` and `list`, with label and field selectors. The roles `view`, `edit`, and
   `admin` can read them.
 - **The agent reads counters every 15 seconds:** those of containers from containerd, and those of the
@@ -27,11 +27,11 @@ kubelet API and no aggregation yet, and its one node is part of the same process
 - There is no history. Programs like Prometheus have to collect it.
 - `watch` is not supported, as in the metrics-server.
 - The API of the kubelet, for example `/stats/summary` and `/metrics/cadvisor`, does not exist.
-- Somebody can still install another server for the same group (ADR 0049). Then Konex stops serving its own.
+- Somebody can still install another server for the same group (ADR 0049). Then kubelik stops serving its own.
 
 ## Alternatives considered
 
 - **The metrics-server.** Uses 20 to 60 MB of memory, and needs a kubelet API and aggregation only to
-  move numbers from one part of Konex to another.
+  move numbers from one part of kubelik to another.
 - **Reading control groups directly.** Would need to know how containerd names them in each mode.
 - **Measuring only when somebody asks.** The first answer would have to wait for a second reading.

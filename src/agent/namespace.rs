@@ -5,7 +5,7 @@
 //! the systemd user manager, whose control group contains all containers.
 //!
 //! Namespaces can only be changed by processes with a single thread. Therefore everything here that
-//! changes them runs as a new process, with a hidden subcommand of `knx`.
+//! changes them runs as a new process, with a hidden subcommand of `kbk`.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
@@ -43,7 +43,7 @@ use super::{Error, sub_path};
 use crate::files;
 use crate::tree;
 
-pub(super) const SCOPE: &str = "konex-pods.scope";
+pub(super) const SCOPE: &str = "kubelik-pods.scope";
 /// Connects the namespace to the host. The default of slirp4netns is also the network of virtual
 /// machines in QEMU and VirtualBox, where it would hide the address of the host.
 const NETWORK: &str = "10.41.0.0/24";
@@ -370,7 +370,7 @@ impl Namespace {
             .status()
             .await;
         // When the user session ends, the server stops the containers before systemd does.
-        let options = ["--unit", SCOPE, "--property=Before=konex.service"];
+        let options = ["--unit", SCOPE, "--property=Before=kubelik.service"];
         let mut keeper = tokio::process::Command::from(scope(&options, true))
             .arg(this_program())
             .args(["internal", "keep"])

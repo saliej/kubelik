@@ -1,24 +1,24 @@
 # Architecture
 
-Konex is one program, `knx`, for one machine. This page explains how its parts work together. The reasons are in
+kubelik is one program, `kbk`, for one machine. This page explains how its parts work together. The reasons are in
 the [decisions](decisions/).
 
 ## Processes
 
 ```text
-knx server                  API, controllers, scheduler, agent, and add-ons
+kbk server                  API, controllers, scheduler, agent, and add-ons
 ├── slirp4netns             only without root: the network of the user namespace
-└── containerd              contained in knx, unpacked into the data directory
+└── containerd              contained in kbk, unpacked into the data directory
 containerd-shim             one for each Pod; not a child of the server
 └── containers of the Pod
 ```
 
-`knx server` is a single process with an asynchronous runtime (tokio). It starts containerd, and starts it again
+`kbk server` is a single process with an asynchronous runtime (tokio). It starts containerd, and starts it again
 if it ends. Containers belong to their shims, so that they continue while the server restarts, crashes, or gets
 an [upgrade](decisions/0040-upgrades.md).
 
 Without root, containerd and all containers live in namespaces that the server creates
-([ADR 0013](decisions/0013-rootless-pods.md)). In a container, `knx` is also the first process
+([ADR 0013](decisions/0013-rootless-pods.md)). In a container, `kbk` is also the first process
 ([ADR 0052](decisions/0052-container-image.md)).
 
 ## The way of a Deployment
@@ -61,7 +61,7 @@ replaced by the latest one ([ADR 0037](decisions/0037-snapshots-and-backups.md))
 
 | Path in the data directory | Content |
 | --- | --- |
-| `konex.db`, `konex.db-wal` | The datastore |
+| `kubelik.db`, `kubelik.db-wal` | The datastore |
 | `snapshots/` | Copies of the datastore |
 | `pki/` | Certificate authority, certificates, and keys, also those for Secrets |
 | `admin.kubeconfig` | Access for the administrator |

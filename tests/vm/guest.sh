@@ -20,12 +20,12 @@ check() {
 }
 
 as_tester() {
-    runuser -u tester -- env -i HOME=/home/tester PATH=/home/tester/.local/bin:/tmp/knx:/usr/local/bin:/usr/bin:/bin \
+    runuser -u tester -- env -i HOME=/home/tester PATH=/home/tester/.local/bin:/tmp/kbk:/usr/local/bin:/usr/bin:/bin \
         XDG_RUNTIME_DIR="/run/user/$(id -u tester)" "$@"
 }
 
 version_matches() {
-    [ "$("$@" knx version)" = "knx $(cat "$seed/version")" ]
+    [ "$("$@" kbk version)" = "kbk $(cat "$seed/version")" ]
 }
 
 # shows MODE DATA_DIR COMMAND...: check the effective configuration.
@@ -44,7 +44,7 @@ api_works() {
     shift
     version=$("$@" "${kubectl[@]}" version) || return 1
     printf '%s\n' "$version"
-    grep -qF 'Server Version: v1.37.4+konex' <<<"$version" &&
+    grep -qF 'Server Version: v1.37.4+kubelik' <<<"$version" &&
         [ "$("$@" "${kubectl[@]}" get --raw /readyz)" = ok ] &&
         "$@" "${kubectl[@]}" api-resources
 }
@@ -77,7 +77,7 @@ MANIFEST
 }
 
 # The state directory of the server that the functions below use.
-data_dir=/var/lib/konex
+data_dir=/var/lib/kubelik
 
 # admin ARGUMENTS...: use the server as its administrator.
 admin() {
@@ -87,19 +87,19 @@ admin() {
 # status_is_ok COMMAND...: all parts of the server and all add-ons work without any other step.
 status_is_ok() {
     for _ in $(seq 90); do
-        "$@" knx status >/dev/null 2>&1 && break
+        "$@" kbk status >/dev/null 2>&1 && break
         sleep 1
     done
-    "$@" knx status
+    "$@" kbk status
 }
 
 # changes_are_reported COMMAND...: the status names what a user changed in an add-on.
 changes_are_reported() {
     local expected='  Deployment kube-system/coredns: spec.replicas'
     admin --namespace kube-system scale deployment/coredns --replicas 2 || return 1
-    "$@" knx status | tee /tmp/status
+    "$@" kbk status | tee /tmp/status
     admin --namespace kube-system scale deployment/coredns --replicas 1 &&
-        grep -qxF "$expected" /tmp/status && ! "$@" knx status | grep -F "$expected"
+        grep -qxF "$expected" /tmp/status && ! "$@" kbk status | grep -F "$expected"
 }
 
 # charts_work: Helm installs, changes, and removes what a HelmChart describes.
@@ -145,7 +145,7 @@ chart_says() {
 
 chart_is_managed() {
     admin apply -f - <<'MANIFEST' || return 1
-apiVersion: helm.konex.dev/v1
+apiVersion: helm.kubelik.dev/v1
 kind: HelmChart
 metadata:
   name: demo
@@ -668,7 +668,7 @@ volumes_work() {
     for _ in $(seq 60); do
         # The two megabytes of the file, and a few directories.
         admin get pvc data-keeper-0 -o jsonpath='{.metadata.annotations}' |
-            grep '"konex.dev/used":"20[0-9][0-9]Ki"' &&
+            grep '"kubelik.dev/used":"20[0-9][0-9]Ki"' &&
             admin get events | grep VolumeOverCapacity && return
         sleep 0.5
     done
@@ -794,7 +794,7 @@ MANIFEST
         [ "$(admin get service page --output \
             'jsonpath={.status.loadBalancer.ingress[0].ip}')" = "$node" ] &&
         # In rootless mode, the network of Services is not on the host.
-        if [ "$data_dir" = /var/lib/konex ]; then
+        if [ "$data_dir" = /var/lib/kubelik ]; then
             address=$(admin get service page --output 'jsonpath={.spec.clusterIP}')
             service_answers "$address" 8090
         fi &&
@@ -870,7 +870,7 @@ names_resolve_during_update() {
 # rules_return NFT: wait until the server notices that other software removed its rules.
 rules_return() {
     for _ in $(seq 70); do
-        "$1" list table ip konex >/dev/null 2>&1 && return
+        "$1" list table ip kubelik >/dev/null 2>&1 && return
         sleep 1
     done
     return 1
@@ -987,7 +987,7 @@ services_continue() {
 tokens_work() {
     local directory=/var/run/secrets/kubernetes.io/serviceaccount token review
     token=$(admin exec web -- cat "$directory/token") || return 1
-    admin exec web -- cat "$directory/ca.crt" | cmp - /var/lib/konex/pki/ca.crt || return 1
+    admin exec web -- cat "$directory/ca.crt" | cmp - /var/lib/kubelik/pki/ca.crt || return 1
     review=$(printf '{"apiVersion": "%s", "kind": "TokenReview", "spec": {"token": "%s"}}' \
         authentication.k8s.io/v1 "$token" |
         admin create --raw /apis/authentication.k8s.io/v1/tokenreviews -f -) || return 1
@@ -1112,8 +1112,8 @@ secrets_are_encrypted() {
         admin create configmap visible --from-literal "word=visible-$value" &&
         [ "$(admin get secret hidden --output 'jsonpath={.data.word}')" = "$encoded" ] || return 1
     # The second search shows that the first one looks at the right files.
-    ! grep -F "$encoded" "$data_dir"/konex.db* &&
-        grep -F "visible-$value" "$data_dir"/konex.db* &&
+    ! grep -F "$encoded" "$data_dir"/kubelik.db* &&
+        grep -F "visible-$value" "$data_dir"/kubelik.db* &&
         admin delete secret/hidden configmap/visible
 }
 
@@ -1160,7 +1160,7 @@ changes_are_audited() {
         admin delete secret noted || return 1
     sleep 1
     event=$(grep '"name":"noted"' "$log" | grep '"verb":"delete"') && printf '%s\n' "$event" &&
-        grep -F '"username":"konex-admin"' <<<"$event" &&
+        grep -F '"username":"kubelik-admin"' <<<"$event" &&
         ! grep '"name":"noted".*"verb":"get"\|"verb":"get".*"name":"noted"' "$log" &&
         ! grep -F "$(printf %s do-not-write-this | base64)" "$log" &&
         [ "$(stat --format %a "$log")" = 600 ]
@@ -1198,7 +1198,7 @@ MANIFEST
         admin get pods --all-namespaces --output wide
         admin get pod "$pod" --output yaml
         admin get events --all-namespaces | tail -n 20
-        journalctl --unit konex.service --output cat | tail -n 20
+        journalctl --unit kubelik.service --output cat | tail -n 20
         return 1
     done
     ! admin get pod low &&
@@ -1266,7 +1266,7 @@ recorded_pods_return() {
         [ "$(admin get pod once --output 'jsonpath={.status.phase} {.status.reason}')" = \
             "Failed Terminated" ] && return
     admin get pods --output yaml
-    journalctl --no-pager -o short-monotonic | grep -i 'knx\|konex\|kubepods' | tail -n 40
+    journalctl --no-pager -o short-monotonic | grep -i 'kbk\|kubelik\|kubepods' | tail -n 40
     return 1
 }
 
@@ -1287,17 +1287,17 @@ same_containers() {
 
 # server_returns: wait until the restarted server and its node are ready.
 server_returns() {
-    wait_until_ready 0 | grep ' s' && status_is_ok env KNX_MODE=rootful
+    wait_until_ready 0 | grep ' s' && status_is_ok env KBK_MODE=rootful
 }
 
 # backup_restores: change something after a backup, and return to the backup.
 backup_restores() {
     local result=1
-    admin create configmap before && knx backup --mode rootful /root/backup.tar &&
+    admin create configmap before && kbk backup --mode rootful /root/backup.tar &&
         [ "$(stat -c %a /root/backup.tar)" = 600 ] &&
-        admin create configmap after && ! knx restore --mode rootful /root/backup.tar &&
-        systemctl stop konex.service && knx restore --mode rootful /root/backup.tar &&
-        systemctl start konex.service && server_returns &&
+        admin create configmap after && ! kbk restore --mode rootful /root/backup.tar &&
+        systemctl stop kubelik.service && kbk restore --mode rootful /root/backup.tar &&
+        systemctl start kubelik.service && server_returns &&
         admin get configmap before && ! admin get configmap after && result=0
     rm -f /root/backup.tar
     return "$result"
@@ -1315,7 +1315,7 @@ changes_survive() {
             done
         ) >/tmp/created &
         sleep 2
-        systemctl kill --kill-whom main --signal KILL konex.service
+        systemctl kill --kill-whom main --signal KILL kubelik.service
         wait $!
         mapfile -t -O "${#names[@]}" names </tmp/created
         # The unit restarts it after five seconds.
@@ -1331,27 +1331,27 @@ changes_survive() {
         grep -qx "configmap/$number" /tmp/found || { echo "$number is lost"; return 1; }
     done
     admin delete configmap "${names[@]}" --timeout 60s >/dev/null
-    systemctl reset-failed konex.service
+    systemctl reset-failed kubelik.service
     server_returns
 }
 
 # damage_is_repaired: overwrite the database, and return to the state of a snapshot.
 damage_is_repaired() {
-    local count=0 database=/var/lib/konex/konex.db
+    local count=0 database=/var/lib/kubelik/kubelik.db
     admin create configmap marker || return 1
     # Until the next snapshot that contains the marker.
     touch /tmp/marker
     for _ in $(seq 140); do
-        count=$(find /var/lib/konex/snapshots -name '2*.db' -newer /tmp/marker | wc -l)
+        count=$(find /var/lib/kubelik/snapshots -name '2*.db' -newer /tmp/marker | wc -l)
         [ "$count" -gt 0 ] && break
         sleep 1
     done
-    ls -l /var/lib/konex/snapshots
+    ls -l /var/lib/kubelik/snapshots
     [ "$count" -gt 0 ] || return 1
-    systemctl stop konex.service
+    systemctl stop kubelik.service
     dd if=/dev/urandom of="$database" bs=4096 seek=1 conv=notrunc \
         count=$(($(stat -c %s "$database") / 4096 - 1)) 2>/dev/null
-    systemctl start konex.service && server_returns | grep 'continued with the snapshot' &&
+    systemctl start kubelik.service && server_returns | grep 'continued with the snapshot' &&
         admin get configmap marker && ls "$database".replaced-*
 }
 
@@ -1381,15 +1381,15 @@ certificates_are_renewed() {
 
 # installed COMMAND...: the installed program, and not the one that these tests came with.
 installed() {
-    /usr/local/bin/knx "$@" --mode rootful --config /etc/konex/config.json
+    /usr/local/bin/kbk "$@" --mode rootful --config /etc/kubelik/config.json
 }
 
 # runs VERSION: this version is installed, and the server uses it.
 runs() {
-    [ "$("$binary" version)" = "knx $1" ] || return 1
+    [ "$("$binary" version)" = "kbk $1" ] || return 1
     for _ in $(seq 60); do
         admin get node -o jsonpath='{.items[0].status.nodeInfo.kubeletVersion}{"\n"}' |
-            grep -F "konex" | grep -F "$1" && return
+            grep -F "kubelik" | grep -F "$1" && return
         sleep 1
     done
     return 1
@@ -1408,22 +1408,22 @@ phase_is() {
 # upgrade_works: install a newer version, and keep the containers.
 upgrade_works() {
     installed upgrade && runs 9.0.0 && phase_is confirmed && admin create configmap after-upgrade &&
-        ! installed upgrade "$updates/9.0.0/knx-9.0.0-linux-amd64.tar.gz" &&
-        installed upgrade | grep 'is the latest version' && status_is_ok env KNX_MODE=rootful
+        ! installed upgrade "$updates/9.0.0/kbk-9.0.0-linux-amd64.tar.gz" &&
+        installed upgrade | grep 'is the latest version' && status_is_ok env KBK_MODE=rootful
 }
 
 rollback_works() {
     installed rollback && runs "$(cat "$seed/version")" && admin get configmap after-upgrade &&
         admin delete configmap after-upgrade && ! installed rollback &&
-        status_is_ok env KNX_MODE=rootful | grep 'returned from 9.0.0'
+        status_is_ok env KBK_MODE=rootful | grep 'returned from 9.0.0'
 }
 
 # publish_broken SERVER: create a release whose program is a script. SERVER is what it does as server.
 publish_broken() {
     local directory
     directory=$(mktemp -d)
-    mkdir "$directory/knx-9.9.0"
-    cat >"$directory/knx-9.9.0/knx" <<SCRIPT
+    mkdir "$directory/kbk-9.9.0"
+    cat >"$directory/kbk-9.9.0/kbk" <<SCRIPT
 #!/bin/sh
 case "\$1" in
 version) sed 's/"9.0.0"/"9.9.0"/' /tmp/release.json ;;
@@ -1431,8 +1431,8 @@ config) ;;
 *) $1 ;;
 esac
 SCRIPT
-    chmod +x "$directory/knx-9.9.0/knx"
-    tar -czf "$directory/broken.tar.gz" -C "$directory" knx-9.9.0
+    chmod +x "$directory/kbk-9.9.0/kbk"
+    tar -czf "$directory/broken.tar.gz" -C "$directory" kbk-9.9.0
     python3 "$seed/publish.py" "$updates" 9.9.0 "$directory/broken.tar.gz"
     rm -r "$directory"
 }
@@ -1441,25 +1441,25 @@ SCRIPT
 broken_upgrade_ends() {
     publish_broken 'echo broken >&2; exit 1' && ! installed upgrade && runs "$(cat "$seed/version")" &&
         phase_is reverted && grep 'it ended 3 times' "$data_dir/upgrade.json" &&
-        test ! -e /usr/local/bin/knx.previous && status_is_ok env KNX_MODE=rootful
+        test ! -e /usr/local/bin/kbk.previous && status_is_ok env KBK_MODE=rootful
 }
 
 # unhealthy_upgrade_ends: a version that is not healthy in time leads back to the present one.
 unhealthy_upgrade_ends() {
-    ! installed upgrade --health-timeout 1 "$updates/9.0.0/knx-9.0.0-linux-amd64.tar.gz" &&
+    ! installed upgrade --health-timeout 1 "$updates/9.0.0/kbk-9.0.0-linux-amd64.tar.gz" &&
         runs "$(cat "$seed/version")" && phase_is reverted &&
-        grep 'after 1 seconds' "$data_dir/upgrade.json" && status_is_ok env KNX_MODE=rootful
+        grep 'after 1 seconds' "$data_dir/upgrade.json" && status_is_ok env KBK_MODE=rootful
 }
 
-# interrupt_upgrade ARCHIVE: kill knx upgrade as soon as the new program is in its place.
+# interrupt_upgrade ARCHIVE: kill kbk upgrade as soon as the new program is in its place.
 interrupt_upgrade() {
     local process is_started=0
     # Not with the function "installed": then the process would be a shell, and the program would survive it.
-    /usr/local/bin/knx upgrade "$1" --mode rootful --config /etc/konex/config.json \
+    /usr/local/bin/kbk upgrade "$1" --mode rootful --config /etc/kubelik/config.json \
         >/tmp/upgrade.log 2>&1 &
     process=$!
     for _ in $(seq 1200); do
-        grep -q '"phase": "trial"' "$data_dir/upgrade.json" && [ ! -e /usr/local/bin/knx.next ] &&
+        grep -q '"phase": "trial"' "$data_dir/upgrade.json" && [ ! -e /usr/local/bin/kbk.next ] &&
             is_started=1 && break
         sleep 0.05
     done
@@ -1468,16 +1468,16 @@ interrupt_upgrade() {
     # Otherwise the state is from an earlier upgrade.
     [ "$is_started" = 1 ] || { cat /tmp/upgrade.log; return 1; }
     # The service restarts later, for example because the machine was turned off.
-    systemctl reset-failed konex.service
-    systemctl restart --no-block konex.service
+    systemctl reset-failed kubelik.service
+    systemctl restart --no-block kubelik.service
 }
 
-# interrupted_upgrades_end: without knx upgrade, the service itself decides.
+# interrupted_upgrades_end: without kbk upgrade, the service itself decides.
 interrupted_upgrades_end() {
-    interrupt_upgrade "$updates/9.9.0/knx-9.9.0-linux-amd64.tar.gz" && phase_is reverted &&
-        runs "$(cat "$seed/version")" && status_is_ok env KNX_MODE=rootful &&
-        interrupt_upgrade "$updates/9.0.0/knx-9.0.0-linux-amd64.tar.gz" && phase_is confirmed &&
-        runs 9.0.0 && installed rollback && status_is_ok env KNX_MODE=rootful
+    interrupt_upgrade "$updates/9.9.0/kbk-9.9.0-linux-amd64.tar.gz" && phase_is reverted &&
+        runs "$(cat "$seed/version")" && status_is_ok env KBK_MODE=rootful &&
+        interrupt_upgrade "$updates/9.0.0/kbk-9.0.0-linux-amd64.tar.gz" && phase_is confirmed &&
+        runs 9.0.0 && installed rollback && status_is_ok env KBK_MODE=rootful
 }
 
 # refuses TEXT ARGUMENT...: an upgrade fails for this reason.
@@ -1490,19 +1490,19 @@ refuses() {
 
 # unsigned_files_are_refused: a changed archive or signature never becomes a program.
 unsigned_files_are_refused() {
-    local copy=/tmp/changed name=knx-9.0.0-linux-amd64.tar.gz
+    local copy=/tmp/changed name=kbk-9.0.0-linux-amd64.tar.gz
     cp -R "$updates/9.0.0" "$copy" && echo x >>"$copy/$name" &&
         refuses 'differs from its checksum' "$copy/$name" &&
         refuses 'differs from its checksum' --allow-unsigned "$copy/$name" &&
         (cd "$copy" && sha256sum "$name" >SHA256SUMS) && refuses 'cannot verify' "$copy/$name" &&
         rm "$copy/SHA256SUMS.minisig" && refuses 'must be next to' "$copy/$name" &&
-        test ! -e /usr/local/bin/knx.next && rm -r "$copy"
+        test ! -e /usr/local/bin/kbk.next && rm -r "$copy"
 }
 
 # automatic_upgrade_works: the server installs a version by itself.
 automatic_upgrade_works() {
     for _ in $(seq 100); do
-        [ "$("$binary" version)" = "knx 9.0.0" ] && break
+        [ "$("$binary" version)" = "kbk 9.0.0" ] && break
         sleep 1
     done
     phase_is confirmed && runs 9.0.0 && status_is_ok as_tester
@@ -1548,7 +1548,7 @@ large_pods_end() { writer large 20 10Mi && is_evicted large; }
 # full_disk_is_cleaned: fill the disk with a pod and other files.
 full_disk_is_cleaned() {
     local free images result=1
-    images=("$data_dir"/runtime/*/bin/ctr --address /run/konex/containerd.sock --namespace k8s.io images ls)
+    images=("$data_dir"/runtime/*/bin/ctr --address /run/kubelik/containerd.sock --namespace k8s.io images ls)
     "${images[@]}" -q | grep private || return 1
     writer greedy 200 1Gi && admin wait --for=condition=Ready pod/greedy --timeout 30s || return 1
     sleep 5
@@ -1578,18 +1578,18 @@ bundle_is_safe() {
     admin create secret generic password --from-literal a=hunter2 &&
         admin create service clusterip password --clusterip None &&
         admin annotate service password example.com/copy=hunter2 &&
-        knx debug --mode rootful "$directory" && tar -xzf "$directory"/*.tar.gz -C "$directory" &&
+        kbk debug --mode rootful "$directory" && tar -xzf "$directory"/*.tar.gz -C "$directory" &&
         rm "$directory"/*.tar.gz && find "$directory" -type f -size +1k >/tmp/files &&
-        grep objects/pods.json /tmp/files && grep logs/konex.log /tmp/files &&
+        grep objects/pods.json /tmp/files && grep logs/kubelik.log /tmp/files &&
         ! grep -rlE "hunter2|$(printf hunter2 | base64)|PRIVATE KEY" "$directory" &&
         rm -r "$directory" && admin delete service/password secret/password
 }
 
 leftovers_are_found() {
     local found
-    found=$(/tmp/knx/uninstall.sh --verify) && return 1
+    found=$(/tmp/kbk/uninstall.sh --verify) && return 1
     printf '%s\n' "$found"
-    for item in 'a mount at' 'the process' 'network address' 'firewall table' konex.service; do
+    for item in 'a mount at' 'the process' 'network address' 'firewall table' kubelik.service; do
         grep -q "$item" <<<"$found" || return 1
     done
 }
@@ -1604,9 +1604,9 @@ nothing_remains() {
     local found
     found=$(
         pgrep -a containerd-shim
-        grep -E 'konex.*(shm|rootfs)|cni-' /proc/mounts
+        grep -E 'kubelik.*(shm|rootfs)|cni-' /proc/mounts
         find "$data_dir/agent/pods" -mindepth 1
-        find /run/konex/addresses /run/user/*/konex/addresses -name '10.*' 2>/dev/null
+        find /run/kubelik/addresses /run/user/*/kubelik/addresses -name '10.*' 2>/dev/null
         find /sys/fs/cgroup -regex '.*/\(kubepods.*-\)?pod[0-9a-f][^/]*' -type d
     )
     printf '%s\n' "$found"
@@ -1628,7 +1628,7 @@ wait_until_ready() {
 # memory: print the memory of the processes that run without any pod.
 memory() {
     local process name
-    for name in knx containerd slirp4netns; do
+    for name in kbk containerd slirp4netns; do
         for process in $(pgrep -x "$name"); do
             awk -v "name=$name" '/^Rss:/ { rss = $2 } /^Pss:/ { pss = $2 }
                 END { printf "%s %.0f MB (proportional %.0f MB); ", name, rss / 1024, pss / 1024 }' \
@@ -1638,17 +1638,17 @@ memory() {
     echo
 }
 
-# host_is_clean: look for everything that Konex can create on a host.
+# host_is_clean: look for everything that kubelik can create on a host.
 host_is_clean() {
     local found
     found=$(
-        pgrep -af 'containerd|slirp4netns|/knx'
-        grep -E 'konex|cni-' /proc/mounts
-        find /var/lib/konex /var/lib/cni /run/konex /run/containerd /run/user/*/konex \
-            /usr/local/bin/knx /home/tester/.local /etc/systemd/system/konex.service \
-            "$units/konex.service" /run/netns -maxdepth 2 2>/dev/null
+        pgrep -af 'containerd|slirp4netns|/kbk'
+        grep -E 'kubelik|cni-' /proc/mounts
+        find /var/lib/kubelik /var/lib/cni /run/kubelik /run/containerd /run/user/*/kubelik \
+            /usr/local/bin/kbk /home/tester/.local /etc/systemd/system/kubelik.service \
+            "$units/kubelik.service" /run/netns -maxdepth 2 2>/dev/null
         find /etc/systemd/system -name 'kubepods*'
-        find /sys/fs/cgroup -name '*kubepods*' -o -name '*konex*'
+        find /sys/fs/cgroup -name '*kubepods*' -o -name '*kubelik*'
         diff <(echo "$interfaces") <(ls /sys/class/net)
         "$nft" list tables
         ip address show dev lo | grep 10.43
@@ -1668,9 +1668,9 @@ confined_pod_runs() {
 # profile_is_missing: check that the doctor explains why Pods cannot run, and add the profile from the
 # documentation.
 profile_is_missing() {
-    as_tester knx doctor | grep 'AppArmor blocks user namespaces' &&
-        sed -n '/^abi <abi/,/^}/p' "$seed/installation.md" >/etc/apparmor.d/knx &&
-        apparmor_parser --replace /etc/apparmor.d/knx
+    as_tester kbk doctor | grep 'AppArmor blocks user namespaces' &&
+        sed -n '/^abi <abi/,/^}/p' "$seed/installation.md" >/etc/apparmor.d/kbk &&
+        apparmor_parser --replace /etc/apparmor.d/kbk
 }
 
 # pods_use_everything: the most important abilities of Pods, which need different parts of the host.
@@ -1693,7 +1693,7 @@ pods_use_everything() {
 # other_system NAME: a short test for distributions that differ in security and in their programs.
 other_system() {
     echo "# rootless on $1"
-    data_dir=/home/tester/.local/share/konex
+    data_dir=/home/tester/.local/share/kubelik
     check "user manager starts with lingering" loginctl enable-linger tester
     sleep 2
     as_tester mkdir -p "$data_dir/images"
@@ -1701,43 +1701,43 @@ other_system() {
     if ls "$seed"/*.deb >/dev/null 2>&1; then
         check "uidmap can be installed" dpkg --install "$seed"/*.deb
     fi
-    check "installation as a user" as_tester /tmp/knx/install.sh
+    check "installation as a user" as_tester /tmp/kbk/install.sh
     if [ "$1" = ubuntu ]; then
         check "the doctor finds the missing profile" profile_is_missing
-        check "user unit restarts with the profile" as_tester systemctl --user restart konex.service
+        check "user unit restarts with the profile" as_tester systemctl --user restart kubelik.service
     fi
     wait_until_ready 0
     pods_use_everything 10080
     check "the status is ok" status_is_ok as_tester
-    check "the doctor finds no failure" as_tester knx doctor
-    check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes --delete-volumes
-    check "no leftovers are found" as_tester /tmp/knx/uninstall.sh --verify
+    check "the doctor finds no failure" as_tester kbk doctor
+    check "uninstallation as a user" as_tester /tmp/kbk/uninstall.sh --yes --delete-volumes
+    check "no leftovers are found" as_tester /tmp/kbk/uninstall.sh --verify
 
     echo "# rootful on $1"
-    data_dir=/var/lib/konex
+    data_dir=/var/lib/kubelik
     install -d -m 0700 "$data_dir" "$data_dir/images"
     cp "$seed"/images/*.tar "$data_dir/images/"
-    check "installation as root" /tmp/knx/install.sh
+    check "installation as root" /tmp/kbk/install.sh
     wait_until_ready 0
     pods_use_everything 80
     [ "$1" != ubuntu ] || check "containers have an AppArmor profile" confined_pod_runs
-    check "the status is ok" status_is_ok env KNX_MODE=rootful
-    check "the doctor finds no failure" knx doctor --mode rootful
+    check "the status is ok" status_is_ok env KBK_MODE=rootful
+    check "the doctor finds no failure" kbk doctor --mode rootful
     if [ "$failures" -gt 0 ]; then
-        journalctl -o cat -u konex.service | tail -n 40
+        journalctl -o cat -u kubelik.service | tail -n 40
         journalctl -o cat _TRANSPORT=audit _TRANSPORT=kernel | grep -i 'denied' | tail -n 20
     fi
-    check "uninstallation as root" /tmp/knx/uninstall.sh --yes --delete-volumes
-    check "no leftovers are found" /tmp/knx/uninstall.sh --verify
+    check "uninstallation as root" /tmp/kbk/uninstall.sh --yes --delete-volumes
+    check "no leftovers are found" /tmp/kbk/uninstall.sh --verify
 }
 
 # continue_after_reboot: run this script again whenever the machine starts.
 continue_after_reboot() {
     echo "$failures" >/root/failures
     cp "$0" /root/guest.sh
-    cat >/etc/systemd/system/konex-test.service <<'UNIT'
+    cat >/etc/systemd/system/kubelik-test.service <<'UNIT'
 [Unit]
-After=konex.service
+After=kubelik.service
 SuccessAction=poweroff
 FailureAction=poweroff
 
@@ -1750,7 +1750,7 @@ StandardError=inherit
 [Install]
 WantedBy=multi-user.target
 UNIT
-    systemctl --quiet enable konex-test.service
+    systemctl --quiet enable kubelik-test.service
     # The commands for the first boot must not run again.
     touch /etc/cloud/cloud-init.disabled
 }
@@ -1760,27 +1760,27 @@ benchmark_tests() {
     echo "# benchmark"
     install -d -m 0700 "$data_dir" "$data_dir/images"
     cp "$seed"/images/*.tar "$data_dir/images/"
-    check "installation as root" /tmp/knx/install.sh
+    check "installation as root" /tmp/kbk/install.sh
     wait_until_ready 0
-    check "the status is ok" status_is_ok env KNX_MODE=rootful
+    check "the status is ok" status_is_ok env KBK_MODE=rootful
     # The first start unpacks the runtime, whose pages then count as memory of the program.
-    systemctl restart konex.service
+    systemctl restart kubelik.service
     wait_until_ready 0
-    check "the status is ok after a restart" status_is_ok env KNX_MODE=rootful
+    check "the status is ok after a restart" status_is_ok env KBK_MODE=rootful
     sleep 10
     echo "baseline: memory: $(memory)"
     python3 -B "$seed/benchmark.py" "$data_dir" 127.0.0.1:6443 || failures=$((failures + 1))
     sleep 10
     echo "baseline: memory afterwards: $(memory)"
     check "the server and the runtime need less than 350 MB" memory_is_small
-    [ "$failures" -eq 0 ] || journalctl -o cat -u konex.service | tail -n 40
+    [ "$failures" -eq 0 ] || journalctl -o cat -u kubelik.service | tail -n 40
 }
 
 memory_is_small() {
     local text
     text=$(memory)
     echo "$text"
-    awk '{ for (i = 1; i < NF; i++) if ($i ~ /^(knx|containerd|slirp4netns)$/) sum += $(i + 1) }
+    awk '{ for (i = 1; i < NF; i++) if ($i ~ /^(kbk|containerd|slirp4netns)$/) sum += $(i + 1) }
         END { exit !(sum > 0 && sum < 350) }' <<<"$text"
 }
 
@@ -1807,10 +1807,10 @@ if [ "${1:-}" = after-reboot ]; then
     finish
 fi
 
-mkdir /tmp/knx
-tar -xzf "$seed/knx.tar.gz" -C /tmp/knx --strip-components 1
+mkdir /tmp/kbk
+tar -xzf "$seed/kbk.tar.gz" -C /tmp/kbk --strip-components 1
 install -m 0755 "$seed/kubectl" /usr/local/bin/
-PATH=/tmp/knx:$PATH
+PATH=/tmp/kbk:$PATH
 system=$(cat "$seed/system")
 if [ "$system" != debian ]; then
     other_system "$system"
@@ -1837,34 +1837,34 @@ check "cgroup v2 is in use" test -f /sys/fs/cgroup/cgroup.controllers
 check "unprivileged user namespaces work" as_tester unshare --user --map-root-user true
 
 echo "# rootful"
-check "knx reports its version" version_matches env
-check "rootful defaults" shows rootful /var/lib/konex knx config show --mode rootful
-check "rootless defaults" shows rootless /home/tester/.local/share/konex as_tester knx config show
+check "kbk reports its version" version_matches env
+check "rootful defaults" shows rootful /var/lib/kubelik kbk config show --mode rootful
+check "rootless defaults" shows rootless /home/tester/.local/share/kubelik as_tester kbk config show
 check "config commands create no state" \
-    test ! -e /var/lib/konex -a ! -e /home/tester/.local/share/konex
+    test ! -e /var/lib/kubelik -a ! -e /home/tester/.local/share/kubelik
 
 # The example configuration sets rootless mode, which the system unit must override.
-install -D -m 0644 /tmp/knx/config.example.json /etc/konex/config.json
-install -d -m 0700 /var/lib/konex /var/lib/konex/images
-cp "$seed"/images/*.tar /var/lib/konex/images/
+install -D -m 0644 /tmp/kbk/config.example.json /etc/kubelik/config.json
+install -d -m 0700 /var/lib/kubelik /var/lib/kubelik/images
+cp "$seed"/images/*.tar /var/lib/kubelik/images/
 interfaces=$(ls /sys/class/net)
 start=$(date +%s.%N)
-check "installation as root" /tmp/knx/install.sh
+check "installation as root" /tmp/kbk/install.sh
 echo "baseline: installation until the node is ready: $(wait_until_ready "$start")"
-check "system unit is valid" systemd-analyze verify /etc/systemd/system/konex.service
-check "system unit runs" systemctl is-active konex.service
-check "system unit starts with the host" systemctl is-enabled konex.service
-check "kubectl can use the rootful server" api_works /var/lib/konex env
-systemctl stop konex.service
+check "system unit is valid" systemd-analyze verify /etc/systemd/system/kubelik.service
+check "system unit runs" systemctl is-active kubelik.service
+check "system unit starts with the host" systemctl is-enabled kubelik.service
+check "kubectl can use the rootful server" api_works /var/lib/kubelik env
+systemctl stop kubelik.service
 start=$(date +%s.%N)
-systemctl start konex.service
+systemctl start kubelik.service
 echo "baseline: start until the node is ready: $(wait_until_ready "$start")"
 sleep 5
 echo "baseline: memory: $(memory)"
 start=$(date +%s.%N)
 check "pods run" pods_run
 echo "baseline: three pods: $(wait_until_ready "$start")"
-check "the status is ok after the installation" status_is_ok env KNX_MODE=rootful
+check "the status is ok after the installation" status_is_ok env KBK_MODE=rootful
 check "a pod answers at its address" pod_answers
 check "the host has no nftables" bash -c '! command -v nft'
 check "a pod answers at its host port" host_port_answers
@@ -1873,8 +1873,8 @@ check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/mem
 check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
 check "pods use ConfigMaps and Secrets" configuration_works
 # Other checks use the time until the rules return.
-for nft in /var/lib/konex/runtime/*/bin/nft; do
-    "$nft" delete table ip konex
+for nft in /var/lib/kubelik/runtime/*/bin/nft; do
+    "$nft" delete table ip kubelik
 done
 check "probes work" probes_work
 check "HTTPS probes work" https_probes_work
@@ -1890,7 +1890,7 @@ check "removed firewall rules return" rules_return "$nft"
 check "Services lead to their Pods" services_lead_to_pods
 check "Pods find Services by name" names_resolve
 check "names resolve during an update of the DNS server" names_resolve_during_update
-check "the status shows changes of add-ons" changes_are_reported env KNX_MODE=rootful
+check "the status shows changes of add-ons" changes_are_reported env KBK_MODE=rootful
 check "usage is measured and leads to more Pods" usage_is_measured
 check "charts are installed" charts_work
 check "Services follow the address of the host" address_changes
@@ -1906,41 +1906,41 @@ check "namespaces can limit the privileges of Pods" pod_security_works
 check "containers use seccomp profiles" profiles_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
-check "system unit restarts" restarts_quickly systemctl restart konex.service
-check "kubectl can use the restarted server" api_works /var/lib/konex env
+check "system unit restarts" restarts_quickly systemctl restart kubelik.service
+check "kubectl can use the restarted server" api_works /var/lib/kubelik env
 check "containers continue after a restart" same_containers "$running"
 check "a pod still answers at its address" pod_answers
 check "Services continue after a restart" services_continue
 check "volumes disappear with their claim" volumes_disappear
 check "pods can be deleted" pods_are_deleted
-check "add-ons can be disabled" addons_can_be_disabled /etc/konex/config.json \
-    systemctl restart konex.service
+check "add-ons can be disabled" addons_can_be_disabled /etc/kubelik/config.json \
+    systemctl restart kubelik.service
 check "deleted pods leave nothing behind" nothing_remains
 check "a regular user cannot read the rootful state" \
-    bash -c '! runuser -u tester -- ls /var/lib/konex'
-check "system unit stops" systemctl stop konex.service
+    bash -c '! runuser -u tester -- ls /var/lib/kubelik'
+check "system unit stops" systemctl stop kubelik.service
 check "the server stopped cleanly" \
-    test "$(systemctl show --property Result --value konex.service)" = success
+    test "$(systemctl show --property Result --value kubelik.service)" = success
 check "the port is closed" port_is_closed
-echo '{"api": {"port": 0}}' >/etc/konex/config.json
+echo '{"api": {"port": 0}}' >/etc/kubelik/config.json
 check "system unit rejects an invalid configuration" \
-    bash -c '! systemctl start konex.service && journalctl -u konex.service -o cat | grep "api.port: must be at least 1"'
-systemctl stop konex.service
+    bash -c '! systemctl start kubelik.service && journalctl -u kubelik.service -o cat | grep "api.port: must be at least 1"'
+systemctl stop kubelik.service
 
 echo "# uninstall as root"
 updates=/srv/updates
-key=$(python3 "$seed/publish.py" "$updates" 9.0.0 "$seed/knx-9.0.0-linux-amd64.tar.gz")
-cat >/etc/konex/config.json <<CONFIG
+key=$(python3 "$seed/publish.py" "$updates" 9.0.0 "$seed/kbk-9.0.0-linux-amd64.tar.gz")
+cat >/etc/kubelik/config.json <<CONFIG
 {
   "auditLog": "changes",
   "datastore": {"snapshotIntervalMinutes": 1},
   "updates": {"source": "$updates", "publicKey": "$key"}
 }
 CONFIG
-binary=/usr/local/bin/knx
+binary=/usr/local/bin/kbk
 # The checks started the unit more often than its limit allows.
-systemctl reset-failed konex.service
-systemctl start konex.service || journalctl -u konex.service -o cat -n 20
+systemctl reset-failed kubelik.service
+systemctl start kubelik.service || journalctl --no-pager -u kubelik.service -o cat -n 20
 check "pods run again" pods_run
 check "a volume is in use" eval "keeper_runs && keep_file"
 running=$(containers)
@@ -1965,41 +1965,41 @@ echo 9.0.0 >"$updates/channels/stable"
 check "a pod that uses too much disk space ends" large_pods_end
 check "a full disk ends the pod that filled it" full_disk_is_cleaned
 check "the other containers continue" same_containers "$running"
-check "the doctor finds no failure" knx doctor --mode rootful --config /etc/konex/config.json
+check "the doctor finds no failure" kbk doctor --mode rootful --config /etc/kubelik/config.json
 check "a bundle for debugging contains no secrets" bundle_is_safe
 check "leftovers are found before uninstalling" leftovers_are_found
-check "uninstalling needs a confirmation" bash -c '! /tmp/knx/uninstall.sh'
-check "reset refuses while the server runs" bash -c '! knx reset --yes --mode rootful'
+check "uninstalling needs a confirmation" bash -c '! /tmp/kbk/uninstall.sh'
+check "reset refuses while the server runs" bash -c '! kbk reset --yes --mode rootful'
 # The host has no program of its own to inspect its firewall.
 nft=/tmp/nft
-cp /var/lib/konex/runtime/*/bin/nft "$nft"
-check "uninstallation as root" /tmp/knx/uninstall.sh --yes
+cp /var/lib/kubelik/runtime/*/bin/nft "$nft"
+check "uninstallation as root" /tmp/kbk/uninstall.sh --yes
 check "volumes stay after uninstalling" \
-    grep -r kept /var/lib/konex/storage --include file
-check "no leftovers are found after uninstalling" /tmp/knx/uninstall.sh --verify
-rm -r /var/lib/konex/images /var/lib/konex/storage && rmdir /var/lib/konex
+    grep -r kept /var/lib/kubelik/storage --include file
+check "no leftovers are found after uninstalling" /tmp/kbk/uninstall.sh --verify
+rm -r /var/lib/kubelik/images /var/lib/kubelik/storage && rmdir /var/lib/kubelik
 check "nothing remains after uninstalling" host_is_clean
 
 echo "# rootless"
-check "knx reports its version" version_matches as_tester
+check "kbk reports its version" version_matches as_tester
 check "user manager starts with lingering" loginctl enable-linger tester
 for _ in $(seq 50); do
     as_tester systemctl --user show-environment >/dev/null 2>&1 && break
     sleep 0.1
 done
-check "installation as a user" as_tester /tmp/knx/install.sh
-check "user unit is valid" as_tester systemd-analyze --user verify "$units/konex.service"
-check "user unit runs" as_tester systemctl --user is-active konex.service
-check "kubectl can use the rootless server" api_works /home/tester/.local/share/konex as_tester
+check "installation as a user" as_tester /tmp/kbk/install.sh
+check "user unit is valid" as_tester systemd-analyze --user verify "$units/kubelik.service"
+check "user unit runs" as_tester systemctl --user is-active kubelik.service
+check "kubectl can use the rootless server" api_works /home/tester/.local/share/kubelik as_tester
 check "pods can be managed in the rootless server" \
-    pods_work /home/tester/.local/share/konex as_tester
-check "user unit stops" as_tester systemctl --user stop konex.service
+    pods_work /home/tester/.local/share/kubelik as_tester
+check "user unit stops" as_tester systemctl --user stop kubelik.service
 check "the port is closed" port_is_closed
 
 echo "# rootless with uidmap"
-data_dir=/home/tester/.local/share/konex
+data_dir=/home/tester/.local/share/kubelik
 node_explains_problem() {
-    as_tester systemctl --user start konex.service
+    as_tester systemctl --user start kubelik.service
     for _ in $(seq 50); do
         admin describe node | grep 'newuidmap is not installed' && return
         sleep 0.1
@@ -2011,7 +2011,7 @@ check "the node explains why it cannot run pods" node_explains_problem
 check "uidmap can be installed" dpkg --install "$seed"/*.deb
 as_tester mkdir -p "$data_dir/images"
 install -o tester -m 0644 "$seed"/images/*.tar "$data_dir/images/"
-check "user unit restarts" as_tester systemctl --user restart konex.service
+check "user unit restarts" as_tester systemctl --user restart kubelik.service
 wait_until_ready 0 >/dev/null
 sleep 5
 echo "baseline: rootless memory: $(memory)"
@@ -2039,28 +2039,28 @@ check "namespaces can limit the privileges of rootless Pods" pod_security_works
 check "rootless containers use seccomp profiles" profiles_work
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
-check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service
+check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart kubelik.service
 check "rootless containers continue after a restart" same_containers "$running"
 check "a rootless pod still answers at its host port" host_port_answers
 check "Services of rootless pods continue after a restart" services_continue
 check "volumes of rootless Pods disappear with their claim" volumes_disappear
-as_tester mkdir -p /home/tester/.config/konex
+as_tester mkdir -p /home/tester/.config/kubelik
 echo "{\"updates\": {\"source\": \"$updates\", \"publicKey\": \"$key\", \"automatic\": true}}" |
-    as_tester tee /home/tester/.config/konex/config.json >/dev/null
-binary=/home/tester/.local/bin/knx
+    as_tester tee /home/tester/.config/kubelik/config.json >/dev/null
+binary=/home/tester/.local/bin/kbk
 running=$(containers)
-as_tester systemctl --user restart konex.service
+as_tester systemctl --user restart kubelik.service
 check "an automatic upgrade works in rootless mode" automatic_upgrade_works
 check "rootless containers continue with another version" same_containers "$running"
-rm /home/tester/.config/konex/config.json
+rm /home/tester/.config/kubelik/config.json
 check "a rollback works in rootless mode" rootless_rollback_works
 check "rootless pods can be deleted" pods_are_deleted
 check "the host port is closed" bash -c '! (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null'
 check "add-ons can be disabled in rootless mode" \
-    addons_can_be_disabled /home/tester/.config/konex/config.json \
-    as_tester systemctl --user restart konex.service
+    addons_can_be_disabled /home/tester/.config/kubelik/config.json \
+    as_tester systemctl --user restart kubelik.service
 check "deleted rootless pods leave nothing behind" nothing_remains
-rm /home/tester/.config/konex/config.json
+rm /home/tester/.config/kubelik/config.json
 as_tester mkdir /home/tester/out
 check "rootless pods can record their end" recording_pods_run /home/tester/out
 check "the user session ends and starts" systemctl restart "user@$(id -u tester).service"
@@ -2068,9 +2068,9 @@ check "rootless pods end in order with the session, and return" \
     recorded_pods_return /home/tester/out
 rm -r /home/tester/out
 check "a rootless volume is in use" eval "keeper_runs && keep_file"
-check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes --delete-volumes
+check "uninstallation as a user" as_tester /tmp/kbk/uninstall.sh --yes --delete-volumes
 check "volumes are gone if this is wanted" test ! -e "$data_dir/storage"
-check "no leftovers are found in rootless mode" as_tester /tmp/knx/uninstall.sh --verify
+check "no leftovers are found in rootless mode" as_tester /tmp/kbk/uninstall.sh --verify
 as_tester rm -r "$data_dir"
 as_tester rmdir /home/tester/.local/share /home/tester/.local/bin /home/tester/.local
 check "nothing remains after uninstalling as a user" host_is_clean
@@ -2080,11 +2080,11 @@ if [ "$failures" -gt 0 ]; then
 fi
 
 echo "# reboot"
-data_dir=/var/lib/konex
+data_dir=/var/lib/kubelik
 install -d -m 0700 "$data_dir" "$data_dir/images"
 cp "$seed"/images/*.tar "$data_dir/images/"
 mkdir /root/out
-check "installation as root again" /tmp/knx/install.sh
+check "installation as root again" /tmp/kbk/install.sh
 check "pods can record their end" recording_pods_run /root/out
 continue_after_reboot
 systemctl reboot

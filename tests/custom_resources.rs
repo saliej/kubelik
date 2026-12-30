@@ -1,10 +1,10 @@
 //! Types that users define, without HTTP.
 
-use konex::api::{
+use kubelik::api::{
     ApiError, CUSTOM_RESOURCE_DEFINITIONS, DeleteOptions, Deleted, FieldValidation, Filter,
     NAMESPACES, Part, PatchType, Registry, Resource, RowObject, Scope, table,
 };
-use konex::datastore::Store;
+use kubelik::datastore::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -104,7 +104,7 @@ fn widget(name: &str) -> Value {
 impl Fixture {
     fn empty() -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
         Self {
             registry,
@@ -351,7 +351,7 @@ fn versions_show_the_same_objects() {
     }
 
     // Writing an object without a change moves it to the new version.
-    let key = konex::datastore::ResourceKey::new(GROUP, "widgets", "default", "a");
+    let key = kubelik::datastore::ResourceKey::new(GROUP, "widgets", "default", "a");
     let stored = || {
         let object = fixture.registry.store().get(&key).expect("get");
         object.expect("object").value["apiVersion"].clone()

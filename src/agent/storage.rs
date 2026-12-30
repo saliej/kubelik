@@ -32,9 +32,9 @@ use crate::controllers::{
 use crate::{files, tree};
 
 /// The name in StorageClasses.
-const PROVISIONER: &str = "konex.dev/local-path";
+const PROVISIONER: &str = "kubelik.dev/local-path";
 /// Keeps a volume until its directory is gone.
-const FINALIZER: &str = "konex.dev/local-path";
+const FINALIZER: &str = "kubelik.dev/local-path";
 const WATCHED: [&Resource; 3] = [
     &PERSISTENT_VOLUME_CLAIMS,
     &PERSISTENT_VOLUMES,
@@ -324,7 +324,7 @@ impl Node {
                 .is_some_and(|rest| rest.starts_with('_'))
         });
         if !path.is_absolute() || !is_own {
-            return Err(io::Error::other("this is not a directory from Konex"));
+            return Err(io::Error::other("this is not a directory from kubelik"));
         }
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -410,7 +410,7 @@ fn expand(registry: &Registry, claim: &Value, volume: &Value) -> Result<(), ApiE
             change,
         )?;
         let (kind, reason) = (EventKind::Normal, "FileSystemResizeSuccessful");
-        let message = "The volume has the new size. Konex does not enforce it.";
+        let message = "The volume has the new size. kubelik does not enforce it.";
         record(registry, claim, PROVISIONER, kind, reason, message);
     }
     Ok(())
@@ -501,7 +501,7 @@ fn show_usage(
     let capacity = quantity(at(volume, &["spec", "capacity", "storage"])).unwrap_or(0.0);
     if used as f64 > capacity {
         let message = format!(
-            "The files take more than the {} that the volume should have. Konex does not limit \
+            "The files take more than the {} that the volume should have. kubelik does not limit \
              them, but they can fill the disk.",
             quantity_text("storage", capacity)
         );

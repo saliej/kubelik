@@ -19,7 +19,7 @@ case $arch in
         ;;
 esac
 
-stage=$(mktemp -d "${TMPDIR:-/tmp}/konex-nft.XXXXXX")
+stage=$(mktemp -d "${TMPDIR:-/tmp}/kubelik-nft.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 # shellcheck source=scripts/zig.sh
 . scripts/zig.sh

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use konex::api::{
+use kubelik::api::{
     API_SERVICES, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
     CUSTOM_RESOURCE_DEFINITIONS, Caller, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
     ENDPOINTS, EVENTS, FieldValidation, Filter, HORIZONTAL_POD_AUTOSCALERS, JOBS, NAMESPACES,
@@ -11,12 +11,12 @@ use konex::api::{
     RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
     STORAGE_CLASSES, Scope,
 };
-use konex::auth::{Authority, Issuer};
-use konex::config::AddonsConfig;
-use konex::controllers::{Autoscaling, MetricSource, Settings, reconcile};
-use konex::datastore::Store;
-use konex::pki;
-use konex::usage::{ContainerCounter, Counter, Meter, Reading};
+use kubelik::auth::{Authority, Issuer};
+use kubelik::config::AddonsConfig;
+use kubelik::controllers::{Autoscaling, MetricSource, Settings, reconcile};
+use kubelik::datastore::Store;
+use kubelik::pki;
+use kubelik::usage::{ContainerCounter, Counter, Meter, Reading};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
@@ -73,7 +73,7 @@ fn image(image: &str) -> Value {
 impl Cluster {
     fn empty() -> Self {
         let dir = tempfile::tempdir().expect("create temp directory");
-        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let store = Store::open(&dir.path().join("kubelik.db")).expect("open datastore");
         let (_, key) = pki::token_key(dir.path()).expect("create key");
         let meter = Arc::new(Meter::default());
         Self {
@@ -1988,7 +1988,7 @@ fn add_ons_follow_the_configuration() {
     assert_eq!(service["spec"]["clusterIP"], "10.43.0.10");
     assert!(find(&cluster, &DEPLOYMENTS, "traefik").is_some());
 
-    // Users can change objects, until Konex has another version of them.
+    // Users can change objects, until kubelik has another version of them.
     let patch = |change: Value| {
         let merge = PatchType::Merge;
         let ignore = FieldValidation::Ignore;
@@ -2005,7 +2005,7 @@ fn add_ons_follow_the_configuration() {
     patch(json!({"spec": {"replicas": 2}}));
     cluster.settle();
     assert_eq!(replicas(&cluster), 2);
-    patch(json!({"metadata": {"annotations": {"konex.dev/version": "old"}}}));
+    patch(json!({"metadata": {"annotations": {"kubelik.dev/version": "old"}}}));
     cluster.settle();
     assert_eq!(replicas(&cluster), 1);
 

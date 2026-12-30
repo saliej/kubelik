@@ -162,7 +162,7 @@ async fn get(
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
     let request = Request::get(path)
         .header(HOST, authority.as_str())
-        .header(USER_AGENT, "knx")
+        .header(USER_AGENT, "kbk")
         .body(Empty::<Bytes>::new())?;
     let slow = |_| "the server does not answer";
     let response = timeout(TIMEOUT, sender.send_request(request))

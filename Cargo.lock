@@ -880,7 +880,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "konex"
+name = "kubelik"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",

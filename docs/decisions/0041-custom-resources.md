@@ -5,7 +5,7 @@
 
 ## Context
 
-Operators define their own types with CustomResourceDefinitions. The API of Konex knew only types that are part
+Operators define their own types with CustomResourceDefinitions. The API of kubelik knew only types that are part
 of the program. Clients such as kubectl and controllers expect that a custom type behaves like any other, and that
 wrong objects are refused with the same messages as upstream.
 

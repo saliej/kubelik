@@ -1,4 +1,4 @@
-//! `knx debug`: collects what somebody else needs to find a problem.
+//! `kbk debug`: collects what somebody else needs to find a problem.
 //!
 //! The archive contains neither Secrets nor private keys. Values that often are passwords are
 //! removed as well.
@@ -30,12 +30,12 @@ const MESSAGES: &str = "5000";
 /// How long a program may take. For example, `df` waits forever for some network file systems.
 const PROGRAM_TIMEOUT: Duration = Duration::from_secs(20);
 const HIDDEN: &str = "[hidden]";
-/// Annotations that Konex and Kubernetes write. Others can contain anything.
+/// Annotations that kubelik and Kubernetes write. Others can contain anything.
 const KNOWN_ANNOTATIONS: [&str; 9] = [
     "batch.kubernetes.io/",
     "deployment.kubernetes.io/",
     "deprecated.daemonset.template.generation",
-    "konex.dev/",
+    "kubelik.dev/",
     "kubectl.kubernetes.io/restartedAt",
     "meta.helm.sh/",
     "pv.kubernetes.io/",
@@ -64,7 +64,7 @@ const OBJECTS: [(&str, &str); 18] = [
         "networkpolicies",
         "/apis/networking.k8s.io/v1/networkpolicies",
     ),
-    ("helmcharts", "/apis/helm.konex.dev/v1/helmcharts"),
+    ("helmcharts", "/apis/helm.kubelik.dev/v1/helmcharts"),
 ];
 /// Files that describe the machine.
 const FILES: [&str; 10] = [
@@ -86,7 +86,7 @@ pub fn collect(
     destination: &Path,
     now: OffsetDateTime,
 ) -> io::Result<PathBuf> {
-    let name = format!("konex-debug-{}", file_time(now));
+    let name = format!("kubelik-debug-{}", file_time(now));
     let path = if destination.is_dir() {
         destination.join(format!("{name}.tar.gz"))
     } else {
@@ -133,7 +133,7 @@ struct Bundle {
 
 impl Bundle {
     fn fill(&mut self, config: &EffectiveConfig) -> io::Result<()> {
-        self.add("version.txt", format!("knx {VERSION}\n").as_bytes())?;
+        self.add("version.txt", format!("kbk {VERSION}\n").as_bytes())?;
         self.add_json("config.json", &json!(config))?;
         let checks = doctor::examine(config);
         self.add("doctor.txt", doctor::describe(&checks).as_bytes())?;
@@ -155,11 +155,11 @@ impl Bundle {
             Mode::Rootless => &["--user"],
             Mode::Rootful => &[],
         };
-        let unit = ["--unit", "konex"];
+        let unit = ["--unit", "kubelik"];
         let journal = ["--no-pager", "--output", "short-iso", "--lines", MESSAGES];
         let messages = run("journalctl", &[user, &unit, &journal].concat());
-        self.add("logs/konex.log", &messages)?;
-        let show = [user, &["--no-pager", "status", "konex"]].concat();
+        self.add("logs/kubelik.log", &messages)?;
+        let show = [user, &["--no-pager", "status", "kubelik"]].concat();
         self.add("logs/systemd.txt", &run("systemctl", &show))?;
         let log = config.data_dir.join("agent/containerd.log");
         if let Ok(contents) = read_end(&log) {

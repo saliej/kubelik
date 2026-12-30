@@ -1,4 +1,4 @@
-# ADR 0001: Implement Konex in Rust
+# ADR 0001: Implement kubelik in Rust
 
 - **Status:** Accepted
 - **Date:** 2026-12-29
@@ -12,9 +12,9 @@ already implemented in Rust.
 
 ## Decision
 
-All Konex-owned code is implemented in Rust:
+All kubelik-owned code is implemented in Rust:
 
-- `knx` CLI and configuration resolution.
+- `kbk` CLI and configuration resolution.
 - Kubernetes-compatible API server semantics (discovery, REST, watch, storage, admission
   invocation).
 - Scheduler, controllers, and the kubelet-like agent.
@@ -22,7 +22,7 @@ All Konex-owned code is implemented in Rust:
 
 Resources schemas are taken from the `k8s-openapi` crate (pinned baseline) instead of being
 hand-modeled, so JSON field names and types stay aligned with upstream. The crate does not
-provide defaulting or validation; Konex implements both (see ADR 0004).
+provide defaulting or validation; kubelik implements both (see ADR 0004).
 
 Runtime dependencies that are external programs remain bundled binaries: containerd, runc,
 CNI plugins, and (if a Rust Helm renderer is not viable) the Helm CLI. These are executed as
@@ -30,7 +30,7 @@ child processes; no Go Kubernetes control-plane binaries are embedded.
 
 ## Consequences
 
-- One language and toolchain for all Konex code, with a smaller artifact than a combined
+- One language and toolchain for all kubelik code, with a smaller artifact than a combined
   Go/Rust payload.
 - Full control over footprint, startup behavior, supervision, and lifecycle commands.
 - The control plane is now much larger than the original upstream-reuse plan. v1 targets a

@@ -30,7 +30,7 @@ const CHECK_AFTER_ERROR: Duration = Duration::from_hours(1);
 /// The part of the status that is about versions.
 pub(crate) const UPDATES: &str = "updates";
 /// The service that installs a new version, which must not end together with the server.
-const UNIT: &str = "konex-upgrade";
+const UNIT: &str = "kubelik-upgrade";
 
 /// A new version that has to show that it works.
 pub(crate) struct Trial {
@@ -56,7 +56,7 @@ pub(crate) fn save_state(data_dir: &Path) {
         return;
     }
     // Another server can still run.
-    let Ok(_lock) = datastore::lock(&data_dir.join("konex.db")) else {
+    let Ok(_lock) = datastore::lock(&data_dir.join("kubelik.db")) else {
         return;
     };
     if let Err(error) = keep_last_state(data_dir, &mut state) {
@@ -78,7 +78,7 @@ impl Trial {
         let result = match state.phase {
             Phase::Trial if is_new => {
                 info!(
-                    "Konex {VERSION} is on trial; {} returns if it does not work",
+                    "kubelik {VERSION} is on trial; {} returns if it does not work",
                     state.from.version
                 );
                 return Some(Self {
@@ -94,7 +94,7 @@ impl Trial {
             }
             Phase::Reverting if is_new && previous(&state.program).exists() => {
                 error!(
-                    "Konex {VERSION} did not work, but {} cannot return; run knx rollback to try \
+                    "kubelik {VERSION} did not work, but {} cannot return; run kbk rollback to try \
                      it again, and see its message",
                     state.from.version
                 );
@@ -135,7 +135,7 @@ impl Trial {
                 self.state.problem = None;
                 match self.state.write(&self.data_dir) {
                     Ok(()) => {
-                        info!("Konex {VERSION} works; the upgrade is complete");
+                        info!("kubelik {VERSION} works; the upgrade is complete");
                         return std::future::pending().await;
                     }
                     Err(error) => warn!("cannot confirm the upgrade: {error}"),
@@ -269,7 +269,7 @@ pub(crate) async fn check_regularly(config: ResolvedConfig, updates: std::sync::
             Ok(version) if super::source::is_newer(&version) => {
                 let version = version.to_string();
                 if known.as_ref() != Some(&version) {
-                    info!("Konex {version} is available");
+                    info!("kubelik {version} is available");
                 }
                 updates.set(Some(Ok(version.clone())));
                 if settings.automatic {
@@ -292,13 +292,13 @@ pub(crate) async fn check_regularly(config: ResolvedConfig, updates: std::sync::
     }
 }
 
-/// Start `knx upgrade` outside of this service.
+/// Start `kbk upgrade` outside of this service.
 async fn install(config: &ResolvedConfig, version: &str) {
     let data_dir = &config.effective.data_dir;
     match Upgrade::read(data_dir) {
         // It would fail in the same way.
         Ok(Some(last)) if last.phase == Phase::Reverted && last.to.version == version => {
-            return info!("not installing Konex {version}, because it did not work before");
+            return info!("not installing kubelik {version}, because it did not work before");
         }
         Ok(Some(last)) if last.phase == Phase::Trial => return,
         _ => {}
@@ -314,7 +314,7 @@ async fn install(config: &ResolvedConfig, version: &str) {
     let Ok(program) = std::env::current_exe() else {
         return warn!("the program of the server is gone");
     };
-    info!("installing Konex {version}; journalctl shows more for the unit {UNIT}");
+    info!("installing kubelik {version}; journalctl shows more for the unit {UNIT}");
     let is_user = config.effective.mode == crate::config::Mode::Rootless;
     let mut command = Command::new("systemd-run");
     command
@@ -323,7 +323,7 @@ async fn install(config: &ResolvedConfig, version: &str) {
     // The settings of this service can come from its environment.
     let is_setting = |name: &str| {
         ["SSL_CERT_FILE", "SSL_CERT_DIR"].contains(&name)
-            || name.starts_with("KNX_")
+            || name.starts_with("KBK_")
             || name.starts_with("XDG_")
     };
     for (name, value) in std::env::vars() {
@@ -376,7 +376,7 @@ mod tests {
             phase,
             from: release(from),
             to: release(to),
-            program: "/missing/knx".into(),
+            program: "/missing/kbk".into(),
             snapshot: PathBuf::new(),
             required: vec!["node".to_owned(), "dns".to_owned(), "gone".to_owned()],
             health_timeout_seconds: 0,
@@ -392,7 +392,7 @@ mod tests {
         let directory = directory.path();
         let begin = |phase, from: &str, to: &str, is_next: bool| {
             let mut state = state(phase, from, to);
-            state.program = directory.join("knx");
+            state.program = directory.join("kbk");
             let next = next(&state.program);
             if is_next {
                 std::fs::write(&next, "").expect("write");
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(begin(Phase::Confirmed, old, "9.0.0", false), (false, None));
         // Without the previous program, there is no way back.
         assert_eq!(begin(Phase::Reverting, old, VERSION, false), (false, None));
-        std::fs::write(directory.join("knx.previous"), "").expect("write");
+        std::fs::write(directory.join("kbk.previous"), "").expect("write");
         assert_eq!(
             begin(Phase::Reverting, old, VERSION, false),
             (false, Some(Phase::Reverting))

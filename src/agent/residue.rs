@@ -1,4 +1,4 @@
-//! Finds what Konex can leave behind on a host.
+//! Finds what kubelik can leave behind on a host.
 
 use std::fs;
 use std::io;
@@ -51,13 +51,13 @@ pub fn residue(settings: &Settings) -> io::Result<Vec<String>> {
     let names = fs::read_dir(NETWORKS).into_iter().flatten().flatten();
     found.extend(names.filter_map(|entry| {
         let name = entry.file_name().to_string_lossy().into_owned();
-        name.starts_with("konex-")
+        name.starts_with("kubelik-")
             .then(|| format!("the network of a pod in {NETWORKS}/{name}"))
     }));
     let table = fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
     found.extend(addresses(&table));
     if has_rules(settings)? {
-        found.push("the firewall table \"ip konex\"".to_owned());
+        found.push("the firewall table \"ip kubelik\"".to_owned());
     }
     for path in ["kubepods.slice", "kubepods"] {
         let events = Path::new("/sys/fs/cgroup").join(path).join("cgroup.events");
@@ -99,7 +99,7 @@ fn has_rules(settings: &Settings) -> io::Result<bool> {
     let tables = settings.payload.run("nft", &["list", "tables"]);
     let tables = tables
         .map_err(|error| io::Error::other(format!("cannot look for firewall rules: {error}")))?;
-    Ok(tables.lines().any(|line| line == "table ip konex"))
+    Ok(tables.lines().any(|line| line == "table ip kubelik"))
 }
 
 #[cfg(test)]
@@ -107,7 +107,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn addresses_of_konex_are_found() {
+    fn addresses_of_kubelik_are_found() {
         let table = |address: &str| format!("Main:\n     |-- {address}\n        /32 host LOCAL\n");
         for address in ["192.168.1.2", "10.42.0.1", "10.43.0.10"] {
             assert_eq!(addresses(&table(address)), None);
