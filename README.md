@@ -1,4 +1,9 @@
-# kubelik
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/kubelik-dark.svg">
+    <img src="docs/images/kubelik-light.svg" alt="kubelik" width="320">
+  </picture>
+</h1>
 
 kubelik is a lightweight Kubernetes distribution for your own machine. One program, `kbk`, contains everything: the
 API, controllers, a scheduler, a node with containerd, networking, DNS, an Ingress controller, storage, and
