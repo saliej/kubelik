@@ -7,6 +7,7 @@ mod autoscaling;
 mod batch;
 mod conditions;
 pub(crate) mod configuration;
+mod conversion;
 pub(crate) mod cron;
 pub(crate) mod custom;
 mod disruption;
@@ -378,15 +379,6 @@ impl Registry {
         Rules::new(resource, &self.types())
     }
 
-    /// Bring a stored object into the version of a type. Objects without a definition stay as they
-    /// are.
-    pub(crate) fn present(&self, resource: &'static Resource, object: Value) -> Value {
-        match self.rules(resource) {
-            Ok(rules) => rules.present(object),
-            Err(_) => object,
-        }
-    }
-
     /// Decide about the names in all definitions of types, and let the server use them.
     fn settle_definitions(&self) -> Result<(), ApiError> {
         if self.store.is_dry_run() {
@@ -576,29 +568,39 @@ impl Registry {
 
     pub fn get(&self, scope: &Scope, name: &str) -> Result<Value, ApiError> {
         let rules = self.rules(scope.resource)?;
-        Ok(rules.present(to_document(self.find(scope, name)?)))
+        self.present_one(&rules, to_document(self.find(scope, name)?))
     }
 
     /// Return the matching objects and the revision of the list.
     pub fn list(&self, scope: &Scope, filter: &Filter) -> Result<(Vec<Value>, Revision), ApiError> {
         let rules = self.rules(scope.resource)?;
         let list = self.store.list(&scope.selector())?;
-        let documents = list.items.into_iter().map(to_document);
-        let documents = documents.map(|document| rules.present(document));
+        let documents = list.items.into_iter().map(to_document).collect();
+        let documents = self.present_with(&rules, documents)?;
         Ok((
             documents
+                .into_iter()
                 .filter(|document| filter.matches(document))
                 .collect(),
             list.revision,
         ))
     }
 
+    /// Return all objects as they are stored, which can be in any version.
+    pub(crate) fn list_stored(&self, resource: &'static Resource) -> Result<Vec<Value>, ApiError> {
+        let scope = Scope {
+            resource,
+            namespace: None,
+        };
+        let objects = self.store.list(&scope.selector())?.items;
+        Ok(objects.into_iter().map(to_document).collect())
+    }
+
     /// Get the objects whose names start with this text.
     pub(crate) fn list_prefix(&self, scope: &Scope, prefix: &str) -> Result<Vec<Value>, ApiError> {
         let rules = self.rules(scope.resource)?;
         let objects = self.store.list_prefix(&scope.selector(), prefix)?;
-        let documents = objects.into_iter().map(to_document);
-        Ok(documents.map(|document| rules.present(document)).collect())
+        self.present_with(&rules, objects.into_iter().map(to_document).collect())
     }
 
     /// Get a part of a list, or the list as of an earlier revision.
@@ -619,8 +621,8 @@ impl Registry {
             .store
             .list_part(&scope.selector(), page.revision, after)
             .map_err(|error| page.explain(error))?;
-        let documents = list.items.into_iter().map(to_document);
-        let documents = documents.map(|document| rules.present(document));
+        let documents = list.items.into_iter().map(to_document).collect();
+        let documents = self.present_with(&rules, documents)?.into_iter();
         let documents = documents.filter(|document| filter.matches(document));
         Ok(page.cut(documents.collect(), list.revision, filter.is_empty()))
     }
@@ -718,7 +720,9 @@ impl Registry {
         }
 
         let is_asking = self.has_validating(&request);
+        let is_converted = self.needs_webhook(&rules);
         let mut is_admitted = false;
+        let mut converted = None;
         let mut attempt = 0;
         loop {
             // Held until the object is stored, so that the namespace cannot disappear in between.
@@ -766,7 +770,7 @@ impl Registry {
             }
             self.check_namespace(scope, if generated { &prefix } else { &name })?;
             guard(&document, None)?;
-            if is_asking && !is_admitted {
+            if (is_asking || is_converted) && !is_admitted {
                 // Webhooks can use the API, so that they must not wait for this request. The checks
                 // are repeated afterwards.
                 drop(services);
@@ -776,6 +780,9 @@ impl Registry {
                     ..request.clone()
                 };
                 self.validate_with_hooks(&request, Some(&document), &mut warnings)?;
+                if is_converted {
+                    converted = Some(self.to_stored(&rules, document.clone())?);
+                }
                 is_admitted = true;
                 continue;
             }
@@ -783,8 +790,10 @@ impl Registry {
             if quotas.is_some() {
                 self.check_quotas(scope, &document, None)?;
             }
-            let mut stored = document.clone();
-            rules.store(&mut stored);
+            let stored = match converted.take() {
+                Some(stored) => stored,
+                None => self.to_stored(&rules, document.clone())?,
+            };
             match self.store.create(&scope.key(&name), stored) {
                 Ok(object) => {
                     if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
@@ -792,8 +801,10 @@ impl Registry {
                     } else if is_configuration(resource) {
                         self.settle_hooks()?;
                     }
+                    // Another webhook call must not keep others waiting.
+                    drop((quotas, services, namespaces));
                     return Ok(Written {
-                        object: rules.present(to_document(object)),
+                        object: self.present_one(&rules, to_document(object))?,
                         warnings,
                         is_new: true,
                     });
@@ -1039,8 +1050,14 @@ impl Registry {
             self.finish_others(scope)?;
         }
         Ok(match deleted {
-            Deleted::Removed(document) => Deleted::Removed(rules.present(document)),
-            Deleted::Terminating(document) => Deleted::Terminating(rules.present(document)),
+            // It is too late for an error.
+            Deleted::Removed(document) => Deleted::Removed(
+                self.present_one(&rules, document.clone())
+                    .unwrap_or(document),
+            ),
+            Deleted::Terminating(document) => {
+                Deleted::Terminating(self.present_one(&rules, document)?)
+            }
         })
     }
 
@@ -1308,7 +1325,7 @@ impl Registry {
             let object = self.find(scope, name)?;
             let (key, revision) = (object.key.clone(), object.revision);
             let is_current = rules.is_current(&object.value);
-            let old = rules.present(to_document(object));
+            let old = self.present_one(&rules, to_document(object))?;
             let (mut changed, is_applied) = match change(&old)? {
                 Edit::Applied(document) => (document, true),
                 Edit::Other(document) => (document, false),
@@ -1408,7 +1425,7 @@ impl Registry {
             }
 
             remove_metadata(&mut new, "resourceVersion");
-            rules.store(&mut new);
+            let new = self.to_stored(&rules, new)?;
             // Removing the last finalizer completes a deletion.
             let grace = at(&new, &["metadata", "deletionGracePeriodSeconds"]);
             let is_done = !resource.is(&NAMESPACES)
@@ -1436,7 +1453,7 @@ impl Registry {
                         self.finish_others(scope)?;
                     }
                     return Ok(Written {
-                        object: rules.present(to_document(object)),
+                        object: self.present_one(&rules, to_document(object))?,
                         warnings,
                         is_new: false,
                     });

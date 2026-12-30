@@ -23,6 +23,10 @@ object really gets, for example the address of a Service.
 certificate must come from the authority in `caBundle`. A certificate that is in the bundle itself is also
 accepted, because many webhooks create one that signs itself.
 
+**Conversion.** Webhooks can also convert custom objects between versions. The server asks once for a whole list or
+a batch of changes. The controllers that delete objects read them as they are stored, so that a broken webhook can
+neither stop the garbage collection nor keep a namespace.
+
 **Safety.** Configurations of webhooks and policies are exempt from them, so that a broken one can always be removed.
 
 ## Consequences
@@ -33,6 +37,9 @@ accepted, because many webhooks create one that signs itself.
 - An endpoint of the Service that is no Pod of the cluster cannot be a webhook. A webhook outside has to use a URL.
 - Webhooks are not asked about updates that change nothing.
 - Events are shown in the core group, also if a client uses `events.k8s.io`.
+
+- `managedFields` name the fields as they were in the version of the request. If a webhook renames fields, server-side
+  apply does not recognize the owners of the other version.
 
 ## Alternatives considered
 

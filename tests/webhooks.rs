@@ -6,8 +6,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use konex::api::{
-    ApiError, CONFIG_MAPS, Caller, DEPLOYMENTS, DeleteOptions, FieldValidation, MUTATING_WEBHOOKS,
-    NAMESPACES, PODS, Part, PatchType, Registry, Resource, SERVICES, Scope, VALIDATING_WEBHOOKS,
+    ApiError, CONFIG_MAPS, CUSTOM_RESOURCE_DEFINITIONS, Caller, DEPLOYMENTS, DeleteOptions,
+    FieldValidation, Filter, MUTATING_WEBHOOKS, NAMESPACES, PODS, Part, PatchType, Registry,
+    Resource, SERVICES, Scope, VALIDATING_WEBHOOKS,
 };
 use konex::datastore::Store;
 use serde_json::{Value, json};
@@ -427,4 +428,151 @@ fn dry_runs_are_announced() {
     let question = &fixture.questions()[0]["request"];
     assert_eq!(question["dryRun"], true);
     assert_eq!(question["options"]["dryRun"], json!(["All"]));
+}
+
+const NAME: &str = "widgets.example.org";
+
+/// A type with two versions. The first one has `size`, and the second one `length`.
+fn definition(storage: &str) -> Value {
+    let version = |name: &str, field: &str| {
+        json!({
+            "name": name,
+            "served": true,
+            "storage": name == storage,
+            "schema": {"openAPIV3Schema": {
+                "type": "object",
+                "properties": {field: {"type": "integer", "maximum": 9}},
+            }},
+        })
+    };
+    json!({
+        "metadata": {"name": NAME},
+        "spec": {
+            "group": "example.org",
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "kind": "Widget"},
+            "versions": [version("v1", "size"), version("v2", "length")],
+            "conversion": {"strategy": "Webhook", "webhook": {
+                "clientConfig": {"url": "https://example.org"},
+                "conversionReviewVersions": ["v1"],
+            }},
+        },
+    })
+}
+
+/// Converts between the versions of the type above.
+struct Converter(Mutex<Vec<usize>>, Mutex<fn(&mut Value)>);
+
+impl Caller for Converter {
+    fn call(
+        &self,
+        _: &Registry,
+        _: &Value,
+        question: &Value,
+        _: Duration,
+    ) -> Result<Value, String> {
+        let request = &question["request"];
+        let wanted = request["desiredAPIVersion"].as_str().unwrap_or_default();
+        let mut objects = request["objects"].as_array().cloned().unwrap_or_default();
+        self.0.lock().expect("lock").push(objects.len());
+        for object in &mut objects {
+            assert_ne!(object["apiVersion"], wanted);
+            object["apiVersion"] = wanted.into();
+            let (from, to) = match wanted {
+                "example.org/v1" => ("length", "size"),
+                _ => ("size", "length"),
+            };
+            let fields = object.as_object_mut().expect("object");
+            if let Some(value) = fields.remove(from) {
+                fields.insert(to.to_owned(), value);
+            }
+            (self.1.lock().expect("lock"))(object);
+        }
+        Ok(json!({
+            "apiVersion": question["apiVersion"],
+            "kind": question["kind"],
+            "response": {
+                "uid": request["uid"],
+                "result": {"status": "Success"},
+                "convertedObjects": objects,
+            },
+        }))
+    }
+}
+
+#[test]
+fn webhooks_convert_objects() {
+    let dir = tempfile::tempdir().expect("create temp directory");
+    let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+    let registry = Registry::new(store).expect("create registry");
+    let converter = Arc::new(Converter(Mutex::default(), Mutex::new(|_| {})));
+    registry.set_caller(converter.clone());
+    let definitions = scope(&CUSTOM_RESOURCE_DEFINITIONS);
+    let strict = FieldValidation::Strict;
+    let created = registry.create(&definitions, definition("v1"), strict);
+    created.expect("definition");
+    let types = registry.types();
+    let widgets = |version: &str| {
+        let resource = types.find("example.org", version, "widgets").expect("type");
+        scope(resource)
+    };
+    let (old, new) = (widgets("v1"), widgets("v2"));
+    let calls = || std::mem::take(&mut *converter.0.lock().expect("lock"));
+
+    for name in ["a", "b"] {
+        let object = json!({"metadata": {"name": name}, "size": 3});
+        registry.create(&old, object, strict).expect("create");
+    }
+    assert_eq!(calls(), Vec::<usize>::new());
+    let object = registry.get(&new, "a").expect("get");
+    assert_eq!(
+        (&object["length"], &object["size"]),
+        (&json!(3), &Value::Null)
+    );
+    assert_eq!(calls(), [1]);
+    // One question is enough for a list.
+    let (list, _) = registry.list(&new, &Filter::default()).expect("list");
+    assert!(list.len() == 2 && list.iter().all(|object| object["length"] == 3));
+    assert_eq!(calls(), [2]);
+
+    let object = json!({"metadata": {"name": "c"}, "length": 4});
+    let created = registry.create(&new, object, strict).expect("create");
+    assert_eq!(created.object["length"], 4);
+    assert_eq!(registry.get(&old, "c").expect("get")["size"], 4);
+    let patch = |scope: &Scope, patch: Value| {
+        let (part, kind) = (Part::Main, PatchType::Merge);
+        registry.patch(scope, "c", part, kind, &patch, strict)
+    };
+    let changed = patch(&new, json!({"length": 5})).expect("change");
+    assert_eq!(changed.object["length"], 5);
+    assert_eq!(registry.get(&old, "c").expect("get")["size"], 5);
+    let error = patch(&new, json!({"length": 10})).expect_err("too large");
+    assert_eq!(error.code, 422);
+
+    // Only labels and annotations can change besides the fields.
+    *converter.1.lock().expect("lock") = |object| {
+        object["metadata"] = json!({
+            "name": object["metadata"]["name"],
+            "namespace": object["metadata"]["namespace"],
+            "uid": object["metadata"]["uid"],
+            "labels": {"converted": "yes"},
+            "finalizers": ["example.org/other"],
+        });
+    };
+    let object = registry.get(&new, "a").expect("get");
+    assert_eq!(object["metadata"]["labels"]["converted"], "yes");
+    assert_eq!(object["metadata"]["finalizers"], Value::Null);
+    assert!(object["metadata"]["creationTimestamp"].is_string());
+    *converter.1.lock().expect("lock") = |object| object["metadata"]["name"] = "z".into();
+    let error = registry.get(&new, "a").expect_err("another name");
+    assert!(
+        error.message.contains("must have the same name"),
+        "{error:?}"
+    );
+    // Nobody needs the webhook to delete a type.
+    let options = DeleteOptions::default();
+    registry.delete(&new, "a", &options).expect("delete");
+    let deleted = registry.delete(&definitions, NAME, &options);
+    deleted.expect("delete the definition");
+    assert!(registry.get(&definitions, NAME).is_err());
 }

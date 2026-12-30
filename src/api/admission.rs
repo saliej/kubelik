@@ -419,6 +419,17 @@ impl Registry {
         let _ = self.locks.caller.set(caller);
     }
 
+    pub(super) fn call(
+        &self,
+        client: &Value,
+        question: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let caller = self.locks.caller.get();
+        let caller = caller.ok_or("this server cannot reach webhooks")?;
+        caller.call(self, client, question, timeout)
+    }
+
     fn hooks(&self) -> Arc<Hooks> {
         let hooks = self.locks.hooks.read();
         hooks.unwrap_or_else(PoisonError::into_inner).clone()
@@ -556,7 +567,7 @@ impl Registry {
         if std::ptr::eq(from, to) {
             return Ok(object);
         }
-        Ok(self.rules(to)?.present(object))
+        self.present_one(&self.rules(to)?, object)
     }
 
     /// Ask webhooks whether they allow a request.
@@ -659,11 +670,7 @@ impl Registry {
             "request": question,
         });
         let timeout = Duration::from_secs(source["timeoutSeconds"].as_u64().unwrap_or(10));
-        let answer = match self.locks.caller.get() {
-            Some(caller) => caller.call(self, &source["clientConfig"], &question, timeout),
-            None => Err("this server cannot reach webhooks".to_owned()),
-        };
-        let answer = match answer {
+        let answer = match self.call(&source["clientConfig"], &question, timeout) {
             Ok(answer) => read_answer(&hook.name, &question, &answer, is_mutating, warnings),
             Err(error) => Err(Refusal::Failed(format!("failed to call webhook: {error}"))),
         };

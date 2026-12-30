@@ -16,7 +16,7 @@ pub(super) fn collect(pass: &mut Pass) -> Result<(), ApiError> {
     for resource in pass.registry.types().stored() {
         // There can be many events, and they have no owners.
         if !resource.is(&EVENTS) {
-            let list = pass.list(resource)?;
+            let list = pass.registry.list_stored(resource)?;
             objects.extend(list.into_iter().map(|object| (resource, object)));
         }
     }

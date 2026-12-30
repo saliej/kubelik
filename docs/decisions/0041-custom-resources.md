@@ -26,8 +26,8 @@ in which the deletion starts, with the same lock that protects namespaces.
 
 ## Consequences
 
-- Objects are stored in one version. Until conversion webhooks exist, the versions of a type only differ in
-  `apiVersion`.
+- Objects are stored in one version. Unless a webhook converts them (ADR 0043), the versions of a type only differ
+  in `apiVersion`.
 - The storage version hash in discovery is not provided.
 
 ## Alternatives considered

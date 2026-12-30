@@ -129,6 +129,8 @@ pub(crate) struct Definition {
     pub(super) versions: Vec<Version>,
     /// The version in which objects are stored.
     storage: usize,
+    /// What converts objects between versions. Without it, they only differ in `apiVersion`.
+    pub(super) webhook: Option<Value>,
     /// No new objects can be created.
     pub(super) is_ending: bool,
     /// Changes when the definition has to be read again.
@@ -194,6 +196,8 @@ impl Definition {
             name: name(definition).to_owned(),
             versions: versions.collect(),
             storage,
+            webhook: (at(spec, &["conversion", "strategy"]) == "Webhook")
+                .then(|| spec["conversion"]["webhook"].clone()),
             is_ending: is_deleting(definition),
             revision: revision(definition),
         })
@@ -220,7 +224,7 @@ impl Definition {
         Some(&self.version(resource.version())?.schema)
     }
 
-    /// Bring a stored object into the form of a version.
+    /// Complete an object of a version with its schema.
     pub(super) fn present(&self, resource: &Resource, object: &mut Value) {
         if let Some(schema) = self.schema(resource) {
             object["apiVersion"] = resource.api_version().into();

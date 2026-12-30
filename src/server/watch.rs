@@ -91,6 +91,30 @@ pub(super) async fn respond(
     Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
 }
 
+/// Bring the objects of events into the version of a type, all at once.
+fn present(
+    registry: &Registry,
+    stored: &'static Resource,
+    events: &mut [Event],
+) -> Result<(), ApiError> {
+    if !stored.is_custom() {
+        return Ok(());
+    }
+    let mut objects = Vec::new();
+    for event in &mut *events {
+        objects.push(event.object.value.take());
+        objects.extend(event.previous.as_mut().map(Value::take));
+    }
+    let mut objects = registry.present(stored, objects)?.into_iter();
+    for event in events {
+        event.object.value = objects.next().unwrap_or_default();
+        if let Some(previous) = &mut event.previous {
+            *previous = objects.next().unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
 struct Stream {
     registry: Arc<Registry>,
     /// The type of the objects before their conversion to `resource`.
@@ -122,19 +146,18 @@ impl Stream {
             let result = blocking(move || {
                 let mut events = Vec::new();
                 while events.len() < BATCH_SIZE
-                    && let Some(mut event) = watch.next(Duration::ZERO)?
+                    && let Some(event) = watch.next(Duration::ZERO)?
                 {
-                    event.object.value = registry.present(stored, event.object.value);
-                    let previous = event.previous;
-                    event.previous = previous.map(|object| registry.present(stored, object));
                     events.push(event);
                 }
+                present(&registry, stored, &mut events)?;
                 Ok((watch, events))
             })
             .await;
             let (watch, events) = match result {
                 Ok(result) => result,
                 Err(error) => {
+                    // The stream ends, because it cannot leave out a change.
                     self.push_line(&json!({"type": "ERROR", "object": error.to_status()}));
                     continue;
                 }

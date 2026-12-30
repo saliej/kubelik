@@ -39,19 +39,12 @@ impl Rules {
         self.definition.as_ref()?.schema(self.resource)
     }
 
-    /// Bring a stored object into the version of this type.
+    /// Complete an object that has the version of this type already.
     pub(super) fn present(&self, mut object: Value) -> Value {
         if let Some(definition) = &self.definition {
             definition.present(self.resource, &mut object);
         }
         object
-    }
-
-    /// Bring an object into the version in which objects are stored.
-    pub(super) fn store(&self, object: &mut Value) {
-        if let Some(definition) = &self.definition {
-            object["apiVersion"] = definition.stored().api_version().into();
-        }
     }
 
     /// Whether a stored object already has the version in which new objects are stored.
