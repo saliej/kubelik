@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Query, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, HOST, LOCATION, USER_AGENT};
+use axum::http::header::{ACCEPT, AUTHORIZATION, HOST, LOCATION, UPGRADE, USER_AGENT};
 use axum::http::uri::Uri;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use futures_util::future::join_all;
+use futures_util::future::{join_all, select_ok};
 use http_body_util::{BodyExt, Limited};
 use hyper::client::conn::http1::SendRequest;
 use serde_json::{Value, json};
@@ -32,12 +32,12 @@ use crate::agent::Access;
 use crate::api::aggregation::Remote;
 use crate::api::document::{at, items, name, now_timestamp, text};
 use crate::api::{
-    API_SERVICES, ApiError, ENDPOINTS, FieldValidation, Part, PatchType, Registry, SERVICES, Scope,
-    Types,
+    API_SERVICES, ApiError, ENDPOINTS, FieldValidation, Filter, Part, PatchType, Registry,
+    SERVICES, Scope, Types,
 };
 use crate::auth::Identity;
 use crate::auth::access::{Action, MASTERS, Target};
-use crate::controllers::changed_since;
+use crate::controllers::{changed_since, condition};
 use crate::datastore::Revision;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,6 +46,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often this is asked even if nothing changes, and after a failure.
 const INTERVAL: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(5);
+/// How many questions have to fail.
+const ATTEMPTS: usize = 5;
+/// How long a server may take to begin an answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// The shortest time between two checks. Many changes can come at once.
 const PAUSE: Duration = Duration::from_secs(1);
 /// The largest description that is read.
@@ -163,7 +167,13 @@ impl Aggregator {
         let mut found = None;
         if problem.is_none() {
             let path = remote.path();
-            match self.ask(remote, &path).await {
+            let mut answer = self.ask(remote, &path).await;
+            if answer.is_err() {
+                // One of its Pods can fail while the others work. Each question goes to any of them.
+                let more = (1..ATTEMPTS).map(|_| Box::pin(self.ask(remote, &path)));
+                answer = select_ok(more).await.map(|(answer, _)| answer);
+            }
+            match answer {
                 Ok(answer) => {
                     let openapi = self.ask(remote, OPENAPI).await.ok();
                     let openapi = openapi.and_then(|index| openapi_path(&index, &path));
@@ -208,7 +218,15 @@ impl Aggregator {
         let mut revisions = self.registry.store().revisions();
         loop {
             let position = *revisions.borrow_and_update();
-            let remotes = self.registry.types().remotes().clone();
+            let registry = self.registry.clone();
+            let remotes = match blocking(move || registered(&registry)).await {
+                Ok((remotes, _)) => remotes,
+                Err(error) => {
+                    warn!("cannot read the APIServices: {}", error.message);
+                    sleep(RETRY).await;
+                    continue;
+                }
+            };
             {
                 let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
                 known.retain(|name, _| remotes.iter().any(|remote| remote.name == *name));
@@ -224,7 +242,7 @@ impl Aggregator {
             };
             tokio::select! {
                 () = timer => {}
-                () = self.changed(&mut revisions, position, !results.is_empty()) => {}
+                () = self.changed(&mut revisions, position, &remotes) => {}
             }
         }
     }
@@ -234,14 +252,25 @@ impl Aggregator {
         &self,
         revisions: &mut watch::Receiver<Revision>,
         mut position: Revision,
-        has_remotes: bool,
+        remotes: &[Remote],
     ) {
         loop {
-            let registry = self.registry.clone();
+            let (registry, remotes) = (self.registry.clone(), remotes.to_vec());
             let check = move || {
-                let resources = [&API_SERVICES, &SERVICES, &ENDPOINTS];
-                let count = if has_remotes { resources.len() } else { 1 };
-                Ok(changed_since(&registry, &resources[..count], position)?)
+                let (is_relevant, current) = changed_since(&registry, &[&API_SERVICES], position)?;
+                if is_relevant {
+                    // The checks change these objects themselves, which is not a reason for another.
+                    let (new, are_known) = registered(&registry)?;
+                    if new != remotes || !are_known {
+                        return Ok((true, current));
+                    }
+                }
+                if remotes.is_empty() {
+                    return Ok((false, current));
+                }
+                let (is_relevant, checked) =
+                    changed_since(&registry, &[&SERVICES, &ENDPOINTS], position)?;
+                Ok((is_relevant, current.min(checked)))
             };
             match blocking(check).await {
                 Ok((false, current)) => position = current,
@@ -252,6 +281,24 @@ impl Aggregator {
             }
         }
     }
+}
+
+/// The servers that are registered, and whether the state of all of them is known.
+fn registered(registry: &Registry) -> Result<(Vec<Remote>, bool), ApiError> {
+    let scope = Scope {
+        resource: &API_SERVICES,
+        namespace: None,
+    };
+    let entries = registry.list(&scope, &Filter::default())?.0;
+    let remotes = Remote::all(&entries);
+    let is_known = |remote: &Remote| {
+        let mut entries = entries.iter();
+        entries
+            .find(|entry| name(entry) == remote.name)
+            .is_some_and(|entry| condition(entry, "Available").is_some())
+    };
+    let are_known = remotes.iter().all(is_known);
+    Ok((remotes, are_known))
 }
 
 fn host(remote: &Remote) -> String {
@@ -457,8 +504,11 @@ pub(super) fn action(types: &Types, method: &Method, uri: &Uri) -> Option<Action
             {
                 wanted.clone_into(&mut name);
             }
-            let is_watch = |value: &String| !["false", "0"].contains(&value.as_str());
-            if values("watch").iter().any(is_watch) {
+            // The other server only looks at the first value.
+            let watch = values("watch")
+                .first()
+                .map(|value| value.to_ascii_lowercase());
+            if watch.is_some_and(|value| !["false", "0"].contains(&value.as_str())) {
                 "watch"
             } else {
                 "list"
@@ -493,7 +543,7 @@ pub(super) async fn route(State(state): State<AppState>, request: Request, next:
     };
     let is_watch = action(&types, request.method(), request.uri())
         .is_some_and(|action| action.verb == "watch");
-    match respond(&state, remote, request).await {
+    match respond(&state, remote, request, is_watch).await {
         Ok(response) if is_watch => {
             // Otherwise the server could not stop while somebody waits for changes.
             let mut stopping = state.stopping.clone();
@@ -515,7 +565,10 @@ async fn respond(
     state: &AppState,
     remote: &Remote,
     mut request: Request,
+    is_watch: bool,
 ) -> Result<Response, ApiError> {
+    // A session of `kubectl exec`, for example, can begin late.
+    let is_limited = !is_watch && !request.headers().contains_key(UPGRADE);
     // The middleware always sets it. Without it, nobody has any permissions.
     let user = request.extensions().get::<Arc<Identity>>().cloned();
     let user = user.unwrap_or_else(|| Arc::new(Identity::anonymous()));
@@ -534,7 +587,16 @@ async fn respond(
     };
     let sender = state.aggregator.connect(remote).await;
     let mut sender = sender.map_err(|error| failed(&*error))?;
-    let response = proxy::exchange(&mut sender, forwarded, &mut request).await;
+    let exchange = proxy::exchange(&mut sender, forwarded, &mut request);
+    let response = if is_limited {
+        let late = |_| {
+            let message = "the server for this group does not answer";
+            ApiError::new(504, "Timeout", message)
+        };
+        timeout(ANSWER_TIMEOUT, exchange).await.map_err(late)?
+    } else {
+        exchange.await
+    };
     let response = response.map_err(|error| failed(&error))?;
     if response.status().is_redirection() && response.headers().contains_key(LOCATION) {
         // Clients would send their credentials there.
@@ -625,6 +687,12 @@ mod tests {
                 "GET",
                 "/namespaces/a/widgets?watch=1",
                 ["watch", "widgets", "a", ""],
+            ),
+            // Only the first value counts, and the case does not.
+            (
+                "GET",
+                "/widgets?watch=False&watch=1",
+                ["list", "widgets", "", ""],
             ),
             (
                 "GET",

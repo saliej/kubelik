@@ -623,6 +623,11 @@ fn propose<'a>(
     used: Option<&Used>,
 ) -> Result<(i64, Value), String> {
     let resource = used.map_or("", |used| used.resource);
+    // From here on, all amounts are whole numbers of thousandths as in upstream. Otherwise the result
+    // could be too high by one because of the way in which computers store fractions.
+    for amount in usage.values_mut() {
+        *amount = whole(*amount * 1000.0);
+    }
     let is_starting = |pod: &Value| {
         let cpu = used.filter(|used| used.resource == "cpu");
         cpu.is_some_and(|used| {
@@ -656,33 +661,33 @@ fn propose<'a>(
     // Either a share of what the Pods request, or an amount for each.
     let share = target["averageUtilization"].as_f64();
     let goal = share
-        .or_else(|| quantity(&target["averageValue"]))
+        .or_else(|| milli(&target["averageValue"]))
         .filter(|goal| *goal > 0.0)
         .ok_or("neither an average utilization nor an average value is set as a target")?;
     let mut requests = BTreeMap::new();
     if let Some(used) = used.filter(|_| share.is_some()) {
         for &pod in pods {
-            requests.insert(uid(pod), requested(pod, resource, used.container)?);
+            let requested = requested(pod, resource, used.container)?;
+            requests.insert(uid(pod), whole(requested * 1000.0));
         }
     }
     let measure = |usage: &BTreeMap<&str, f64>| {
         let sum: f64 = usage.values().sum();
         if share.is_none() {
-            return Ok(sum / usage.len() as f64);
+            return Ok((sum / usage.len() as f64).floor());
         }
         let requested: f64 = usage.keys().filter_map(|id| requests.get(id)).sum();
         if requested <= 0.0 {
             return Err("the pods do not request this resource");
         }
-        // The small addition compensates for errors of the previous calculations.
-        Ok((sum * 100.0 / requested + 1e-6).floor())
+        Ok((sum * 100.0 / requested).floor())
     };
     let found = measure(&usage)?;
-    let average = usage.values().sum::<f64>() / usage.len() as f64;
-    let amount = if resource != "memory" {
-        quantity_text(resource, (average * 1000.0).floor() / 1000.0)
-    } else {
+    let average = (usage.values().sum::<f64>() / usage.len() as f64).floor() / 1000.0;
+    let amount = if resource == "memory" {
         quantity_text(resource, average.floor())
+    } else {
+        quantity_text(resource, average)
     };
     let mut value = json!({"averageValue": amount});
     if share.is_some() {
@@ -708,7 +713,7 @@ fn propose<'a>(
     for id in missing {
         let assumed = match requests.get(id) {
             _ if ratio > 1.0 => 0.0,
-            Some(request) => request * goal.max(100.0) / 100.0,
+            Some(request) => (request * goal.max(100.0) / 100.0).floor(),
             None => goal,
         };
         usage.insert(id, assumed);
@@ -724,6 +729,21 @@ fn propose<'a>(
         return Ok((current, value));
     }
     Ok((wanted, value))
+}
+
+/// Round an amount up, except if the difference only comes from an earlier calculation.
+fn whole(amount: f64) -> f64 {
+    let near = amount.round();
+    if (amount - near).abs() <= near.abs() * 1e-12 + 1e-9 {
+        near
+    } else {
+        amount.ceil()
+    }
+}
+
+/// Read a quantity as a whole number of thousandths.
+pub(super) fn milli(value: &Value) -> Option<f64> {
+    quantity(value).map(|amount| whole(amount * 1000.0))
 }
 
 /// Whether the CPU time of a Pod is not typical yet.

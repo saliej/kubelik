@@ -119,7 +119,13 @@ fn collect_dependent(
 /// Look up an owner. This has to use the latest state: an owner can be newer than a list.
 fn exists(pass: &Pass, object: &Value, owner: &Value) -> Result<bool, ApiError> {
     let types = pass.registry.types();
-    let resource = types.find_kind(text(owner, &["apiVersion"]), text(owner, &["kind"]));
+    let api_version = text(owner, &["apiVersion"]);
+    let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+    if types.remote(group, version).is_some() {
+        // Another server has it, even if there is a type with the same name here.
+        return Ok(true);
+    }
+    let resource = types.find_kind(api_version, text(owner, &["kind"]));
     let Some(resource) = resource else {
         // Nothing is known about this type. Deleting the object could be wrong.
         return Ok(true);

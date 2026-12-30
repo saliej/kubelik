@@ -230,6 +230,7 @@ pub fn reconcile(
 /// Run the controllers whenever something changes.
 pub async fn run(registry: Arc<Registry>, settings: Settings) {
     let telemetry = settings.telemetry.clone();
+    let mut front_ca = settings.front_ca.clone();
     let mut revisions = registry.store().revisions();
     let mut position = *revisions.borrow_and_update();
     loop {
@@ -281,6 +282,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings) {
                     return;
                 },
                 () = &mut timer => break,
+                Ok(()) = front_ca.changed() => break,
             }
         }
     }
@@ -362,7 +364,7 @@ fn owner_reference(owner: &Value) -> Value {
 }
 
 /// Find a condition by its type.
-fn condition<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
+pub(crate) fn condition<'a>(object: &'a Value, kind: &str) -> Option<&'a Value> {
     items(at(object, &["status", "conditions"]))
         .iter()
         .find(|condition| condition["type"] == kind)

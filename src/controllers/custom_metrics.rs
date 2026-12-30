@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
+use super::autoscaler::milli;
 use super::is_ready;
 use crate::api::document::{at, items, text};
 use crate::api::{Types, format_selector, quantity, quantity_text};
@@ -154,7 +155,7 @@ pub(super) fn evaluate(
     let is_external = metric["type"] == "External";
     let source = &metric[if is_external { "external" } else { "object" }];
     let values = items(&answer["items"]).iter();
-    let values: Vec<_> = values.map(|entry| quantity(&entry["value"])).collect();
+    let values: Vec<_> = values.map(|entry| milli(&entry["value"])).collect();
     if values.is_empty() || !is_external && values.len() != 1 {
         let count = values.len();
         return Err(format!("the server returned {count} values for the metric"));
@@ -162,7 +163,7 @@ pub(super) fn evaluate(
     let sum: Option<f64> = values.into_iter().sum();
     let sum = sum.ok_or("the server returned a value that is not a number")?;
     let target = &source["target"];
-    let goal = |key: &str| quantity(&target[key]).filter(|goal| *goal > 0.0);
+    let goal = |key: &str| milli(&target[key]).filter(|goal| *goal > 0.0);
     let by_average = match (goal("averageValue"), goal("value")) {
         (Some(_), Some(_)) => target["type"] == "AverageValue",
         (Some(_), None) => true,
@@ -179,12 +180,13 @@ pub(super) fn evaluate(
         } else {
             sum / goal
         };
-        let value = json!({"averageValue": quantity_text("", sum / present)});
+        let average = (sum / present).ceil() / 1000.0;
+        let value = json!({"averageValue": quantity_text("", average)});
         return Ok((round(size), value));
     }
     let goal = goal("value").ok_or("neither a value nor an average value is set as a target")?;
     let ratio = sum / goal;
-    let value = json!({"value": quantity_text("", sum)});
+    let value = json!({"value": quantity_text("", sum / 1000.0)});
     if is_tolerated(ratio) {
         return Ok((wanted, value));
     }

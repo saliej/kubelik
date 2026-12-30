@@ -160,7 +160,7 @@ impl Remote {
         })
     }
 
-    pub(super) fn all(entries: &[Value]) -> Vec<Self> {
+    pub(crate) fn all(entries: &[Value]) -> Vec<Self> {
         entries.iter().filter_map(Self::read).collect()
     }
 

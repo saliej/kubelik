@@ -353,10 +353,6 @@ impl Types {
         Self::new(&[], services, &Self::default())
     }
 
-    pub(crate) fn remotes(&self) -> &Arc<[Remote]> {
-        &self.remotes
-    }
-
     /// Who answers for a version of a group instead of this server.
     pub(crate) fn remote(&self, group: &str, version: &str) -> Option<&Remote> {
         let is_same = |remote: &&Remote| (remote.group, remote.version) == (group, version);

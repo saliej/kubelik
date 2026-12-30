@@ -2,8 +2,8 @@
 
 use std::error::Error as StdError;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -185,10 +185,16 @@ pub(super) fn tls(
     if is_insecure {
         // Nothing is compared.
     } else if bundle.is_empty() {
-        for certificate in rustls_native_certs::load_native_certs().certs {
-            // Some systems contain certificates that nobody can use.
-            let _ = roots.add(certificate);
-        }
+        // Reading them takes too long for every connection.
+        static SYSTEM: LazyLock<RootCertStore> = LazyLock::new(|| {
+            let mut roots = RootCertStore::empty();
+            for certificate in rustls_native_certs::load_native_certs().certs {
+                // Some systems contain certificates that nobody can use.
+                let _ = roots.add(certificate);
+            }
+            roots
+        });
+        roots.clone_from(&SYSTEM);
     } else {
         let bundle = STANDARD.decode(bundle)?;
         for certificate in CertificateDer::pem_slice_iter(&bundle) {

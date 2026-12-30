@@ -271,7 +271,6 @@ impl Registry {
             requester: Requester::internal("konex"),
             duplicates: Arc::default(),
         };
-        registry.settle_hooks()?;
         let scope = Scope {
             resource: &NAMESPACES,
             namespace: None,
@@ -316,6 +315,9 @@ impl Registry {
         }
         registry.ensure_policy()?;
         registry.settle_definitions()?;
+        // Not before the objects above exist: nothing can reach webhooks yet, and one that has to
+        // agree would prevent the start.
+        registry.settle_hooks()?;
         for definition in registry.types().definitions() {
             if let Err(error) = registry.finish_definition(&definition.name) {
                 warn!("cannot delete {}: {}", definition.name, error.message);

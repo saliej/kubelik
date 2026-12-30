@@ -124,6 +124,24 @@ impl Fixture {
     }
 }
 
+#[test]
+fn webhooks_cannot_prevent_the_start() {
+    let fixture = Fixture::new(|_, _| Err("nobody answers".to_owned()));
+    let all = [json!({"rules": [rule(&["*"], "*")]})];
+    fixture.configure(&VALIDATING_WEBHOOKS, "strict", &all);
+    let Fixture {
+        registry,
+        _dir: dir,
+        ..
+    } = fixture;
+    drop(registry);
+    let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+    let registry = Registry::new(store).expect("start again");
+    // It still counts for everything else.
+    let result = registry.create(&scope(&CONFIG_MAPS), map("a"), FieldValidation::Strict);
+    assert_eq!(result.expect_err("refused").code, 500);
+}
+
 fn rule(operations: &[&str], resource: &str) -> Value {
     json!({
         "operations": operations,

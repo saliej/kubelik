@@ -3,12 +3,13 @@
 use std::sync::{Arc, Mutex};
 
 use konex::api::{
-    CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
-    DeleteOptions, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter,
-    HORIZONTAL_POD_AUTOSCALERS, JOBS, NAMESPACES, NODES, PERSISTENT_VOLUME_CLAIMS,
-    PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS, PRIORITY_CLASSES, Part, PatchType,
-    Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, Registry, Resource,
-    SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, Scope,
+    API_SERVICES, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
+    CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
+    ENDPOINTS, EVENTS, FieldValidation, Filter, HORIZONTAL_POD_AUTOSCALERS, JOBS, NAMESPACES,
+    NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS,
+    PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
+    RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
+    STORAGE_CLASSES, Scope,
 };
 use konex::auth::{Authority, Issuer};
 use konex::config::AddonsConfig;
@@ -2871,6 +2872,14 @@ fn autoscalers_use_metrics_of_other_servers() {
             4,
             json!({"averageValue": "60"}),
         ),
+        // The sum of these is slightly too large if computers calculate with fractions.
+        (
+            queue(json!({"type": "AverageValue", "averageValue": "100m"})),
+            values(&["100m", "200m"]),
+            "external.metrics.k8s.io/namespaces/default/queue%2Flength?labelSelector=queue%3Da%20b",
+            3,
+            json!({"averageValue": "150m"}),
+        ),
         // Within the tolerance.
         (
             average,
@@ -2973,6 +2982,49 @@ fn autoscalers_use_metrics_of_single_pods() {
     let shown = &status["currentMetrics"][0]["pods"];
     assert_eq!(shown["current"]["averageValue"], "600m");
     assert_eq!(shown["metric"]["name"], "requests");
+}
+
+#[test]
+fn owners_can_be_in_other_servers() {
+    let cluster = Cluster::new();
+    let names = json!({"kind": "Widget", "plural": "widgets"});
+    let schema = json!({"openAPIV3Schema": {"type": "object"}});
+    let version = json!({"name": "v1", "served": true, "storage": true, "schema": schema});
+    let spec = json!({
+        "group": "example.org", "scope": "Namespaced", "names": names, "versions": [version],
+    });
+    let definition = json!({"metadata": {"name": "widgets.example.org"}, "spec": spec});
+    cluster.create(&CUSTOM_RESOURCE_DEFINITIONS, definition);
+    let owned = |name: &str| {
+        let owner = json!({
+            "apiVersion": "example.org/v1", "kind": "Widget", "name": "a", "uid": "1-2-3",
+        });
+        json!({"metadata": {"name": name, "ownerReferences": [owner]}})
+    };
+    cluster.create(&CONFIG_MAPS, owned("before"));
+    cluster.run(|_| {});
+    let has = |name: &str| cluster.registry.get(&scope(&CONFIG_MAPS), name).is_ok();
+    assert!(!has("before"));
+
+    let entry = json!({"metadata": {"name": "v1.example.org"}, "spec": {
+        "group": "example.org",
+        "version": "v1",
+        "groupPriorityMinimum": 100,
+        "versionPriority": 10,
+        "insecureSkipTLSVerify": true,
+        "service": {"namespace": "default", "name": "widgets"},
+    }});
+    // The definition has an entry with this name already.
+    let result = cluster.registry.delete(
+        &scope(&API_SERVICES),
+        "v1.example.org",
+        &DeleteOptions::default(),
+    );
+    drop(result);
+    cluster.create(&API_SERVICES, entry);
+    cluster.create(&CONFIG_MAPS, owned("after"));
+    cluster.run(|_| {});
+    assert!(has("after"));
 }
 
 #[test]
