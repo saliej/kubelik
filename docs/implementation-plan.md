@@ -301,25 +301,25 @@ loads, and the runtime contains Helm.
 | --- | --- | --- | --- |
 | Installation until the node is ready | 1.6 s | 6.0 s | 6.1 s |
 | Start until the node is ready | 0.3 s | 1.6 s | 1.8 s |
-| Memory of `knx` and containerd, rootful | 66 MB | 81 MB | 89 MB |
+| Memory of `knx` and containerd, rootful | 66 MB | 81 MB | 88 MB |
 | Memory of `knx`, containerd, and slirp4netns, rootless | 70 MB | 76 MB | 82 MB |
 | Release archive | 53 MB | 76 MB | 79 MB |
 | Unpacked runtime | 113 MB | 178 MB | 178 MB |
 
 `VM_TESTS=benchmark tests/vm/run.sh` measured this in the same VM on 2026-12-30, with 1,000 ConfigMaps,
-50 Services, and 4 clients:
+50 Services, and 4 clients. The computer was not completely idle:
 
 | | p50 | p99 |
 | --- | --- | --- |
-| Get an object, without and with 100 Pods | 1 ms | 2 to 10 ms |
-| List 100 of 1,000 objects, without and with 100 Pods | 15 ms | 33 ms |
-| From a change to the event for others | 11 ms | 41 ms |
-| Start a Pod | 0.3 s | 0.3 s |
-| Get an object while 100 Pods start at once | 2 ms | 175 ms |
-| List 100 objects while 100 Pods start at once | 25 ms | 376 ms |
+| Get an object, without and with 100 Pods | 1 to 2 ms | 7 to 8 ms |
+| List 100 of 1,000 objects, without and with 100 Pods | 13 to 15 ms | 27 to 48 ms |
+| From a change to the event for others | 9 ms | 42 ms |
+| Start a Pod | 0.3 s | 0.4 s |
+| Get an object while 100 Pods start at once | 4 ms | 102 ms |
+| List 100 objects while 100 Pods start at once | 56 ms | 311 ms |
 
 100 Pods start within 17 s. Meanwhile both CPUs are overloaded, and the slowest reads miss the target.
-Afterwards, `knx` and containerd need 140 MB.
+Afterwards, `knx` and containerd need 158 MB.
 
 - **Footprint:** distribution archive under ~150 MB; installed disk under ~300 MB excluding container
   images and volumes.
