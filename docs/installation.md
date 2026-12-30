@@ -35,7 +35,7 @@ export KUBECONFIG=~/.local/share/konex/admin.kubeconfig
 kubectl get nodes
 ```
 
-If the node is not ready, `kubectl describe node` shows the reason. More details are in the log:
+If something does not work, `knx doctor` shows the reason. More details are in the log:
 `journalctl --user -u konex` or `journalctl -u konex`.
 
 Konex downloads the images `registry.k8s.io/coredns/coredns:v1.14.6` for cluster DNS, and
@@ -50,7 +50,7 @@ PersistentVolumeClaims get volumes in the state directory, see [storage](storage
 
 ## Update
 
-Run `install.sh` of the new version. Containers continue while the service restarts.
+Save the state with [`knx backup`](operations.md#backup-and-restore) first. Run `install.sh` of the new version. Containers continue while the service restarts.
 
 ## Uninstall
 
@@ -62,6 +62,9 @@ This deletes all containers, images, certificates, and API objects. The files of
 in the directory `storage`, unless you add `--delete-volumes`. Files that are not from Konex, for
 example in `images`, and the configuration stay as well. The setting
 `net.ipv4.ip_forward`, which a system installation enables, stays until the next reboot.
+
+At the end, the script checks that nothing else is left. `./uninstall.sh --verify` repeats this check
+without deleting anything.
 
 To delete only the state and keep the installation, stop the service and run `knx reset --yes`. It has
 the same option.

@@ -41,7 +41,7 @@ documents. This decision records how the store in `src/datastore/` works.
   server does regularly.
 - SQLite's integrity check finds structural damage, but not every changed byte inside a document,
   because SQLite pages have no checksums.
-- Nothing deletes `.replaced-N` files yet.
+- Only the last three `.replaced-N` files stay. ADR 0037 describes when a restore happens.
 
 ## Alternatives considered
 

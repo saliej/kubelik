@@ -59,7 +59,8 @@ PersistentVolumes with the types `local` and `hostPath` also work. Other types, 
 
 ## Backup
 
-Volumes only exist on this machine. Konex does not copy them anywhere. Copy them yourself, regularly, to
+Volumes only exist on this machine. Konex does not copy them anywhere, and
+[`knx backup`](operations.md#backup-and-restore) only saves API objects and keys. Copy them yourself, regularly, to
 another machine or disk.
 
 **Databases** have their own tools, which work while the database runs and are the best choice. For a

@@ -1,6 +1,6 @@
 # Konex Implementation Plan
 
-**Status:** Phase 5 done · **Version:** 0.4 · **Date:** 2026-12-30
+**Status:** Phase 6 done · **Version:** 0.4 · **Date:** 2026-12-30
 
 Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
@@ -43,9 +43,12 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Usage of nodes and Pods for `kubectl top` (ADR 0032), and HorizontalPodAutoscalers (ADR 0033).
 - [Status, metrics, and logs](monitoring.md) of the server and its add-ons (ADR 0034).
 - Server-side apply with the owners of fields (ADR 0035), and [Helm charts](helm.md) (ADR 0036).
+- [Snapshots, recovery, and backups](operations.md) (ADR 0037), and renewal of certificates while the server
+  runs (ADR 0007).
+- Protection against full disks and memory (ADR 0038), and `knx doctor` and `knx debug` (ADR 0039).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
-**Not yet implemented:** custom resources, webhooks, backups, encryption of secrets, Pod Security, and most lifecycle commands.
+**Not yet implemented:** custom resources, webhooks, encryption of secrets, Pod Security, and most lifecycle commands.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden.
 
@@ -74,7 +77,7 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 ## 2. Key design decisions
 
 - **D1 — Rust-native core with Kubernetes-compatible API.** All Konex-owned code is Rust on tokio. Resource schemas come from `k8s-openapi` (pinned baseline) rather than hand-modeled; Konex implements discovery, REST/watch semantics, storage, admission invocation, scheduling, controllers, and the kubelet-like agent. No upstream Go Kubernetes control-plane binaries are embedded. Runtime dependencies remain bundled external programs: containerd, runc, CNI plugins, and (if a Rust renderer is not viable) the Helm CLI. Rationale: one language and toolchain, control over footprint and lifecycle, as required by ADR 0001. Consequence: larger scope, so v1 compatibility is conformance-tested and documented.
-- **D2 — Embedded SQLite datastore.** SQLite (bundled with `rusqlite`) in WAL mode behind a Konex resource storage layer with resource versions, watch fan-out, verified snapshots, and automatic restore. An etcd adapter remains a future option for HA. Snapshot settings are already part of the JSON schema (`snapshotIntervalMinutes`, `snapshotRetention`) pending Phase 1.
+- **D2 — Embedded SQLite datastore.** SQLite (bundled with `rusqlite`) in WAL mode behind a Konex resource storage layer with resource versions, watch fan-out, verified snapshots, and automatic restore. An etcd adapter remains a future option for HA. The settings `snapshotIntervalMinutes` and `snapshotRetention` control the snapshots.
 - **D3 — containerd runtime via CRI.** Integrate through a Rust gRPC client (tonic). Bundle containerd, runc, and CNI plugins in the payload so a fresh install needs no host dependencies beyond the kernel and systemd. Support rootless containerd.
 - **D4 — Networking defaults.** CNI configuration managed by the agent, nftables-based service proxy, CoreDNS, Traefik ingress, and a ServiceLB implementation. NetworkPolicy support depends on the chosen CNI and is decided in Phase 3. eBPF is deferred.
 - **D5 — Single binary, supervised components.** `knx server` and `knx agent` run under one supervisor; components are tokio tasks or child processes, and containerd/runc are child processes. State lives under `dataDir`. The `knx` CLI owns bootstrap and lifecycle commands.
@@ -156,7 +159,7 @@ justify it.
 | Metrics | Build (ADR 0032), instead of the metrics-server | `kubectl top` and basic HPA. |
 | Observability surface | Build | `/healthz`, `/readyz`, `/metrics`, structured logs, event aggregation, debug bundle. |
 | Security | Build/integrate | Bootstrap CA, certificate auto-renewal, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
-| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `status`, `reset`. Planned: `doctor`, `backup`, `restore`, `upgrade`, `rollback`, `registry add`, `cert rotate`. |
+| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `status`, `doctor`, `debug`, `backup`, `restore`, `cert rotate`, `reset`. Planned: `upgrade`, `rollback`, `registry add`. |
 | Compatibility | Upstream | `k8s-openapi` types, conformance harness, Helm, CRDs, admission/conversion webhooks. |
 
 ## 5. Phased roadmap
@@ -274,22 +277,22 @@ disk-usage accounting is visible in status. All of this is met.
 **Exit criteria:** A fresh install provides DNS, ingress, metrics, and storage with no manual steps;
 `knx status` reports health and add-on drift.
 
-### Phase 6 — Operational safety
+### Phase 6 — Operational safety (done)
 
-- Self-healing datastore: verified rolling snapshots (using the configured interval/retention),
-  integrity check on boot, automatic restore with quarantine, `knx backup` and `knx restore`.
-- Automatic certificate renewal and expiry warnings surfaced in health output.
-- `knx doctor` (certs, cgroup driver, disk, CNI/DNS, ServiceLB, port conflicts, recent warning
-  events) and `knx debug` bundle.
-- `knx reset`; uninstall `--verify` checking nftables rules, CNI configs, containerd state, mounts,
-  systemd units, and directories for residue.
-- Disk/image lifecycle: image GC, container log rotation/caps, ephemeral-storage accounting,
-  eviction thresholds.
-- Secure defaults: 0600 tokens, optional token rotation, checksum-verified installs.
+- Done: self-healing datastore with verified rolling snapshots, integrity check on boot, automatic restore
+  that keeps the damaged files, `knx backup` and `knx restore` (ADR 0037).
+- Done: certificate renewal while the server runs, with the expiry in the status, and `knx cert rotate`
+  (ADR 0007).
+- Done: `knx doctor` and `knx debug` (ADR 0039).
+- Done: `knx reset --verify` and `uninstall.sh --verify`, which look for leftovers (ADR 0039).
+- Done: image garbage collection, limits for logs and ephemeral storage, and evictions (ADR 0038).
+- Done: private files have the mode 0600, and `knx cert rotate --all` replaces the key for tokens. Verifying
+  an archive before the installation is [documented](releasing.md#verify), and becomes automatic with
+  `knx upgrade` in Phase 7.
 
 **Exit criteria:** Fault injection passes — kill -9 during a datastore write, corrupted database
 auto-restore, disk full triggers eviction, certificate renewal does not disrupt workloads,
-uninstall verify reports zero residue.
+uninstall verify reports zero residue. The VM test checks all of this.
 
 ### Phase 7 — Upgrades and releases
 
@@ -450,6 +453,6 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Continue with Phase 6 in section 5.
+1. Continue with Phase 7 in section 5.
 2. Push to a remote repository and confirm that all CI workflows pass.
 3. Choose a license and create the signing key before the first public release.

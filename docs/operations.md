@@ -1,0 +1,108 @@
+# Operations
+
+`knx` finds the server with the same [configuration](configuration.md) as the service. For a system
+installation, add `sudo` and `--mode rootful` to the commands here, and
+`--config /etc/konex/config.json` if you changed the port or the data directory.
+
+## Find problems
+
+```sh
+knx doctor
+```
+
+checks the machine, the files of Konex, and the server, and says what to do. It also works when the server
+does not start. The exit code is 1 if something fails, and 0 if there are only warnings. `--json` prints the
+same as JSON. [`knx status`](monitoring.md) only looks at the running server.
+
+To ask somebody else for help, collect everything that explains a problem in one file:
+
+```sh
+knx debug
+```
+
+The archive has logs, API objects, the configuration, and facts about the machine. Secrets, ConfigMaps, keys,
+variables of containers, and values of charts are left out. It still contains names, addresses, commands, and
+the output of programs, so look at it before you share it.
+
+## Snapshots
+
+The server saves all API objects every 60 minutes in `snapshots` in the data directory, and keeps the last
+24 copies. The settings `datastore.snapshotIntervalMinutes` and `datastore.snapshotRetention` change this.
+
+If the database is damaged or missing when the server starts, the server continues with the latest snapshot
+that works. If it finds the damage while it runs, it stops, and systemd starts it again. Changes since the
+snapshot are lost:
+
+- Containers of Pods that the snapshot does not know are removed.
+- Files of newer PersistentVolumes stay in `storage`, but no claim leads to them.
+
+The log and `knx status` say which snapshot was used. The damaged files stay as
+`konex.db.replaced-NUMBER`, for the last three times.
+
+## Backup and restore
+
+Snapshots are on the same disk. For another place, save the state of the cluster in one file:
+
+```sh
+knx backup /mnt/other-disk          # a new file in this directory
+ssh server knx backup - >konex.tar  # or through the network
+```
+
+The server can run meanwhile. The file contains all API objects, **including Secrets, and the private keys** of
+the cluster. Whoever has it controls the cluster, so keep it as safe as a password. It does not contain
+images, or [files of volumes](storage.md#backup).
+
+To return to a backup, on the same or on another machine:
+
+```sh
+systemctl --user stop konex
+knx restore konex.tar
+systemctl --user start konex
+```
+
+The previous state stays in the data directory, and `knx restore` prints where. A file from `snapshots` works
+as well, and leaves certificates and keys as they are.
+
+On another machine, the node keeps its earlier name, because Pods and volumes belong to it. Copy the files of
+volumes to the same place in the new data directory before you start the server. The path of the data
+directory must be the same as well, because PersistentVolumes contain it.
+
+## Certificates
+
+The certificate authority of a cluster is valid for ten years, and all other certificates for one year. The
+server renews them a month before they expire, while everything continues to run, and writes them to
+`admin.kubeconfig`. **Copies of this file** in other places expire after a year at most. Copy it again, or
+use the original.
+
+```sh
+knx cert rotate          # new certificates now
+knx cert rotate --all    # also a new authority and a new key for tokens
+```
+
+Use `--all` if somebody else could have copied a key, a kubeconfig, or a backup, or before the authority
+expires. The server must be stopped. Afterwards, no earlier kubeconfig, certificate, or token works. Pods get
+new tokens when the server starts. Restart those that read the certificate of the authority only once.
+
+## Full disks and memory
+
+Every ten seconds, Konex checks the disk with the data directory and the memory of the machine:
+
+| Free space on the disk is below | What happens |
+| --- | --- |
+| 10 percent, but at most 10 GiB | Images that no container uses are removed, until 15 percent or 15 GiB are free. |
+| 5 percent, but at most 2 GiB | Also, no new Pods start, and Pods that use much space have to end. |
+
+If less than 100 MiB of memory are available for 20 seconds, no new Pods start either, and Pods that use much
+memory have to end.
+
+One Pod ends at a time: first those that use more than they request, then those with a lower priority, and then
+the largest one. Pods that use less than 64 MiB, and those with a system priority, continue. An ended
+Pod has the status `Failed` with the reason `Evicted`. If the disk was the reason, its logs and `emptyDir`
+volumes are deleted. Deployments and other controllers start another one as soon as there is space.
+
+Images from archives in the directory `images`, and those that Pods mention, are never removed.
+
+**Limits for a Pod** are checked every minute, for changed files and logs of containers with
+`resources.limits.ephemeral-storage`, and for `emptyDir` volumes with `sizeLimit`. A Pod that exceeds them has
+to end. Logs of a container take up to 50 MiB in any case. The size of a
+[PersistentVolume](storage.md#sizes) has no limit.

@@ -1728,3 +1728,52 @@ fn certificates_can_be_replaced() {
         .and_then(|()| connection.read_to_string(&mut String::new()));
     assert!(result.is_err(), "the earlier certificate is refused");
 }
+
+#[test]
+fn problems_can_be_examined() {
+    let setup = Setup::new();
+    let (_, output, _) = knx(&setup, &["doctor", "--json"]);
+    let checks: Value = serde_json::from_str(&output).expect("JSON");
+    let find = |checks: &Value, name: &str| {
+        let mut checks = checks.as_array().expect("list").iter();
+        checks.find(|check| check["name"] == name).cloned()
+    };
+    let server = find(&checks, "server").expect("check");
+    assert_eq!(server["outcome"], "warning", "{server}");
+    assert!(find(&checks, "ports").is_some());
+
+    let server = setup.start();
+    let secret = json!({"metadata": {"name": "hidden"}, "stringData": {"a": "hunter2"}});
+    let path = "/api/v1/namespaces/default/secrets";
+    assert_eq!(server.create(path, &secret).status, 201);
+    let mut web = pod("web");
+    web["spec"]["containers"][0]["env"] = json!([{"name": "PASSWORD", "value": "hunter2"}]);
+    assert_eq!(server.create(PODS, &web).status, 201);
+    let (_, output, _) = knx(&setup, &["doctor", "--json"]);
+    let checks: Value = serde_json::from_str(&output).expect("JSON");
+    assert!(find(&checks, "ports").is_none());
+    for name in ["certificates", "file permissions"] {
+        let check = find(&checks, name).expect("check");
+        assert_eq!(check["outcome"], "ok", "{check}");
+    }
+    let kubeconfig = setup.data_dir().join("admin.kubeconfig");
+    let mode = fs::Permissions::from_mode(0o644);
+    fs::set_permissions(kubeconfig, mode).expect("set permissions");
+    let (code, output, _) = knx(&setup, &["doctor"]);
+    assert_eq!(code, Some(1));
+    assert!(output.contains("chmod 600"), "{output}");
+
+    let (code, output, error) = knx(&setup, &["debug", "bundle.tar.gz"]);
+    assert_eq!(code, Some(0), "{error}");
+    assert!(output.contains("bundle.tar.gz"), "{output}");
+    let listing = Command::new("tar")
+        .args(["--extract", "--to-stdout", "--file"])
+        .arg(setup.dir.path().join("bundle.tar.gz"))
+        .output()
+        .expect("run tar");
+    let text = String::from_utf8_lossy(&listing.stdout);
+    assert!(text.contains("\"name\": \"web\""), "no pods");
+    for secret in ["hunter2", "PRIVATE KEY", "client-key-data"] {
+        assert!(!text.contains(secret), "{secret} is in the bundle");
+    }
+}

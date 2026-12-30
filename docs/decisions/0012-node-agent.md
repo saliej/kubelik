@@ -47,7 +47,7 @@ large program with many features that a personal machine does not need. Konex su
   unless they use the pull policy `Always`.
 - Containers do not start if they use volumes other than `emptyDir`, `hostPath`, and those in
   [ADR 0014](0014-configmaps-and-secrets.md), which also describes `subPath`.
-- Unused images are not removed.
+- Unused images are only removed when the disk is almost full (ADR 0038).
 - The Pod network cannot be configured. Firewall rules of the host can block it: Docker, for example,
   drops forwarded packets by default.
 

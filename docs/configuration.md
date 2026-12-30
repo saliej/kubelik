@@ -2,7 +2,7 @@
 
 Konex configuration is **JSON**. YAML is not supported. The current schema version is **1**.
 
-> **Current status:** `knx server` uses every setting except those for snapshots, which are validated but have no effect yet.
+> **Current status:** `knx server` uses every setting.
 
 ## Discovery
 
@@ -180,6 +180,6 @@ Exit codes: `0` success, `1` configuration error, `2` command-line usage error.
 | System config convention (explicit) | `/etc/konex/config.json` |
 | Rootless state (`dataDir`) | `$XDG_DATA_HOME/konex` (default `$HOME/.local/share/konex`) |
 | Rootful state (`dataDir`) | `/var/lib/konex` |
-| Datastore snapshots (planned) | `$dataDir/snapshots` |
+| Datastore snapshots | `$dataDir/snapshots` |
 
 The environment prefix is `KNX_`; project directories keep the name `konex`.

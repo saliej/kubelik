@@ -13,6 +13,8 @@ Konex 0.1.0 (Kubernetes 1.37.4): ok, running for 28s
 
 COMPONENT     STATE      DETAILS
 datastore     ok         4739 KiB
+snapshots     ok         24, the latest is 12m old
+certificates  ok         valid until 2027-12-30
 controllers   ok
 node          ok         containerd://v2.4.4
 network       ok
@@ -30,6 +32,8 @@ Objects of add-ons that differ from their definition:
 
 The states are `ok`, `disabled`, `starting`, and `failed`. The exit code is 0 only if everything is `ok` or
 `disabled`, so that scripts can wait for the server. `--json` prints the same as JSON.
+
+If the server does not run, or a part fails, [`knx doctor`](operations.md#find-problems) says more.
 
 The command reads the administrator credentials from the data directory. It finds the server with the same
 [configuration](configuration.md) as `knx server`, for example `sudo knx status --mode rootful` for the
@@ -69,6 +73,8 @@ The API server has metrics in the text format of Prometheus at `/metrics`:
 | `konex_component_healthy` | 1 for each part of the server that works, otherwise 0 |
 | `konex_controller_pass_duration_seconds`, `konex_controller_errors_total` | Work of the controllers |
 | `konex_datastore_size_bytes`, `konex_datastore_revision` | Size of the database, and number of changes |
+| `konex_datastore_snapshot_timestamp_seconds` | Time of the latest [snapshot](operations.md#snapshots) |
+| `konex_certificate_expiration_timestamp_seconds` | When certificates expire |
 | `apiserver_request_total`, `apiserver_request_duration_seconds` | Requests to the API |
 | `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` | Usage of each container |
 | `node_cpu_usage_seconds_total`, `node_memory_working_set_bytes` | Usage of the node |
