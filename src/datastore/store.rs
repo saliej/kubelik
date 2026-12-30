@@ -11,7 +11,9 @@ use rusqlite::{
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use tokio::sync::watch;
+use tracing::warn;
 
+use super::keyring::Keyring;
 use super::snapshot;
 use super::watch::{EventType, Watch};
 use super::{Revision, StoreError};
@@ -21,7 +23,7 @@ const APPLICATION_ID: i64 = 0x4b4e_4558;
 pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Entry N upgrades schema version N to N + 1. Released entries must never change.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     "
     CREATE TABLE state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -55,6 +57,9 @@ const MIGRATIONS: [&str; 3] = [
     "ALTER TABLE events ADD COLUMN previous TEXT;",
     // The revision of that document, for lists as of an earlier revision.
     "ALTER TABLE events ADD COLUMN previous_revision INTEGER;",
+    // Secrets are encrypted from now on. Whether unused parts of the file can still contain some
+    // that were not, or that have an old key.
+    "ALTER TABLE state ADD COLUMN has_old_secrets INTEGER NOT NULL DEFAULT 1;",
 ];
 
 /// Identifies one object. The core API group and the namespace of cluster-scoped objects are
@@ -137,6 +142,8 @@ pub struct Store {
 pub(super) struct Inner {
     pub(super) path: PathBuf,
     connection: Mutex<Connection>,
+    /// For the documents of Secrets.
+    pub(super) keys: Keyring,
     /// Latest committed revision, for waking watches.
     head: Mutex<Revision>,
     changed: Condvar,
@@ -153,7 +160,8 @@ pub(super) struct Inner {
 impl Store {
     /// Open the datastore at `path`, creating it if it does not exist.
     ///
-    /// Takes an exclusive lock, completes an interrupted restore, and checks integrity.
+    /// Takes an exclusive lock, completes an interrupted restore, and checks integrity. The keys for
+    /// Secrets are in the directory `pki` next to it.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
             DirBuilder::new()
@@ -171,13 +179,23 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         initialize(&mut connection, path).map_err(|error| corruption(error, path))?;
-        check(&connection, path)?;
+        let directory = snapshot::keys_of(path).0;
+        let present = Keyring::load(&directory)?;
+        let is_new = present.is_none();
+        let keys = present.map_or_else(Keyring::generate, Ok)?;
+        // If only the keys are gone, new ones would not help.
+        check(&connection, path, Some(&keys))?;
+        if is_new {
+            keys.save(&directory)?;
+        }
+        encrypt_old_secrets(&mut connection, &keys).map_err(|error| corruption(error, path))?;
         let head = current_revision(&connection)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 path: path.to_path_buf(),
                 connection: Mutex::new(connection),
+                keys,
                 head: Mutex::new(head),
                 changed: Condvar::new(),
                 revisions: watch::Sender::new(head),
@@ -226,7 +244,7 @@ impl Store {
         let is_damaged = match &result {
             Err(StoreError::Sqlite(error)) => is_damage(error),
             // Only documents that can be read are ever written.
-            Err(StoreError::Json(_)) => true,
+            Err(StoreError::Json(_) | StoreError::Undecipherable(_)) => true,
             _ => false,
         };
         if is_damaged {
@@ -247,9 +265,9 @@ impl Store {
 
     /// Store a new object. Fails if the key exists.
     pub fn create(&self, key: &ResourceKey, value: Value) -> Result<Object, StoreError> {
-        let document = serialize(key, &value)?;
+        let document = self.serialize(key, &value)?;
         self.write(|transaction, revision| {
-            if find(transaction, key)?.is_some() {
+            if self.find(transaction, key)?.is_some() {
                 return Err(StoreError::AlreadyExists(key.clone()));
             }
             transaction
@@ -265,7 +283,7 @@ impl Store {
                     revision,
                     document
                 ])?;
-            record(transaction, EventType::Added, key, revision, &value, None)?;
+            self.record(transaction, EventType::Added, key, revision, &value, None)?;
             Ok(Object {
                 key: key.clone(),
                 revision: if self.dry_run { 0 } else { revision },
@@ -283,9 +301,9 @@ impl Store {
         expected: Revision,
         value: Value,
     ) -> Result<Object, StoreError> {
-        let document = serialize(key, &value)?;
+        let document = self.serialize(key, &value)?;
         self.write(|transaction, revision| {
-            let previous = find_at(transaction, key, Some(expected))?;
+            let previous = self.find_at(transaction, key, Some(expected))?;
             transaction
                 .prepare_cached(
                     "UPDATE objects SET revision = ?5, value = ?6
@@ -300,7 +318,7 @@ impl Store {
                     document
                 ])?;
             let previous = Some(&previous);
-            record(
+            self.record(
                 transaction,
                 EventType::Modified,
                 key,
@@ -325,14 +343,14 @@ impl Store {
         expected: Option<Revision>,
     ) -> Result<Object, StoreError> {
         self.write(|transaction, revision| {
-            let object = find_at(transaction, key, expected)?;
+            let object = self.find_at(transaction, key, expected)?;
             transaction
                 .prepare_cached(
                     "DELETE FROM objects
                      WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4",
                 )?
                 .execute(params![key.group, key.resource, key.namespace, key.name])?;
-            record(
+            self.record(
                 transaction,
                 EventType::Deleted,
                 key,
@@ -348,7 +366,7 @@ impl Store {
     }
 
     pub fn get(&self, key: &ResourceKey) -> Result<Option<Object>, StoreError> {
-        self.observe(find(&self.connection(), key))
+        self.observe(self.find(&self.connection(), key))
     }
 
     pub fn list(&self, selector: &Selector) -> Result<ObjectList, StoreError> {
@@ -389,7 +407,7 @@ impl Store {
                     after.0,
                     after.1
                 ],
-                read_object,
+                |row| read_object(row, &self.inner.keys),
             )?
             .collect::<Result<_, _>>()?;
         let current = current_revision(&connection)?;
@@ -402,7 +420,7 @@ impl Store {
                 Err(StoreError::FutureRevision { requested, current })
             }
             Some(requested) if requested < current => {
-                undo_changes(&connection, selector, after, list)
+                undo_changes(&connection, &self.inner.keys, selector, after, list)
             }
             _ => Ok(list),
         }
@@ -430,7 +448,7 @@ impl Store {
                     prefix,
                     end
                 ],
-                read_object,
+                |row| read_object(row, &self.inner.keys),
             )?
             .collect()
     }
@@ -479,6 +497,86 @@ impl Store {
                 .changed
                 .wait_timeout_while(head, timeout, |head| *head <= revision),
         );
+    }
+
+    /// Refuses documents that nobody could read again.
+    fn serialize(&self, key: &ResourceKey, value: &Value) -> Result<String, StoreError> {
+        if depth(value) > MAX_DEPTH {
+            return Err(StoreError::TooLarge(key.clone()));
+        }
+        let document = value.to_string();
+        if document.len() > MAX_SIZE {
+            return Err(StoreError::TooLarge(key.clone()));
+        }
+        self.inner.keys.seal(key, document)
+    }
+
+    fn find(
+        &self,
+        connection: &Connection,
+        key: &ResourceKey,
+    ) -> Result<Option<Object>, StoreError> {
+        connection
+            .prepare_cached(
+                "SELECT api_group, resource, namespace, name, revision, value FROM objects
+             WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4",
+            )?
+            .query_and_then(
+                params![key.group, key.resource, key.namespace, key.name],
+                |row| read_object(row, &self.inner.keys),
+            )?
+            .next()
+            .transpose()
+    }
+
+    fn find_at(
+        &self,
+        connection: &Connection,
+        key: &ResourceKey,
+        expected: Option<Revision>,
+    ) -> Result<Object, StoreError> {
+        let object = self
+            .find(connection, key)?
+            .ok_or_else(|| StoreError::NotFound(key.clone()))?;
+        match expected {
+            Some(expected) if expected != object.revision => Err(StoreError::Conflict {
+                key: key.clone(),
+                expected,
+                current: object.revision,
+            }),
+            _ => Ok(object),
+        }
+    }
+
+    fn record(
+        &self,
+        transaction: &Transaction<'_>,
+        event_type: EventType,
+        key: &ResourceKey,
+        revision: Revision,
+        value: &Value,
+        previous: Option<&Object>,
+    ) -> Result<(), StoreError> {
+        let seal = |value: &Value| self.inner.keys.seal(key, value.to_string());
+        transaction
+            .prepare_cached(
+                "INSERT INTO events
+                 (revision, type, api_group, resource, namespace, name, value, previous,
+                  previous_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?
+            .execute(params![
+                revision,
+                event_type.as_str(),
+                key.group,
+                key.resource,
+                key.namespace,
+                key.name,
+                seal(value)?,
+                previous.map(|object| seal(&object.value)).transpose()?,
+                previous.map(|object| object.revision)
+            ])?;
+        Ok(())
     }
 
     /// Run `change` with the next revision, and commit only if it succeeds.
@@ -542,57 +640,16 @@ pub(crate) fn depth(value: &Value) -> usize {
     }
 }
 
-/// Refuses documents that nobody could read again.
-fn serialize(key: &ResourceKey, value: &Value) -> Result<String, StoreError> {
-    if depth(value) > MAX_DEPTH {
-        return Err(StoreError::TooLarge(key.clone()));
-    }
-    let document = value.to_string();
-    if document.len() > MAX_SIZE {
-        return Err(StoreError::TooLarge(key.clone()));
-    }
-    Ok(document)
-}
-
 pub(super) fn current_revision(connection: &Connection) -> Result<Revision, StoreError> {
     Ok(connection
         .prepare_cached("SELECT revision FROM state")?
         .query_row([], |row| row.get(0))?)
 }
 
-fn find(connection: &Connection, key: &ResourceKey) -> Result<Option<Object>, StoreError> {
-    connection
-        .prepare_cached(
-            "SELECT api_group, resource, namespace, name, revision, value FROM objects
-             WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4",
-        )?
-        .query_and_then(
-            params![key.group, key.resource, key.namespace, key.name],
-            read_object,
-        )?
-        .next()
-        .transpose()
-}
-
-fn find_at(
-    connection: &Connection,
-    key: &ResourceKey,
-    expected: Option<Revision>,
-) -> Result<Object, StoreError> {
-    let object = find(connection, key)?.ok_or_else(|| StoreError::NotFound(key.clone()))?;
-    match expected {
-        Some(expected) if expected != object.revision => Err(StoreError::Conflict {
-            key: key.clone(),
-            expected,
-            current: object.revision,
-        }),
-        _ => Ok(object),
-    }
-}
-
 /// Turn the present objects into those that existed at the revision of the list.
 fn undo_changes(
     connection: &Connection,
+    keys: &Keyring,
     selector: &Selector,
     after: (&str, &str),
     list: ObjectList,
@@ -640,7 +697,7 @@ fn undo_changes(
                 objects.remove(&key);
             }
             (Some(text), Some(revision)) => {
-                let value = serde_json::from_str(&text)?;
+                let value = serde_json::from_str(&keys.open(&key, &text)?)?;
                 let object = Object {
                     key: key.clone(),
                     revision,
@@ -666,45 +723,97 @@ pub(super) fn compacted_revision(connection: &Connection) -> Result<Revision, St
 }
 
 /// Read the columns `api_group, resource, namespace, name, revision, value`.
-pub(super) fn read_object(row: &Row<'_>) -> Result<Object, StoreError> {
+pub(super) fn read_object(row: &Row<'_>, keys: &Keyring) -> Result<Object, StoreError> {
+    let key = read_key(row)?;
+    let stored = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
+    let value = serde_json::from_str(&keys.open(&key, stored)?)?;
     Ok(Object {
-        key: ResourceKey {
-            group: row.get(0)?,
-            resource: row.get(1)?,
-            namespace: row.get(2)?,
-            name: row.get(3)?,
-        },
+        key,
         revision: row.get(4)?,
-        value: serde_json::from_str(row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?)?,
+        value,
     })
 }
 
-fn record(
-    transaction: &Transaction<'_>,
-    event_type: EventType,
-    key: &ResourceKey,
-    revision: Revision,
-    value: &Value,
-    previous: Option<&Object>,
-) -> Result<(), StoreError> {
-    transaction
-        .prepare_cached(
-            "INSERT INTO events
-                 (revision, type, api_group, resource, namespace, name, value, previous,
-                  previous_revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?
-        .execute(params![
-            revision,
-            event_type.as_str(),
-            key.group,
-            key.resource,
-            key.namespace,
-            key.name,
-            value.to_string(),
-            previous.map(|object| object.value.to_string()),
-            previous.map(|object| object.revision)
-        ])?;
+/// Read the columns `api_group, resource, namespace, name`.
+fn read_key(row: &Row<'_>) -> rusqlite::Result<ResourceKey> {
+    Ok(ResourceKey {
+        group: row.get(0)?,
+        resource: row.get(1)?,
+        namespace: row.get(2)?,
+        name: row.get(3)?,
+    })
+}
+
+/// Encrypt Secrets that are not, or that have an old key.
+fn encrypt_old_secrets(connection: &mut Connection, keys: &Keyring) -> Result<(), StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut has_changed = false;
+    for (table, column) in [
+        ("objects", "value"),
+        ("events", "value"),
+        ("events", "previous"),
+    ] {
+        let columns = format!("api_group, resource, namespace, name, revision, {column}");
+        let query = format!(
+            "SELECT {columns} FROM {table}
+             WHERE api_group = '' AND resource = 'secrets' AND {column} IS NOT NULL"
+        );
+        let update = format!(
+            "UPDATE {table} SET {column} = ?6
+             WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4
+               AND revision = ?5"
+        );
+        let mut old = Vec::new();
+        let mut statement = transaction.prepare(&query)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let stored = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
+            if !keys.is_current(stored) {
+                let revision: Revision = row.get(4)?;
+                old.push((read_key(row)?, revision));
+            }
+        }
+        // One at a time, because all together can be large.
+        let query = format!(
+            "SELECT {column} FROM {table}
+             WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3 AND name = ?4
+               AND revision = ?5"
+        );
+        for (key, revision) in old {
+            let position = params![key.group, key.resource, key.namespace, key.name, revision];
+            let stored: String = transaction.query_row(&query, position, |row| row.get(0))?;
+            let stored = keys.seal(&key, keys.open(&key, &stored)?.into_owned())?;
+            transaction.execute(
+                &update,
+                params![
+                    key.group,
+                    key.resource,
+                    key.namespace,
+                    key.name,
+                    revision,
+                    stored
+                ],
+            )?;
+            has_changed = true;
+        }
+    }
+    if has_changed {
+        transaction.execute("UPDATE state SET has_old_secrets = 1", [])?;
+    }
+    transaction.commit()?;
+
+    let query = "SELECT has_old_secrets FROM state";
+    if connection.query_row(query, [], |row| row.get::<_, bool>(0))? {
+        // The file and its log still contain the previous texts in unused places.
+        let clean = "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);
+                     UPDATE state SET has_old_secrets = 0;";
+        match connection.execute_batch(clean) {
+            Err(error) if is_damage(&error) => return Err(error.into()),
+            // It needs space on the disk. The next start tries it again.
+            Err(error) => warn!("cannot remove earlier texts of Secrets from the disk: {error}"),
+            Ok(()) => {}
+        }
+    }
     Ok(())
 }
 
@@ -802,13 +911,19 @@ fn check_header(connection: &Connection, path: &Path) -> Result<(), StoreError> 
 }
 
 /// Check the header and the integrity of an open datastore.
-pub(super) fn verify(connection: &Connection, path: &Path) -> Result<Revision, StoreError> {
+///
+/// Secrets are only decrypted if there are keys.
+pub(super) fn verify(
+    connection: &Connection,
+    path: &Path,
+    keys: Option<&Keyring>,
+) -> Result<Revision, StoreError> {
     check_header(connection, path).map_err(|error| corruption(error, path))?;
-    check(connection, path)?;
+    check(connection, path, keys)?;
     current_revision(connection).map_err(|error| corruption(error, path))
 }
 
-fn check(connection: &Connection, path: &Path) -> Result<(), StoreError> {
+fn check(connection: &Connection, path: &Path, keys: Option<&Keyring>) -> Result<(), StoreError> {
     let detail: String = connection
         .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
         .map_err(|error| corruption(error.into(), path))?;
@@ -820,7 +935,7 @@ fn check(connection: &Connection, path: &Path) -> Result<(), StoreError> {
         return Err(corrupt(detail));
     }
     // SQLite does not know what the text should be.
-    check_documents(connection)
+    check_documents(connection, keys)
         .map_err(|error| corruption(error, path))?
         .map_or(Ok(()), |name| {
             Err(corrupt(format!("the document of {name} is damaged")))
@@ -828,19 +943,31 @@ fn check(connection: &Connection, path: &Path) -> Result<(), StoreError> {
 }
 
 /// Returns the name of an object that cannot be read.
-fn check_documents(connection: &Connection) -> Result<Option<String>, StoreError> {
+fn check_documents(
+    connection: &Connection,
+    keys: Option<&Keyring>,
+) -> Result<Option<String>, StoreError> {
     let tables = "SELECT count(*) FROM sqlite_schema WHERE name = 'objects'";
     let tables: i64 = connection.query_row(tables, [], |row| row.get(0))?;
     if tables == 0 {
         return Ok(None);
     }
-    let mut statement = connection.prepare("SELECT resource, name, value FROM objects")?;
+    let mut statement = connection
+        .prepare("SELECT api_group, resource, namespace, name, revision, value FROM objects")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let text = row.get_ref(2)?.as_str().ok();
-        if !text.is_some_and(|text| serde_json::from_str::<IgnoredAny>(text).is_ok()) {
+        let text = row.get_ref(5)?.as_str().ok();
+        let mut is_usable =
+            text.is_some_and(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());
+        if let (true, Some(text), Some(keys), Ok(key)) = (is_usable, text, keys, read_key(row)) {
+            is_usable = match keys.open(&key, text) {
+                Err(error @ StoreError::MissingKey(_)) => return Err(error),
+                result => result.is_ok(),
+            };
+        }
+        if !is_usable {
             let part = |index| row.get_ref(index).ok()?.as_str().ok().map(str::to_owned);
-            let name = [part(0), part(1)].map(Option::unwrap_or_default);
+            let name = [part(1), part(3)].map(Option::unwrap_or_default);
             return Ok(Some(name.join(" ")));
         }
     }
@@ -873,6 +1000,10 @@ pub(super) fn corruption(error: StoreError, path: &Path) -> StoreError {
                 detail: source.to_string(),
             }
         }
+        StoreError::Undecipherable(_) => StoreError::Corrupt {
+            path: path.to_path_buf(),
+            detail: error.to_string(),
+        },
         _ => error,
     }
 }

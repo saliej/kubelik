@@ -1679,6 +1679,9 @@ fn a_backup_restores_the_whole_cluster() {
 
     let server = setup.start();
     assert_eq!(server.create(PODS, &pod("before")).status, 201);
+    let secrets = "/api/v1/namespaces/default/secrets";
+    let secret = json!({"metadata": {"name": "s"}, "stringData": {"key": "value"}});
+    assert_eq!(server.create(secrets, &secret).status, 201);
     let (code, output, error) = knx(&setup, &["backup", "saved.tar"]);
     assert_eq!(code, Some(0), "{error}");
     assert!(output.contains("saved.tar"), "{output}");
@@ -1711,6 +1714,8 @@ fn a_backup_restores_the_whole_cluster() {
     let server = setup.start();
     let names = |name: &str| server.get(Some("admin"), &format!("{PODS}/{name}")).status;
     assert_eq!((names("before"), names("after")), (200, 404));
+    let secret = server.get(Some("admin"), &format!("{secrets}/s"));
+    assert_eq!(secret.status, 200, "the backup contains its key");
     drop(server);
     assert_eq!(knx(&setup, &["reset", "--yes"]).0, Some(0));
     assert!(!setup.data_dir().exists());

@@ -155,7 +155,7 @@ enum CertCommand {
     ///
     /// A running server does this within seconds, and writes a new kubeconfig.
     Rotate {
-        /// Also replace the certificate authority and the key for tokens
+        /// Also replace the certificate authority and the keys for tokens and Secrets
         ///
         /// All earlier kubeconfigs and tokens stop working, for example because somebody could
         /// have copied them. The server must not run.

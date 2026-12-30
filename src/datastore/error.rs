@@ -52,6 +52,19 @@ pub enum StoreError {
     },
     #[error("stored document is not valid JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// Somebody changed the document, or it is damaged.
+    #[error("cannot decrypt {0}")]
+    Undecipherable(ResourceKey),
+    #[error(
+        "the key for {0} is not in pki/secrets.key; restore this file, or a backup that contains it"
+    )]
+    MissingKey(ResourceKey),
+    #[error("{path} can be accessed by other users (mode {mode:03o}); run: chmod 600 {path}")]
+    KeyPermissions { path: PathBuf, mode: u32 },
+    #[error("{0} does not contain usable keys; restore it from a backup")]
+    InvalidKeys(PathBuf),
+    #[error("cannot encrypt")]
+    Encryption,
     #[error("datastore error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }

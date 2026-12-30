@@ -132,16 +132,21 @@ impl Watch {
                     BATCH_SIZE as i64
                 ],
                 |row| {
+                    let keys = &self.store.inner.keys;
+                    let object = read_object(row, keys)?;
                     let name: String = row.get(6)?;
+                    let previous = row
+                        .get::<_, Option<String>>(7)?
+                        .map(|text| -> Result<_, StoreError> {
+                            Ok(serde_json::from_str(&keys.open(&object.key, &text)?)?)
+                        })
+                        .transpose()?;
                     Ok(Event {
                         event_type: EventType::parse(&name).ok_or_else(|| {
                             rusqlite::Error::InvalidColumnType(6, name, rusqlite::types::Type::Text)
                         })?,
-                        object: read_object(row)?,
-                        previous: row
-                            .get::<_, Option<String>>(7)?
-                            .map(|text| serde_json::from_str(&text))
-                            .transpose()?,
+                        object,
+                        previous,
                     })
                 },
             )?

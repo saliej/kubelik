@@ -41,6 +41,13 @@ snapshot are lost:
 The log and `knx status` say which snapshot was used. The damaged files stay as
 `konex.db.replaced-NUMBER`, for the last three times.
 
+## Keys of Secrets
+
+Secrets are encrypted in the database and in snapshots. The keys are in `pki/secrets.key` in the data directory.
+Without this file, nobody can read the Secrets, and the server does not start. [Backups](#backup-and-restore)
+contain it. If somebody could have copied the keys, stop the server and run `knx cert rotate --all`. This
+replaces all keys and certificates, so that earlier kubeconfigs stop working.
+
 ## Backup and restore
 
 Snapshots are on the same disk. For another place, save the state of the cluster in one file:
@@ -64,7 +71,7 @@ systemctl --user start konex
 
 This needs free space for two copies of the database. The previous state stays in the data directory, and
 `knx restore` prints where. A file from `snapshots` works
-as well, and leaves certificates and keys as they are.
+as well, and leaves certificates and keys as they are. It needs the keys of the cluster that made it.
 
 On another machine, the node keeps its earlier name, because Pods and volumes belong to it. Copy the files of
 volumes to the same place in the new data directory before you start the server. The path of the data
@@ -128,7 +135,7 @@ use the original.
 
 ```sh
 knx cert rotate          # new certificates now
-knx cert rotate --all    # also a new authority and a new key for tokens
+knx cert rotate --all    # also a new authority and new keys for tokens and Secrets
 ```
 
 Use `--all` if somebody else could have copied a key, a kubeconfig, or a backup, or before the authority

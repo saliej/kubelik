@@ -9,7 +9,10 @@ use time::OffsetDateTime;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
 
-use super::snapshot::{create, is_lost, remove_database, remove_if_exists, replace, verify_file};
+use super::keyring::Keyring;
+use super::snapshot::{
+    create, is_lost, keys_of, remove_database, remove_if_exists, replace, verify_file,
+};
 use super::store::lock;
 use super::{Revision, Store, StoreError};
 
@@ -149,9 +152,10 @@ pub(crate) fn open(
         result => return Ok((result?, None)),
     };
     let highest = snapshots.highest()?;
+    let keys = Keyring::load(&keys_of(path).0)?.unwrap_or_default();
     let mut unusable = Vec::new();
     for snapshot in snapshots.list()? {
-        if let Err(error) = verify_file(&snapshot.path) {
+        if let Err(error) = verify_file(&snapshot.path, Some(&keys)) {
             unusable.push((snapshot.path, error.to_string()));
             continue;
         }
@@ -176,6 +180,7 @@ mod tests {
     use time::Duration;
 
     use super::super::ResourceKey;
+    use super::super::snapshot::rotate_keys;
     use super::super::store::with_suffix;
     use super::*;
 
@@ -335,7 +340,7 @@ mod tests {
         drop(store);
         let keys = |name: &str| fixture.path().with_file_name(name);
         for name in ["pki", "pki.restore"] {
-            fs::create_dir(keys(name)).expect("create");
+            fs::create_dir_all(keys(name)).expect("create");
             fs::write(keys(name).join("name"), name).expect("write");
         }
         // Without a new datastore, the restore has not begun.
@@ -369,6 +374,80 @@ mod tests {
         let (store, recovery) = fixture.open();
         assert!(recovery.is_some());
         assert!(store.get(&key("o1")).expect("get").is_some());
+    }
+
+    #[test]
+    fn snapshots_work_after_the_keys_change() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        let secret = ResourceKey::new("", "secrets", "a", "s");
+        store.create(&secret, json!({"a": 1})).expect("create");
+        fixture.step(&store, 1);
+        drop(store);
+        let directory = fixture.path().with_file_name("pki");
+        let ring = || fs::read_to_string(directory.join("secrets.key")).expect("read");
+        let before = ring();
+        let previous = rotate_keys(&fixture.path()).expect("rotate");
+        assert_eq!(previous, directory.with_file_name("pki.replaced-1"));
+        let after = ring();
+        assert_ne!(after, before);
+
+        // As if it was interrupted between the two directories.
+        fs::rename(&directory, directory.with_file_name("pki.restore")).expect("rename");
+        let (store, recovery) = fixture.open();
+        assert!(recovery.is_none());
+        assert_eq!(ring(), after);
+        assert!(store.get(&secret).expect("get").is_some());
+        drop(store);
+
+        damage(&fixture.path());
+        let (store, recovery) = fixture.open();
+        assert!(recovery.is_some());
+        assert!(store.get(&secret).expect("get").is_some());
+        // Documents with the previous key do not stay.
+        drop(store);
+        let current = after.lines().find(|line| !line.starts_with('#'));
+        fs::write(directory.join("secrets.key"), current.expect("key")).expect("write");
+        assert!(fixture.open().0.get(&secret).expect("get").is_some());
+    }
+
+    #[test]
+    fn lost_keys_are_not_replaced() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        let secret = ResourceKey::new("", "secrets", "a", "s");
+        store.create(&secret, json!({})).expect("create");
+        fixture.step(&store, 1);
+        drop(store);
+        let directory = fixture.path().with_file_name("pki");
+        let other = directory.with_file_name("other");
+        fs::rename(&directory, &other).expect("rename");
+        let result = open(&fixture.path(), &fixture.snapshots).map(drop);
+        assert!(matches!(result, Err(StoreError::MissingKey(_))));
+        assert!(!directory.exists());
+        let snapshot = &fixture.snapshots.list().expect("list")[0].path;
+        let result = replace(snapshot, &fixture.path(), None, 0);
+        assert!(matches!(result, Err(StoreError::MissingKey(_))));
+        fs::rename(&other, &directory).expect("rename");
+        assert!(fixture.open().0.get(&secret).expect("get").is_some());
+    }
+
+    #[test]
+    fn damaged_secrets_are_found() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        for name in ["one", "two"] {
+            let secret = ResourceKey::new("", "secrets", "a", name);
+            store.create(&secret, json!({})).expect("create");
+        }
+        fixture.step(&store, 1);
+        drop(store);
+        let connection = rusqlite::Connection::open(fixture.path()).expect("open");
+        let exchange = "UPDATE objects SET value = (SELECT value FROM objects WHERE name = 'one')
+                        WHERE name = 'two'";
+        connection.execute(exchange, []).expect("damage");
+        drop(connection);
+        assert!(fixture.open().1.is_some());
     }
 
     #[test]

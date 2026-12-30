@@ -559,8 +559,9 @@ pub fn rotate_certificates(
         pki::remove_issued(&directory)?;
         return Ok(None);
     }
-    let _lock = datastore::lock(&data_dir.join("konex.db"))?;
-    Ok(Some(datastore::set_aside(&directory, &directory)?))
+    let database = data_dir.join("konex.db");
+    let _lock = datastore::lock(&database)?;
+    Ok(Some(datastore::rotate_keys(&database)?))
 }
 
 /// Wait for a reason to stop the server: damage in the datastore, or a new version that does not

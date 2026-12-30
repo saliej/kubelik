@@ -349,6 +349,89 @@ fn foreign_and_newer_files_are_rejected_unchanged() {
     ));
 }
 
+/// Whether the text is anywhere on the disk, also in unused parts of files.
+fn is_on_disk(database: &Path, text: &str) -> bool {
+    ["", "-wal"].iter().any(|suffix| {
+        let content = fs::read(suffixed(database, suffix)).unwrap_or_default();
+        content
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    })
+}
+
+#[test]
+fn secrets_are_encrypted_on_the_disk() {
+    let fixture = Fixture::new();
+    let database = fixture.database();
+    let store = fixture.open();
+    let secret = ResourceKey::new("", "secrets", "a", "s");
+    let selector = Selector::new("", "secrets", Some("a"));
+    let document = |number: i32| json!({"data": {"key": "hidden", "number": number}});
+    let first = store.create(&secret, document(1)).expect("create");
+    let second = store
+        .update(&secret, first.revision, document(2))
+        .expect("update");
+    store
+        .create(&pod("a", "web"), json!("visible"))
+        .expect("create");
+    let check = |store: &Store| {
+        let list = |at| store.list_part(&selector, at, ("", "")).expect("list");
+        assert_eq!(list(None).items, std::slice::from_ref(&second));
+        assert_eq!(
+            list(Some(first.revision)).items,
+            std::slice::from_ref(&first)
+        );
+        let mut watch = store.watch(selector.clone(), 0).expect("watch");
+        assert_eq!(drain(&mut watch).len(), 2);
+        let mut watch = store
+            .watch(selector.clone(), first.revision)
+            .expect("watch");
+        let event = watch.next(NOW).expect("next").expect("event");
+        assert_eq!(event.object, second);
+        assert_eq!(event.previous, Some(first.value.clone()));
+    };
+    check(&store);
+    assert!(is_on_disk(&database, "visible"));
+    assert!(!is_on_disk(&database, "hidden"));
+    drop(store);
+    let key = fixture.file("state/pki/secrets.key");
+    let mode = fs::metadata(&key).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // As version 3 left it, with a deleted Secret.
+    let connection = rusqlite::Connection::open(&database).expect("open");
+    let update = "UPDATE objects SET value = ?1 WHERE resource = 'secrets'";
+    connection
+        .execute(update, [document(2).to_string()])
+        .expect("update");
+    let update = "UPDATE events SET value = ?2, previous = ?3 WHERE revision = ?1";
+    let texts = [1, 2].map(|number| document(number).to_string());
+    for (revision, value, previous) in [
+        (first.revision, &texts[0], None),
+        (second.revision, &texts[1], Some(&texts[0])),
+    ] {
+        let values = rusqlite::params![revision, value, previous];
+        connection.execute(update, values).expect("update");
+    }
+    connection
+        .execute_batch(
+            "INSERT INTO events (revision, type, api_group, resource, namespace, name, value)
+             VALUES (99, 'ADDED', '', 'secrets', 'a', 'old', '{\"data\": \"hidden forever\"}');
+             DELETE FROM events WHERE revision = 99;
+             ALTER TABLE state DROP COLUMN has_old_secrets;
+             PRAGMA user_version = 3;",
+        )
+        .expect("change the version");
+    drop(connection);
+    fs::remove_file(&key).expect("remove");
+    assert!(is_on_disk(&database, "hidden forever"));
+    let store = fixture.open();
+    check(&store);
+    assert!(!is_on_disk(&database, "hidden"));
+    drop(store);
+    check(&fixture.open());
+}
+
 #[test]
 fn a_version_1_datastore_is_upgraded() {
     let fixture = Fixture::new();
@@ -362,6 +445,7 @@ fn a_version_1_datastore_is_upgraded() {
         .execute_batch(
             "ALTER TABLE events DROP COLUMN previous;
              ALTER TABLE events DROP COLUMN previous_revision;
+             ALTER TABLE state DROP COLUMN has_old_secrets;
              PRAGMA user_version = 1;",
         )
         .expect("downgrade");

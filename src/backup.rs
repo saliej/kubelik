@@ -14,7 +14,7 @@ use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::api::document::format_time;
-use crate::datastore::{self, Revision, Snapshots, StoreError};
+use crate::datastore::{self, Keyring, Revision, Snapshots, StoreError};
 use crate::files;
 use crate::pki::{self, PkiError};
 use crate::{KUBERNETES_VERSION, VERSION};
@@ -244,9 +244,21 @@ fn restore_archive(
     let description = unpack(source, staging)?;
     let new_pki = staging.join(PKI);
     pki::check(&new_pki, now)?;
+    keep_keys(&new_pki, &database.with_file_name(PKI))?;
     let new_database = staging.join(DATABASE);
     let previous = datastore::replace(&new_database, database, Some(&new_pki), highest)?;
     Ok((description, previous))
+}
+
+/// Add the present keys of Secrets to those of the backup. The snapshots need them.
+fn keep_keys(new: &Path, present: &Path) -> Result<(), StoreError> {
+    // Whoever restores a backup can have lost them.
+    let Ok(Some(present)) = Keyring::load(present) else {
+        return Ok(());
+    };
+    let mut keys = Keyring::load(new)?.unwrap_or_default();
+    keys.extend(present);
+    keys.save(new)
 }
 
 /// Unpack the parts of a backup, and nothing else.

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::keyring::Keyring;
 use super::store::{corruption, current_revision, lock, verify, with_suffix};
 use super::{Revision, StoreError};
 use crate::files;
@@ -47,7 +48,9 @@ pub(super) fn create(source: &Path, destination: &Path) -> Result<Revision, Stor
     let result = (|| {
         copy_state(source, &partial)?;
         sync(&partial)?;
-        let revision = verify_file(&partial)?;
+        // Copies can come from somewhere without keys.
+        let keys = Keyring::load(&keys_of(source).0).ok().flatten();
+        let revision = verify_file(&partial, keys.as_ref())?;
         rename(&partial, destination)?;
         Ok(revision)
     })();
@@ -113,7 +116,9 @@ pub(crate) fn replace(
     highest: Revision,
 ) -> Result<Vec<PathBuf>, StoreError> {
     finish_restore(path)?;
-    verify_file(snapshot)?;
+    let directory = keys.map_or_else(|| keys_of(path).0, Path::to_path_buf);
+    let ring = Keyring::load(&directory)?.unwrap_or_default();
+    verify_file(snapshot, Some(&ring))?;
     let partial = with_suffix(path, ".partial");
     let present = revision_of(path).unwrap_or(0);
     if let Err(error) = prepare(snapshot, &partial, highest.max(present)) {
@@ -145,7 +150,7 @@ fn prepare(snapshot: &Path, partial: &Path, highest: Revision) -> Result<(), Sto
     ))?;
     drop(connection);
     sync(partial)?;
-    verify_file(partial).map(drop)
+    verify_file(partial, None).map(drop)
 }
 
 /// The revision of a datastore that can be damaged.
@@ -159,7 +164,7 @@ fn revision_of(path: &Path) -> Option<Revision> {
 }
 
 /// The directory with the keys, and where new ones wait for the end of a restore.
-fn keys_of(path: &Path) -> (PathBuf, PathBuf) {
+pub(super) fn keys_of(path: &Path) -> (PathBuf, PathBuf) {
     let keys = path.with_file_name(KEYS);
     let pending = with_suffix(&keys, ".restore");
     (keys, pending)
@@ -170,6 +175,7 @@ fn keys_of(path: &Path) -> (PathBuf, PathBuf) {
 pub(super) fn finish_restore(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
     let pending = pending(path);
     if !pending.try_exists().map_err(StoreError::io(&pending))? {
+        finish_rotation(path)?;
         return Ok(Vec::new());
     }
     let mut all_previous = Vec::new();
@@ -196,6 +202,32 @@ pub(super) fn finish_restore(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
     Ok(all_previous)
 }
 
+/// Replace the directory with the keys, so that the server creates new ones. The keys of Secrets are
+/// in both, because snapshots still need the present one. Returns where the previous directory is.
+/// The caller must hold the lock.
+pub(crate) fn rotate_keys(path: &Path) -> Result<PathBuf, StoreError> {
+    finish_restore(path)?;
+    let (keys, pending_keys) = keys_of(path);
+    let mut ring = Keyring::load(&keys)?.unwrap_or_default();
+    ring.rotate()?;
+    remove_directory(&pending_keys)?;
+    ring.save(&pending_keys)?;
+    let previous = set_aside(&keys, &keys)?;
+    finish_rotation(path)?;
+    Ok(previous)
+}
+
+/// Complete [`rotate_keys`]. Without the keys, nobody could read the Secrets.
+fn finish_rotation(path: &Path) -> Result<(), StoreError> {
+    let (keys, pending_keys) = keys_of(path);
+    let exists = |path: &Path| path.try_exists().map_err(StoreError::io(path));
+    // Without a datastore, they belong to a restore that never happened.
+    if exists(path)? && !exists(&keys)? && exists(&pending_keys)? {
+        rename(&pending_keys, &keys)?;
+    }
+    Ok(())
+}
+
 /// Whether the datastore does not exist or has no content, and no restore is about to change that.
 pub(super) fn is_lost(path: &Path) -> Result<bool, StoreError> {
     let pending = pending(path);
@@ -213,7 +245,7 @@ fn pending(path: &Path) -> PathBuf {
 }
 
 /// Move a file or directory away from `path`. Returns its new location.
-pub(crate) fn set_aside(from: &Path, path: &Path) -> Result<PathBuf, StoreError> {
+fn set_aside(from: &Path, path: &Path) -> Result<PathBuf, StoreError> {
     let name = unused_name(path)?;
     rename(from, &name)?;
     remove_replaced(path)?;
@@ -261,12 +293,14 @@ fn remove_replaced(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Check a datastore file that no process is writing to.
-pub(crate) fn verify_file(path: &Path) -> Result<Revision, StoreError> {
+///
+/// Secrets are only decrypted if there are keys.
+pub(crate) fn verify_file(path: &Path, keys: Option<&Keyring>) -> Result<Revision, StoreError> {
     // Gives a clearer error than SQLite if the file is missing or unreadable.
     File::open(path).map_err(StoreError::io(path))?;
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| corruption(error.into(), path))?;
-    verify(&connection, path)
+    verify(&connection, path, keys)
 }
 
 fn path_text(path: &Path) -> Result<&str, StoreError> {
