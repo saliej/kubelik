@@ -19,7 +19,8 @@ use axum::response::{IntoResponse, Response};
 use prost::Message;
 use serde_json::{Map, Value, json};
 
-use super::http::{AppState, check_version};
+use super::discovery::check_version;
+use super::http::AppState;
 use crate::VERSION;
 use crate::api::{self, ApiError, Resource, Review};
 
@@ -176,10 +177,49 @@ fn schema_name(resource: &Resource) -> String {
 const METADATA: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta";
 
 fn metadata_schema() -> Value {
+    let text = |description: &str| json!({"type": "string", "description": description});
+    let time = |description: &str| json!({"type": "string", "format": "date-time", "description": description});
+    let number = |description: &str| json!({"type": "integer", "format": "int64", "description": description});
+    let map = |description: &str| {
+        json!({
+            "type": "object",
+            "description": description,
+            "additionalProperties": {"type": "string"},
+        })
+    };
+    let list = |kind: &str, description: &str| json!({"type": "array", "description": description, "items": {"type": kind}});
     json!({
         "type": "object",
         "description": "ObjectMeta is metadata that all persisted resources must have, which \
                         includes all objects users must create.",
+        "properties": {
+            "annotations": map("Annotations are values that tools store with an object. They \
+                                cannot be used to select objects."),
+            "creationTimestamp": time("CreationTimestamp is a timestamp representing the server \
+                                       time when this object was created. Read-only."),
+            "deletionGracePeriodSeconds": number("Number of seconds that the object has to end \
+                                                  before it is removed. Read-only."),
+            "deletionTimestamp": time("DeletionTimestamp is the time after which this object will \
+                                       be removed. Read-only."),
+            "finalizers": list("string", "Names of the components that have to do something \
+                                          before the object is removed."),
+            "generateName": text("GenerateName is the beginning of the name that the server \
+                                  chooses if the name is missing."),
+            "generation": number("Number that increases whenever the wanted state changes. \
+                                  Read-only."),
+            "labels": map("Labels are values that can be used to select objects."),
+            "managedFields": list("object", "ManagedFields tells which fields belong to which \
+                                             manager."),
+            "name": text("Name must be unique within a namespace. Cannot be updated."),
+            "namespace": text("Namespace defines the space within which each name must be unique. \
+                               Cannot be updated."),
+            "ownerReferences": list("object", "Objects that this object depends on. It is deleted \
+                                               after all of them."),
+            "resourceVersion": text("Value that changes with every change of the object. \
+                                     Read-only."),
+            "selfLink": text("Not used any more."),
+            "uid": text("UID is the unique value in time and space for this object. Read-only."),
+        },
     })
 }
 

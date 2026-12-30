@@ -881,6 +881,31 @@ fn users_define_types() {
     assert_eq!(resources["resources"][0]["name"], "widgets");
     assert_eq!(resources["resources"].as_array().map(Vec::len), Some(1));
 
+    let accept = "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,\
+                  application/json\r\n";
+    let all = server.send(Some("admin"), "GET", "/apis", accept, "");
+    assert!(all.head.contains("as=apigroupdiscoverylist"));
+    let all = all.json();
+    let groups = all["items"].as_array().expect("groups");
+    let group = |name: &str| {
+        groups
+            .iter()
+            .find(|group| group["metadata"]["name"] == name)
+    };
+    let group = |name: &str| &group(name).expect("group")["versions"];
+    let widget = &group("example.org")[0]["resources"][0];
+    assert_eq!(widget["resource"], "widgets");
+    assert_eq!(widget["responseKind"]["version"], "v1");
+    assert_eq!(widget["scope"], "Namespaced");
+    let types = group("apps")[0]["resources"].as_array().expect("types");
+    let deployments = types.iter().find(|kind| kind["resource"] == "deployments");
+    let subresources = &deployments.expect("Deployments")["subresources"];
+    assert_eq!(subresources[0]["subresource"], "status");
+    let core = server.send(Some("admin"), "GET", "/api", accept, "").json();
+    assert_eq!(core["items"][0]["metadata"]["name"], "");
+    // Clients that prefer the older form get it.
+    assert_eq!(get("/api")["kind"], "APIVersions");
+
     let widgets = "/apis/example.org/v1/namespaces/default/widgets";
     let mut events = server.watch(&format!("{widgets}?watch=true"));
     let widget = json!({"metadata": {"name": "a"}, "spec": {"color": "red"}});

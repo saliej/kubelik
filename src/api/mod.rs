@@ -858,7 +858,14 @@ impl Registry {
         set_identity(scope, &mut config)?;
         // The types have to be right before fields can be merged.
         let rules = self.rules(scope.resource)?;
-        let warnings = rules.check(&mut config, None, validation, &[])?;
+        let warnings = match validation {
+            FieldValidation::Strict => {
+                let unknown = rules.check(&mut config, None, FieldValidation::Warn, &[])?;
+                check_applied(scope, name, &unknown)?;
+                Vec::new()
+            }
+            _ => rules.check(&mut config, None, validation, &[])?,
+        };
         let writer = self.writer(&rules, part);
         loop {
             let written = self.modify(scope, name, part, validation, guard, |old| {
@@ -1559,6 +1566,25 @@ fn check_fields(
     let unknown = unknown_fields(document, &known).into_iter();
     let unknown = unknown.filter(|field| !existing.contains(field)).collect();
     report_fields(resource, unknown, validation, duplicates)
+}
+
+/// Refuse unknown fields in a server-side apply, with the message of upstream.
+fn check_applied(scope: &Scope, name: &str, unknown: &[String]) -> Result<(), ApiError> {
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let fields = unknown.iter().map(|warning| {
+        let field = warning.strip_prefix("unknown field ").unwrap_or(warning);
+        format!(".{}: field not declared in schema", field.trim_matches('"'))
+    });
+    let fields: Vec<_> = fields.collect();
+    let namespace = scope.namespace.as_deref().unwrap_or_default();
+    Err(ApiError::bad_request(format!(
+        "failed to create typed patch object ({namespace}/{name}; {}, Kind={}): {}",
+        scope.resource.api_version(),
+        scope.resource.kind,
+        fields.join(", ")
+    )))
 }
 
 /// Warn about fields that are unknown or occur more than once, or refuse them.

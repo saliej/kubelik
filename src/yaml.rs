@@ -62,7 +62,7 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
             Some(Open::Map(entries, key)) => match key.take() {
                 Some(key) => {
                     if entries.contains_key(&key) {
-                        return fail(&format!("the key {key:?} exists twice"));
+                        return fail(&format!("key {key:?} already set in map"));
                     }
                     entries.insert(key, value);
                 }

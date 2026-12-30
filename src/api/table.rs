@@ -303,7 +303,7 @@ pub fn table(
             ("Handler", "string", 0),
             ("Age", "string", 0),
         ],
-        "ClusterRole" | "Role" | "LimitRange" => {
+        "ClusterRole" | "Role" | "LimitRange" | "CustomResourceDefinition" => {
             &[("Name", "string", 0), ("Created At", "string", 0)]
         }
         "ClusterRoleBinding" | "RoleBinding" => &[
@@ -478,7 +478,7 @@ pub fn table(
                     json!([name(object), drivers, age])
                 }
                 "RuntimeClass" => json!([name(object), object["handler"], age]),
-                "ClusterRole" | "Role" | "LimitRange" => {
+                "ClusterRole" | "Role" | "LimitRange" | "CustomResourceDefinition" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
                 }
                 "ClusterRoleBinding" | "RoleBinding" => binding_cells(object, age),

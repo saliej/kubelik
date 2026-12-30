@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
@@ -16,9 +16,9 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
-use super::{Certificates, metrics, openapi, resources, status};
+use super::{Certificates, discovery, metrics, openapi, resources, status};
 use crate::agent::Access;
-use crate::api::{ApiError, REVIEWS, Registry, Resource, Review, Types, USAGE_GROUP};
+use crate::api::{ApiError, REVIEWS, Registry, Resource, Types};
 use crate::auth::access::{Action, Authorizer, Target, impersonate};
 use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
@@ -66,17 +66,17 @@ pub(super) fn router(state: AppState) -> Router {
         .route(status::PATH, get(status::respond))
         .route("/.well-known/openid-configuration", get(issuer))
         .route(KEYS_PATH, get(keys))
-        .route("/api", get(core_versions))
-        .route("/api/", get(core_versions))
-        .route("/api/v1", get(core_resources))
-        .route("/api/v1/", get(core_resources))
+        .route("/api", get(discovery::core_versions))
+        .route("/api/", get(discovery::core_versions))
+        .route("/api/v1", get(discovery::core_resources))
+        .route("/api/v1/", get(discovery::core_resources))
         .route("/api/v1/{*path}", any(resources::handle))
-        .route("/apis", get(groups))
-        .route("/apis/", get(groups))
-        .route("/apis/{group}", get(one_group))
-        .route("/apis/{group}/", get(one_group))
-        .route("/apis/{group}/{version}", get(group_resources))
-        .route("/apis/{group}/{version}/", get(group_resources))
+        .route("/apis", get(discovery::groups))
+        .route("/apis/", get(discovery::groups))
+        .route("/apis/{group}", get(discovery::one_group))
+        .route("/apis/{group}/", get(discovery::one_group))
+        .route("/apis/{group}/{version}", get(discovery::group_resources))
+        .route("/apis/{group}/{version}/", get(discovery::group_resources))
         .route("/apis/{group}/{version}/{*path}", any(resources::handle))
         .route("/openapi/v2", get(openapi::v2))
         .route("/openapi/v3", get(openapi::index))
@@ -336,113 +336,6 @@ async fn issuer() -> Response {
 async fn keys(State(state): State<AppState>) -> Response {
     let headers = [ISSUER_CACHE, (CONTENT_TYPE, "application/jwk-set+json")];
     (headers, state.authority.tokens.keys().to_string()).into_response()
-}
-
-async fn core_versions() -> Json<Value> {
-    Json(json!({
-        "kind": "APIVersions",
-        "versions": ["v1"],
-        "serverAddressByClientCIDRs": [],
-    }))
-}
-
-async fn core_resources(State(state): State<AppState>) -> Json<Value> {
-    Json(resource_list(&state.registry.types(), "", "v1"))
-}
-
-async fn group_resources(
-    State(state): State<AppState>,
-    Path((group, version)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
-    let types = state.registry.types();
-    check_version(&types, &group, &version)?;
-    Ok(Json(resource_list(&types, &group, &version)))
-}
-
-fn resource_list(types: &Types, group: &str, version: &str) -> Value {
-    let resources: Vec<_> = types
-        .in_version(group, version)
-        .flat_map(Resource::discovery)
-        .chain(Review::in_group(group).map(Review::discovery))
-        .chain(measured(group))
-        .collect();
-    json!({
-        "kind": "APIResourceList",
-        "groupVersion": if group.is_empty() {
-            version.to_owned()
-        } else {
-            format!("{group}/{version}")
-        },
-        "resources": resources,
-    })
-}
-
-/// Entries for what is measured instead of stored.
-fn measured(group: &str) -> impl Iterator<Item = Value> {
-    let is_measured = group == USAGE_GROUP;
-    let types = [
-        ("nodes", "NodeMetrics", false),
-        ("pods", "PodMetrics", true),
-    ];
-    let types = types.into_iter().filter(move |_| is_measured);
-    types.map(|(name, kind, namespaced)| {
-        json!({
-            "name": name,
-            "singularName": "",
-            "namespaced": namespaced,
-            "kind": kind,
-            "verbs": ["get", "list"],
-        })
-    })
-}
-
-/// Fail if the group does not exist in this version.
-pub(super) fn check_version(types: &Types, group: &str, version: &str) -> Result<(), ApiError> {
-    if types.versions(group).contains(&version) {
-        Ok(())
-    } else {
-        Err(ApiError::unknown_path())
-    }
-}
-
-async fn groups(State(state): State<AppState>) -> Json<Value> {
-    let types = state.registry.types();
-    let groups = types.groups().into_iter();
-    let groups: Vec<_> = groups.map(|group| describe_group(&types, group)).collect();
-    Json(json!({
-        "kind": "APIGroupList",
-        "apiVersion": "v1",
-        "groups": groups,
-    }))
-}
-
-async fn one_group(
-    State(state): State<AppState>,
-    Path(group): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let types = state.registry.types();
-    if types.versions(&group).is_empty() {
-        return Err(ApiError::unknown_path());
-    }
-    let mut description = describe_group(&types, &group);
-    description["kind"] = "APIGroup".into();
-    description["apiVersion"] = "v1".into();
-    Ok(Json(description))
-}
-
-fn describe_group(types: &Types, group: &str) -> Value {
-    let versions = types.versions(group).into_iter().map(|version| {
-        json!({
-            "groupVersion": format!("{group}/{version}"),
-            "version": version,
-        })
-    });
-    let versions: Vec<_> = versions.collect();
-    json!({
-        "name": group,
-        "versions": versions,
-        "preferredVersion": versions.first(),
-    })
 }
 
 async fn not_found() -> ApiError {

@@ -1,5 +1,6 @@
 //! The `knx server` process.
 
+mod discovery;
 mod http;
 mod json;
 mod links;
