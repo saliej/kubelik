@@ -457,17 +457,22 @@ fn evict_one(node: &Arc<Node>, pods: &[Value], resource: &str, used: &HashMap<St
     evict(node, pod, message, resource == DISK);
 }
 
+fn nodes() -> Scope {
+    Scope {
+        resource: &NODES,
+        namespace: None,
+    }
+}
+
 /// Show conditions in the node, and keep new Pods away.
 fn report(
     registry: &Registry,
     node_name: &str,
     conditions: [(&str, bool); 2],
 ) -> Result<(), ApiError> {
-    let scope = Scope {
-        resource: &NODES,
-        namespace: None,
-    };
-    let node = registry.get(&scope, node_name)?;
+    let node = registry.get(&nodes(), node_name)?;
+    // First, because the changes below give the node a new version.
+    update_taints(registry, &node, conditions)?;
     let present = items(at(&node, &["status", "conditions"]));
     let mut changes = Vec::new();
     for (kind, is_true) in conditions {
@@ -501,8 +506,16 @@ fn report(
         let patch = json!({"status": {"conditions": changes}});
         node::patch_status(registry, node_name, &patch)?;
     }
+    Ok(())
+}
 
-    let taints = items(at(&node, &["spec", "taints"]));
+/// Keep new Pods away while the node has too little of something.
+fn update_taints(
+    registry: &Registry,
+    node: &Value,
+    conditions: [(&str, bool); 2],
+) -> Result<(), ApiError> {
+    let taints = items(at(node, &["spec", "taints"]));
     let is_own = |taint: &Value| {
         [
             "node.kubernetes.io/disk-pressure",
@@ -529,7 +542,7 @@ fn report(
     let patch = json!({"metadata": {"resourceVersion": version}, "spec": {"taints": wanted}});
     let validation = FieldValidation::Ignore;
     let kind = PatchType::Merge;
-    match registry.patch(&scope, node_name, Part::Main, kind, &patch, validation) {
+    match registry.patch(&nodes(), name(node), Part::Main, kind, &patch, validation) {
         // Somebody else changed the node. The next pass repeats this.
         Err(error) if error.code != 409 => Err(error),
         _ => Ok(()),
