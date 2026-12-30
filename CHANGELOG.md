@@ -10,8 +10,8 @@ The first version. It has one node, on Linux with amd64 or arm64, and the API of
 - **Storage:** PersistentVolumes in directories of the machine.
 - **Extensions:** custom resources and migrations of their stored versions, webhooks, admission policies,
   other API servers, and Helm charts.
-- **Security:** RBAC, Pod Security, seccomp, AppArmor, encrypted Secrets, an audit log, and certificates for
-  approved requests.
+- **Security:** RBAC, Pod Security, seccomp, AppArmor, encrypted Secrets, an audit log, certificates for
+  approved requests, and trust bundles in volumes.
 - **Operations:** snapshots, backups, export of objects to another cluster, repair of the database, renewal of
   certificates, diagnostics, and signed upgrades with a way back.
 - **Installation:** for a user or the system, or as a container image.

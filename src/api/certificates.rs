@@ -9,7 +9,7 @@ use x509_parser::prelude::FromDer;
 use super::document::{at, items, now_timestamp, text};
 use super::error::Cause;
 use super::validation::is_qualified_name;
-use super::{ApiError, CERTIFICATE_SIGNING_REQUESTS, Part, Registry};
+use super::{ApiError, CERTIFICATE_SIGNING_REQUESTS, CLUSTER_TRUST_BUNDLES, Part, Registry};
 use crate::auth::Identity;
 use crate::auth::access::{Action, Target};
 
@@ -352,6 +352,94 @@ fn sorted_conditions(request: &Value) -> Vec<&Value> {
     conditions
 }
 
+/// Trust anchors of a signer have names that start with the name of the signer, and others have
+/// no colon, as in upstream.
+pub(super) fn validate_bundle(bundle: &Value, causes: &mut Vec<Cause>) {
+    let name = text(bundle, &["metadata", "name"]);
+    let signer = text(bundle, &["spec", "signerName"]);
+    if signer.is_empty() {
+        if name.contains(':') {
+            let detail = "ClusterTrustBundle without signer name must not have \":\" in its name";
+            causes.push(Cause::invalid("metadata.name", &name.into(), detail));
+        }
+    } else if !is_signer_name(signer) {
+        let detail =
+            "must be a fully qualified domain and path of the form 'example.com/signer-name'";
+        causes.push(Cause::invalid("spec.signerName", &signer.into(), detail));
+    } else {
+        let prefix = format!("{}:", signer.replace('/', ":"));
+        if !name.starts_with(&prefix) {
+            let detail = format!(
+                "ClusterTrustBundle for signerName {signer} must be named with prefix {prefix}"
+            );
+            causes.push(Cause::invalid("metadata.name", &name.into(), &detail));
+        }
+    }
+    if !name.is_empty() && !is_path_segment(name) {
+        let detail = "may not be '.' or '..', and may not contain '/' or '%'";
+        causes.push(Cause::invalid("metadata.name", &name.into(), detail));
+    }
+    let anchors = text(bundle, &["spec", "trustBundle"]);
+    if anchors.is_empty() {
+        causes.push(Cause::required("spec.trustBundle", "Required value"));
+    } else if let Err(detail) = check_anchors(anchors) {
+        causes.push(Cause::invalid(
+            "spec.trustBundle",
+            &json!("<value omitted>"),
+            &detail,
+        ));
+    }
+}
+
+pub(super) fn validate_bundle_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    let signer = &new["spec"]["signerName"];
+    if signer.as_str().unwrap_or_default() != text(old, &["spec", "signerName"]) {
+        causes.push(Cause::invalid(
+            "spec.signerName",
+            signer,
+            "field is immutable",
+        ));
+    }
+}
+
+fn is_path_segment(name: &str) -> bool {
+    name != "." && name != ".." && !name.contains(['/', '%'])
+}
+
+/// Certificates of authorities in PEM, each once and without headers.
+fn check_anchors(anchors: &str) -> Result<(), String> {
+    let mut in_block = false;
+    for line in anchors.lines() {
+        if line.starts_with("-----BEGIN ") {
+            in_block = true;
+        } else if line.starts_with("-----END ") {
+            in_block = false;
+        } else if in_block && line.contains(':') {
+            return Err("entry 0 has PEM block headers".to_owned());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, pem) in x509_parser::pem::Pem::iter_from_buffer(anchors.as_bytes()).enumerate() {
+        let pem = pem.map_err(|error| format!("entry {index}: cannot read PEM: {error}"))?;
+        if pem.label != "CERTIFICATE" {
+            return Err(format!("entry {index} has bad block type: {}", pem.label));
+        }
+        let certificate = pem
+            .parse_x509()
+            .map_err(|error| format!("entry {index} does not parse as X.509: {error}"))?;
+        if !certificate.is_ca() {
+            return Err(format!("entry {index} does not have the CA bit set"));
+        }
+        if !seen.insert(pem.contents.clone()) {
+            return Err(format!("duplicate trust anchor (indices {index})"));
+        }
+    }
+    if seen.is_empty() {
+        return Err("at least one trust anchor must be provided".to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn has_condition(request: &Value, kind: &str) -> bool {
     items(at(request, &["status", "conditions"]))
         .iter()
@@ -503,6 +591,22 @@ impl Registry {
             }
         }
         Ok(false)
+    }
+
+    /// Publishing trust anchors for a signer needs the right to attest for it, as the admission
+    /// plugin of upstream requires. Writes that keep the signer and the anchors need nothing.
+    pub(super) fn check_attest(&self, new: &Value, old: Option<&Value>) -> Result<(), ApiError> {
+        let signer = text(new, &["spec", "signerName"]);
+        let is_same = old.is_some_and(|old| old["spec"] == new["spec"]);
+        if signer.is_empty() || is_same || self.may_use_signer("attest", signer)? {
+            return Ok(());
+        }
+        let user = &self.requester.identity.user;
+        let detail = format!("user not permitted to attest for signerName {signer:?}");
+        let mut error =
+            ApiError::forbidden(&CLUSTER_TRUST_BUNDLES, super::document::name(new), &detail);
+        error.message = format!("{} ({user})", error.message);
+        Err(error)
     }
 
     /// Nobody gets a client certificate for the group that may do everything, as in upstream.
@@ -729,5 +833,46 @@ mod tests {
         cluster.grant("jane", "sign");
         let error = write(&jane, Part::Status, issue).expect_err("not a certificate");
         assert_eq!(error.code, 422);
+    }
+
+    fn authority(name: &str) -> String {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().expect("key");
+        params.self_signed(&key).expect("certificate").pem()
+    }
+
+    #[test]
+    fn trust_bundles_hold_authorities_of_their_signer() {
+        let check = |name: &str, signer: &str, anchors: String| {
+            let bundle = json!({"metadata": {"name": name},
+                "spec": {"signerName": signer, "trustBundle": anchors}});
+            let mut causes = Vec::new();
+            validate_bundle(&bundle, &mut causes);
+            causes
+                .into_iter()
+                .map(|cause| cause.field)
+                .collect::<Vec<_>>()
+        };
+        let one = authority("one");
+        assert!(check("example.com:signer:a", "example.com/signer", one.clone()).is_empty());
+        assert!(check("plain", "", one.clone()).is_empty());
+        assert_eq!(
+            check("other:a", "example.com/signer", one.clone()),
+            ["metadata.name"]
+        );
+        assert_eq!(check("a:b", "", one.clone()), ["metadata.name"]);
+        assert_eq!(check("a", "", format!("{one}{one}")), ["spec.trustBundle"]);
+        assert_eq!(check("a", "", String::new()), ["spec.trustBundle"]);
+        let mut leaf = rcgen::CertificateParams::new(vec!["a.example".to_owned()]).expect("params");
+        leaf.is_ca = rcgen::IsCa::ExplicitNoCa;
+        let key = rcgen::KeyPair::generate().expect("key");
+        let leaf = leaf.self_signed(&key).expect("certificate").pem();
+        assert_eq!(check("a", "", leaf), ["spec.trustBundle"]);
+        let headers = one.replacen("\n", "\nProc-Type: 4,ENCRYPTED\n", 1);
+        assert_eq!(check("a", "", headers), ["spec.trustBundle"]);
     }
 }

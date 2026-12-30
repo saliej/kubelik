@@ -11,7 +11,7 @@ use k8s_openapi::api::apps::v1::{
 };
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::certificates::v1::CertificateSigningRequest;
+use k8s_openapi::api::certificates::v1::{CertificateSigningRequest, ClusterTrustBundle};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
     ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -761,6 +761,20 @@ pub static CERTIFICATE_SIGNING_REQUESTS: Resource = Resource {
     ..BASE
 };
 
+pub static CLUSTER_TRUST_BUNDLES: Resource = Resource {
+    group: certificates::GROUP,
+    kind: "ClusterTrustBundle",
+    plural: "clustertrustbundles",
+    singular: "clustertrustbundle",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<ClusterTrustBundle>,
+    validate: certificates::validate_bundle,
+    validate_update: certificates::validate_bundle_update,
+    selectable_fields: &["spec.signerName"],
+    ..BASE
+};
+
 pub static DEVICE_CLASSES: Resource = Resource {
     group: devices::GROUP,
     kind: "DeviceClass",
@@ -975,7 +989,7 @@ pub static PRIORITY_LEVELS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 61] = [
+pub static RESOURCES: [&Resource; 62] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -1037,6 +1051,7 @@ pub static RESOURCES: [&Resource; 61] = [
     &RESOURCE_SLICES,
     &DEVICE_TAINT_RULES,
     &CERTIFICATE_SIGNING_REQUESTS,
+    &CLUSTER_TRUST_BUNDLES,
 ];
 
 /// A question to the server. It is answered immediately and not stored.

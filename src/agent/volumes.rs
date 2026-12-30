@@ -19,8 +19,8 @@ use crate::api::configuration::{entries, entry};
 use crate::api::document::{at, items, text};
 use crate::api::pod::containers;
 use crate::api::{
-    ApiError, CONFIG_MAPS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, Registry, Resource,
-    SECRETS, SERVICE_ACCOUNTS, Scope,
+    ApiError, CLUSTER_TRUST_BUNDLES, CONFIG_MAPS, Filter, NODES, PERSISTENT_VOLUME_CLAIMS,
+    PERSISTENT_VOLUMES, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, Scope,
 };
 use crate::auth::tokens::Grant;
 use crate::controllers::{claims_of, is_owned_by};
@@ -64,6 +64,19 @@ impl Objects {
                 Err(error) => return Err(error),
             }
         }
+        let has_bundles = generated(pod)
+            .flat_map(|volume| items(at(volume, &["projected", "sources"])))
+            .any(|source| !source["clusterTrustBundle"].is_null());
+        if has_bundles {
+            let scope = Scope {
+                resource: &CLUSTER_TRUST_BUNDLES,
+                namespace: None,
+            };
+            for bundle in registry.list(&scope, &Filter::default())?.0 {
+                let name = text(&bundle, &["metadata", "name"]).to_owned();
+                objects.insert((CLUSTER_TRUST_BUNDLES.kind, name), bundle);
+            }
+        }
         for (claim_name, _) in claims_of(pod) {
             let scope = Scope {
                 resource: &PERSISTENT_VOLUME_CLAIMS,
@@ -86,6 +99,44 @@ impl Objects {
             }
         }
         Ok(Self(objects))
+    }
+
+    /// The trust anchors that a projection selects, as PEM. `None` if nothing matches.
+    fn anchors(&self, source: &Value) -> Result<Option<String>, String> {
+        let name = text(source, &["name"]);
+        if !name.is_empty() {
+            let bundle = self.get(&CLUSTER_TRUST_BUNDLES, name);
+            return Ok(bundle.map(|bundle| text(bundle, &["spec", "trustBundle"]).to_owned()));
+        }
+        // Without a selector, nothing matches. An empty one matches all bundles of the signer.
+        let selector = &source["labelSelector"];
+        if selector.is_null() {
+            return Ok(None);
+        }
+        let signer = text(source, &["signerName"]);
+        let mut bundles: Vec<_> = self
+            .0
+            .iter()
+            .filter(|((kind, _), bundle)| {
+                *kind == CLUSTER_TRUST_BUNDLES.kind
+                    && text(bundle, &["spec", "signerName"]) == signer
+            })
+            .map(|((_, name), bundle)| (name, bundle))
+            .collect();
+        bundles.sort_by_key(|(name, _)| *name);
+        let mut blocks = Vec::new();
+        for (_, bundle) in bundles {
+            let labels = at(bundle, &["metadata", "labels"]);
+            if !crate::api::matches_labels(selector, labels)? {
+                continue;
+            }
+            for block in pem_blocks(text(bundle, &["spec", "trustBundle"])) {
+                if !blocks.contains(&block) {
+                    blocks.push(block);
+                }
+            }
+        }
+        Ok((!blocks.is_empty()).then(|| blocks.concat()))
     }
 
     fn get(&self, resource: &'static Resource, name: &str) -> Option<&Value> {
@@ -159,6 +210,27 @@ impl<const N: usize> From<[(&'static str, &str, Value); N]> for Objects {
                 .collect(),
         )
     }
+}
+
+/// The PEM blocks in a text, without what is between them.
+fn pem_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut block: Option<String> = None;
+    for line in text.lines() {
+        if line.starts_with("-----BEGIN ") {
+            block = Some(String::new());
+        }
+        if let Some(block) = &mut block {
+            block.push_str(line.trim_end());
+            block.push('\n');
+        }
+        if line.starts_with("-----END ")
+            && let Some(done) = block.take()
+        {
+            blocks.push(done);
+        }
+    }
+    blocks
 }
 
 fn missing_key(resource: &Resource, name: &str, key: &str) -> String {
@@ -284,6 +356,26 @@ fn add_source(
                 let contents = contents.into_bytes();
                 files.insert(path.to_owned(), File { contents, mode });
             }
+            return Ok(());
+        }
+        "clusterTrustBundle" => {
+            let path = text(source, &["path"]).to_owned();
+            let contents = match context.objects.anchors(source)? {
+                Some(anchors) => anchors.into_bytes(),
+                None if source["optional"] == true => Vec::new(),
+                None => {
+                    let detail = match text(source, &["name"]) {
+                        "" => format!(
+                            "no trust bundle of signer {:?} matches",
+                            text(source, &["signerName"])
+                        ),
+                        name => format!("clustertrustbundle {name:?} not found"),
+                    };
+                    return Err(detail);
+                }
+            };
+            let mode = default_mode;
+            files.insert(path, File { contents, mode });
             return Ok(());
         }
         _ => return Err(format!("the source {kind} is not supported yet")),
@@ -695,6 +787,61 @@ mod tests {
         assert_eq!(names, expected);
         let mode = fs::metadata(directory.join("a")).expect("metadata");
         assert_eq!(mode.permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn trust_bundles_are_selected_by_name_or_signer() {
+        let pem = |name: &str| {
+            format!("-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----\n")
+        };
+        let bundle = |signer: &str, labels: Value, anchors: String| {
+            json!({"metadata": {"labels": labels},
+                "spec": {"signerName": signer, "trustBundle": anchors}})
+        };
+        let pod = json!({"metadata": {"name": "web"}});
+        let mut context = context(&pod, Path::new("/pods/1"));
+        context.objects = Objects::from([
+            (
+                "ClusterTrustBundle",
+                "plain",
+                bundle("", json!({}), pem("p")),
+            ),
+            (
+                "ClusterTrustBundle",
+                "s:a",
+                bundle("s/x", json!({"live": "true"}), pem("a")),
+            ),
+            (
+                "ClusterTrustBundle",
+                "s:b",
+                bundle("s/x", json!({}), format!("{}{}", pem("b"), pem("a"))),
+            ),
+        ]);
+        let read = |source: Value| {
+            let volume = json!({"projected": {"sources": [{"clusterTrustBundle": source}]}});
+            files(&context, &volume).map(|files| {
+                let file = &files["ca.pem"];
+                (
+                    String::from_utf8(file.contents.clone()).expect("text"),
+                    file.mode,
+                )
+            })
+        };
+        assert_eq!(
+            read(json!({"name": "plain", "path": "ca.pem"})),
+            Ok((pem("p"), 0o644))
+        );
+        let all = json!({"signerName": "s/x", "labelSelector": {}, "path": "ca.pem"});
+        assert_eq!(read(all), Ok((format!("{}{}", pem("a"), pem("b")), 0o644)));
+        let live = json!({"signerName": "s/x", "path": "ca.pem",
+            "labelSelector": {"matchLabels": {"live": "true"}}});
+        assert_eq!(read(live), Ok((pem("a"), 0o644)));
+        // Without a selector nothing matches.
+        let none = json!({"signerName": "s/x", "path": "ca.pem"});
+        assert!(read(none).is_err());
+        let optional = json!({"signerName": "s/x", "path": "ca.pem", "optional": true});
+        assert_eq!(read(optional), Ok((String::new(), 0o644)));
+        assert!(read(json!({"name": "missing", "path": "ca.pem"})).is_err());
     }
 
     #[test]
