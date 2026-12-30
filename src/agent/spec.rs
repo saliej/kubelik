@@ -980,7 +980,7 @@ fn mounts(
                     user_specified_image: text(volume, &["image", "reference"]).to_owned(),
                     ..Default::default()
                 }),
-                image_sub_path: part_of_volume(entry, variables)?,
+                image_sub_path: image_sub_path(entry, variables)?,
                 ..Default::default()
             });
             continue;
@@ -1056,6 +1056,16 @@ fn part_of_volume(mount: &Value, variables: &[(String, Vec<u8>)]) -> Result<Stri
         Ok(()) => Ok(path),
         // Everybody who sees the Pod sees this, but the variables can come from a Secret.
         Err(detail) => Err(format!("subPathExpr {expression:?}: the result {detail}")),
+    }
+}
+
+/// The part of an image that a container mounts. The runtime resolves it, so it gets checked here
+/// once more even though the API refuses such paths.
+fn image_sub_path(mount: &Value, variables: &[(String, Vec<u8>)]) -> Result<String, String> {
+    let path = part_of_volume(mount, variables)?;
+    match check_sub_path(&path) {
+        Ok(()) => Ok(path),
+        Err(detail) => Err(format!("{}: {detail}", describe_sub_path(mount))),
     }
 }
 
@@ -1386,6 +1396,10 @@ mod tests {
             Some("sha256:2")
         );
         assert_eq!(mount.image_sub_path, "cats");
+        let escape = json!({"name": "main", "volumeMounts": [
+            {"name": "pictures", "mountPath": "/pictures", "subPath": "../cats"},
+        ]});
+        assert!(build(&pod, &escape).is_err());
     }
 
     #[test]

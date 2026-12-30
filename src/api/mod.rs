@@ -843,6 +843,7 @@ impl Registry {
             }
             if resource.is(&PODS) {
                 pod::validate_new(at(&document, &["spec"]), "spec", &mut causes);
+                pod::validate_new_pod(at(&document, &["spec"]), &mut causes);
             }
             let name = name(&document).to_owned();
             if !causes.is_empty() {

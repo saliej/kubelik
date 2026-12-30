@@ -224,13 +224,18 @@ impl Client {
     pub(super) async fn used_images(&self) -> Result<Vec<String>, Status> {
         let request = with_timeout(v1::ListContainersRequest::default());
         let response = self.runtime.clone().list_containers(request).await?;
-        let containers = response.into_inner().containers.into_iter();
-        Ok(containers
-            .flat_map(|container| {
-                let name = container.image.unwrap_or_default().image;
-                [name, container.image_ref, container.image_id]
-            })
-            .collect())
+        let mut used = Vec::new();
+        for container in response.into_inner().containers {
+            // The list does not show images mounted as volumes.
+            if let Some(status) = self.container_status(&container.id).await? {
+                let mounted = status.mounts.into_iter().filter_map(|mount| mount.image);
+                used.extend(mounted.map(|image| image.image));
+            }
+            used.push(container.image.unwrap_or_default().image);
+            used.push(container.image_ref);
+            used.push(container.image_id);
+        }
+        Ok(used)
     }
 
     pub(super) async fn remove_image(&self, image: &str) -> Result<(), Status> {

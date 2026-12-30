@@ -821,12 +821,13 @@ impl Worker {
                 self.misconfigured(pod, &container_name, message).await,
             ));
         }
-        let image = match self.image(pod, container).await? {
-            Ok(image) => image,
-            Err(time) => return Ok(time),
-        };
+        // Like upstream, the images of volumes come first.
         let volume_images = match self.volume_images(pod, container).await? {
             Ok(images) => images,
+            Err(time) => return Ok(time),
+        };
+        let image = match self.image(pod, container).await? {
+            Ok(image) => image,
             Err(time) => return Ok(time),
         };
         match self
@@ -877,6 +878,14 @@ impl Worker {
         self.waiting
             .get(container)
             .is_some_and(|(current, _)| current == reason)
+    }
+
+    /// Whether the container waits for this reason with this message. Images of volumes have
+    /// their own messages.
+    fn is_waiting_for(&self, container: &str, reason: &str, message: &str) -> bool {
+        self.waiting
+            .get(container)
+            .is_some_and(|(current, text)| current == reason && text == message)
     }
 
     /// Get the image of a container, and download it if necessary. The error is the time of the
@@ -931,8 +940,8 @@ impl Worker {
             (None, "Never") => {
                 let message =
                     format!("Container image {image:?} is not present with pull policy of Never");
-                if !self.is_waiting(&container_name, "ErrImageNeverPull") {
-                    let reason = "ErrImageNeverPull";
+                let reason = "ErrImageNeverPull";
+                if !self.is_waiting_for(&container_name, reason, &message) {
                     self.event(pod, EventKind::Warning, reason, message.clone())
                         .await;
                     self.wait(&container_name, reason, &message);
@@ -951,7 +960,7 @@ impl Worker {
         let next = failed.and_then(|(backoff, _)| backoff.waits_until(now));
         if let Some(time) = next {
             let message = format!("Back-off pulling image {image:?}");
-            if !self.is_waiting(&container_name, "ImagePullBackOff") {
+            if !self.is_waiting_for(&container_name, "ImagePullBackOff", &message) {
                 self.event(pod, EventKind::Normal, "BackOff", message.clone())
                     .await;
                 self.wait(&container_name, "ImagePullBackOff", &message);

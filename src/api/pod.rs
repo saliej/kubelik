@@ -115,11 +115,11 @@ pub(super) fn containers_mut(pod: &mut Value) -> impl Iterator<Item = (bool, &mu
 }
 
 fn set_container_defaults(container: &mut Value, host_network: bool) {
-    let policy = match tag(text(container, &["image"])) {
-        Some("latest") | None => "Always",
-        Some(_) => "IfNotPresent",
-    };
-    set_default(container, "imagePullPolicy", policy);
+    set_default(
+        container,
+        "imagePullPolicy",
+        pull_policy(text(container, &["image"])),
+    );
     set_default(container, "terminationMessagePath", "/dev/termination-log");
     set_default(container, "terminationMessagePolicy", "File");
     set_default(container, "resources", json!({}));
@@ -173,22 +173,30 @@ fn set_handler_defaults(handler: &mut Value) {
     }
 }
 
-/// The tag of an image reference. A digest identifies an image as precisely as a fixed tag.
-fn tag(image: &str) -> Option<&str> {
-    if let Some((_, digest)) = image.split_once('@') {
-        return Some(digest);
+/// The default pull policy of an image reference, as upstream: only the tag "latest", which is
+/// also the tag of a reference without tag or digest, means pulling every time.
+fn pull_policy(image: &str) -> &'static str {
+    if image.is_empty() {
+        return "IfNotPresent";
     }
-    let last = image.rsplit('/').next()?;
-    last.split_once(':').map(|(_, tag)| tag)
+    let (name, digest) = match image.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (image, None),
+    };
+    let last = name.rsplit('/').next().unwrap_or_default();
+    match (last.split_once(':'), digest) {
+        (Some((_, "latest")), _) | (None, None) => "Always",
+        _ => "IfNotPresent",
+    }
 }
 
 fn set_volume_defaults(volume: &mut Value) {
     if let Some(image) = volume.get_mut("image").filter(|image| image.is_object()) {
-        let policy = match tag(text(image, &["reference"])) {
-            Some("latest") | None => "Always",
-            Some(_) => "IfNotPresent",
-        };
-        set_default(image, "pullPolicy", policy);
+        set_default(
+            image,
+            "pullPolicy",
+            pull_policy(text(image, &["reference"])),
+        );
     }
     let has_source = volume.as_object().is_some_and(|volume| {
         volume
@@ -450,6 +458,18 @@ pub(super) fn validate_new(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
     }
 }
 
+/// The checks of a new Pod that do not apply to templates: those can leave the image of a volume
+/// to whoever makes the Pods. The volumes of a Pod do not change.
+pub(super) fn validate_new_pod(spec: &Value, causes: &mut Vec<Cause>) {
+    for (index, volume) in items(&spec["volumes"]).iter().enumerate() {
+        let image = &volume["image"];
+        if image.is_object() && text(image, &["reference"]).is_empty() {
+            let field = format!("spec.volumes[{index}].image.reference");
+            causes.push(Cause::required(field, ""));
+        }
+    }
+}
+
 /// Take over only the ephemeral containers from a changed Pod.
 pub(super) fn with_ephemeral(old: &Value, changed: &Value) -> Value {
     let mut new = old.clone();
@@ -577,9 +597,6 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
     let image = &volume["image"];
     if image.is_object() {
         let at = format!("{field}.image");
-        if text(image, &["reference"]).is_empty() {
-            causes.push(Cause::required(format!("{at}.reference"), "Required value"));
-        }
         one_of(
             image,
             &["pullPolicy"],
@@ -1234,5 +1251,46 @@ mod tests {
         assert_eq!(check(both), [field]);
         let selector = json!({"name": "a", "labelSelector": {}, "path": "ca.pem"});
         assert_eq!(check(selector), [format!("{field}.labelSelector")]);
+    }
+
+    #[test]
+    fn only_the_latest_images_are_pulled_every_time() {
+        for (image, policy) in [
+            ("busybox", "Always"),
+            ("busybox:latest", "Always"),
+            ("registry:5000/busybox", "Always"),
+            ("busybox:latest@sha256:abc", "Always"),
+            ("busybox:1.36", "IfNotPresent"),
+            ("registry:5000/busybox:1.36", "IfNotPresent"),
+            ("busybox@sha256:abc", "IfNotPresent"),
+            ("", "IfNotPresent"),
+        ] {
+            assert_eq!(pull_policy(image), policy, "{image}");
+        }
+        let mut volume = json!({"name": "data", "image": {"reference": "busybox:1.36"}});
+        set_volume_defaults(&mut volume);
+        assert_eq!(volume["image"]["pullPolicy"], "IfNotPresent");
+    }
+
+    #[test]
+    fn pods_need_the_images_of_their_volumes() {
+        let spec = json!({"volumes": [
+            {"name": "a", "image": {"reference": "busybox:1.36"}},
+            {"name": "b", "image": {"pullPolicy": "IfNotPresent"}},
+        ]});
+        let mut causes = Vec::new();
+        for (index, volume) in items(&spec["volumes"]).iter().enumerate() {
+            validate_volume(volume, &format!("spec.volumes[{index}]"), &mut causes);
+        }
+        // Templates can leave the image open.
+        assert!(causes.is_empty());
+        validate_new_pod(&spec, &mut causes);
+        let fields: Vec<_> = causes.into_iter().map(|cause| cause.field).collect();
+        assert_eq!(fields, ["spec.volumes[1].image.reference"]);
+        let wrong = json!({"name": "a", "image": {"reference": "a", "pullPolicy": "Sometimes"}});
+        let mut causes = Vec::new();
+        validate_volume(&wrong, "spec.volumes[0]", &mut causes);
+        let fields: Vec<_> = causes.into_iter().map(|cause| cause.field).collect();
+        assert_eq!(fields, ["spec.volumes[0].image.pullPolicy"]);
     }
 }
