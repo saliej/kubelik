@@ -755,7 +755,8 @@ fn pages_of_other_sites_cannot_use_the_certificate() {
         String::new(),
         format!("{browser}Origin: https://test\r\n"),
         format!("{browser}Origin: https://TEST:443\r\n"),
-        // The library that the tests of Kubernetes use.
+        // What the conformance tests of Kubernetes send, and other programs with the same library.
+        "User-Agent: e2e.test/v1.37.4 (linux/amd64)\r\nOrigin: http://localhost\r\n".to_owned(),
         "Origin: http://localhost\r\n".to_owned(),
         // A page that `kubectl proxy` serves.
         format!("{browser}Origin: http://localhost:8001\r\nX-Forwarded-For: 127.0.0.1\r\n"),

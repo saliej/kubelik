@@ -228,15 +228,18 @@ fn is_foreign(request: &Request) -> bool {
         }
 }
 
-/// Whether the header `Origin` names another server. Other programs can also send it: some without
-/// `User-Agent`, which no browser leaves out, and `kubectl proxy` for the pages that it serves. It
-/// adds `X-Forwarded-For`, which pages cannot add to a WebSocket.
+/// Whether a browser sends this, and the header `Origin` names another server. Libraries for
+/// WebSockets also send any origin, but only browsers call themselves Mozilla, which pages cannot
+/// change for a WebSocket. `kubectl proxy` passes on what browsers send for the pages that it serves,
+/// and adds `X-Forwarded-For`, which pages cannot do either.
 fn has_foreign_origin(request: &Request) -> bool {
     let headers = request.headers();
     let Some(origin) = headers.get(ORIGIN) else {
         return false;
     };
-    if !headers.contains_key(USER_AGENT) || headers.contains_key("x-forwarded-for") {
+    let agent = headers.get(USER_AGENT).map(HeaderValue::as_bytes);
+    let is_browser = agent.is_some_and(|agent| agent.starts_with(b"Mozilla/"));
+    if !is_browser || headers.contains_key("x-forwarded-for") {
         return false;
     }
     let host = headers.get(HOST).and_then(|host| host.to_str().ok());
