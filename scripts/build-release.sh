@@ -3,13 +3,22 @@
 #
 # Usage: scripts/build-release.sh [amd64] [arm64]    (default: both)
 #
-# Set MINISIGN_SECRET_KEY to a minisign secret key file to sign the checksums.
+# Set MINISIGN_SECRET_KEY to a minisign secret key file to sign the checksums. The public key in
+# packaging/konex.pub, if it exists, becomes part of the programs, which only install signed updates.
+#
+# To test upgrades, set KONEX_VERSION to another version, and KONEX_DIST to another directory.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root=$PWD
-dist=$root/dist
+dist=${KONEX_DIST:-$root/dist}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+version=${KONEX_VERSION:-$version}
+export KONEX_VERSION=$version
+if [ -f packaging/konex.pub ]; then
+    KONEX_PUBLIC_KEY=$(sed -n 2p packaging/konex.pub)
+    export KONEX_PUBLIC_KEY
+fi
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
 export SOURCE_DATE_EPOCH
 

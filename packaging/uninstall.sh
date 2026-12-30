@@ -43,7 +43,7 @@ fi
 check() {
     local file found=0
     "$1" reset --verify "${reset[@]}" || found=1
-    for file in "$unit" "$binary" /etc/systemd/system/kubepods*/konex.conf; do
+    for file in "$unit" "$binary" "$binary".{previous,next} /etc/systemd/system/kubepods*/konex.conf; do
         if [ -e "$file" ]; then
             echo "still exists: $file"
             found=1
@@ -84,7 +84,7 @@ if [ "$(id -u)" -eq 0 ]; then
         rmdir --ignore-fail-on-non-empty "/etc/systemd/system/$slice.d" 2>/dev/null || true
     done
 fi
-rm -f "$unit"
+rm -f "$unit" "$binary".{previous,next}
 "${systemctl[@]}" daemon-reload
 "${systemctl[@]}" reset-failed konex.service 2>/dev/null || true
 # The last check needs the program. Until here, this script can be repeated.

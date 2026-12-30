@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install Konex from the directory of this script, or update an existing installation.
+# Install Konex from the directory of this script, or replace an existing installation. To keep a way
+# back to the present version, use knx upgrade instead.
 #
 # Usage: ./install.sh [--no-start]
 #
@@ -40,7 +41,7 @@ else
     unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/konex.service
     source=systemd/user/konex.service
     kubeconfig=${XDG_DATA_HOME:-$HOME/.local/share}/konex/admin.kubeconfig
-    if [[ $binary == *[[:space:]%\\\"\'\&\|]* ]]; then
+    if [[ $binary == *[[:space:]%\\\"\'\&\|\$\`]* ]]; then
         echo "error: the path $binary contains characters that systemd units cannot use" >&2
         exit 1
     fi
@@ -52,8 +53,10 @@ fi
 # A running program cannot be overwritten, but its file can be replaced.
 install -D -m 0755 knx "$binary.new"
 mv "$binary.new" "$binary"
+# It belongs to an earlier upgrade.
+rm -f "$binary.previous" "$binary.next"
 install -d "$(dirname "$unit")"
-sed "s|/usr/local/bin/knx|$binary|" "$source" >"$unit"
+sed "s|/usr/local/bin/knx|$binary|g" "$source" >"$unit"
 chmod 0644 "$unit"
 if [ "$(id -u)" -eq 0 ]; then
     for slice in kubepods.slice kubepods-.slice; do

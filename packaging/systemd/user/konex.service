@@ -8,6 +8,8 @@ StartLimitBurst=5
 [Service]
 Type=notify
 Environment=KNX_MODE=rootless
+# After an upgrade, the previous version returns if the new one does not start.
+ExecStartPre=-/bin/sh -c '[ ! -x "/usr/local/bin/knx.previous" ] || exec "/usr/local/bin/knx.previous" guard'
 ExecStartPre=/usr/local/bin/knx config validate
 ExecStart=/usr/local/bin/knx server
 Restart=on-failure
