@@ -161,6 +161,7 @@ pub(super) fn subresource(part: Part) -> &'static str {
         Part::EphemeralContainers => "ephemeralcontainers",
         Part::Scale => "scale",
         Part::Finalizers => "finalize",
+        Part::Approval => "approval",
     }
 }
 
@@ -192,7 +193,7 @@ impl<'a> Writer<'a> {
                 fields
             }
             Part::Main | Part::Scale | Part::Finalizers => fields,
-            Part::Status => {
+            Part::Status | Part::Approval => {
                 let mut result = Fields::default();
                 result.restore("status", fields.take("status"));
                 let mut metadata = fields.take("metadata");

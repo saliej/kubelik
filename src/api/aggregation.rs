@@ -187,6 +187,7 @@ pub(super) fn priority(group: &str) -> (i64, i64) {
         "authorization.k8s.io" => 17600,
         "autoscaling" => 17500,
         "batch" => 17400,
+        super::certificates::GROUP => 17300,
         "networking.k8s.io" => 17200,
         "policy" => 17100,
         "rbac.authorization.k8s.io" => 17000,

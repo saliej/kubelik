@@ -6,6 +6,7 @@ mod admission;
 pub(crate) mod aggregation;
 mod autoscaling;
 mod batch;
+pub(crate) mod certificates;
 mod conditions;
 pub(crate) mod configuration;
 mod conversion;
@@ -76,18 +77,19 @@ pub use page::{Listed, Page};
 pub(crate) use pod::totals;
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
-    API_SERVICES, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
-    CRON_JOBS, CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, CUSTOM_RESOURCE_DEFINITIONS,
-    DAEMON_SETS, DEPLOYMENTS, DEVICE_CLASSES, DEVICE_TAINT_RULES, ENDPOINT_SLICES, ENDPOINTS,
-    EVENTS, FLOW_SCHEMAS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS, INGRESS_CLASSES, INGRESSES,
-    IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, MUTATING_POLICIES, MUTATING_POLICY_BINDINGS,
-    MUTATING_WEBHOOKS, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS,
-    PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES,
-    PRIORITY_LEVELS, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_CLAIM_TEMPLATES,
-    RESOURCE_CLAIMS, RESOURCE_QUOTAS, RESOURCE_SLICES, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
-    RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
-    STATEFUL_SETS, STORAGE_CLASSES, STORAGE_VERSION_MIGRATIONS, USAGE_GROUP, VALIDATING_POLICIES,
-    VALIDATING_POLICY_BINDINGS, VALIDATING_WEBHOOKS, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
+    API_SERVICES, CERTIFICATE_SIGNING_REQUESTS, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS,
+    CONTROLLER_REVISIONS, CRON_JOBS, CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES,
+    CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS, DEPLOYMENTS, DEVICE_CLASSES, DEVICE_TAINT_RULES,
+    ENDPOINT_SLICES, ENDPOINTS, EVENTS, FLOW_SCHEMAS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS,
+    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, MUTATING_POLICIES,
+    MUTATING_POLICY_BINDINGS, MUTATING_WEBHOOKS, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES,
+    PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS,
+    PRIORITY_CLASSES, PRIORITY_LEVELS, REPLICA_SETS, REPLICATION_CONTROLLERS,
+    RESOURCE_CLAIM_TEMPLATES, RESOURCE_CLAIMS, RESOURCE_QUOTAS, RESOURCE_SLICES, RESOURCES,
+    REVIEWS, ROLE_BINDINGS, ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS,
+    SERVICE_CIDRS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, STORAGE_VERSION_MIGRATIONS,
+    USAGE_GROUP, VALIDATING_POLICIES, VALIDATING_POLICY_BINDINGS, VALIDATING_WEBHOOKS,
+    VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
 };
 pub(crate) use scale::{Change as ScaleChange, replicas, selector};
 pub use selector::Filter;
@@ -169,6 +171,8 @@ pub enum Part {
     Scale,
     /// What keeps a deleted namespace.
     Finalizers,
+    /// The decision about a request for a certificate.
+    Approval,
 }
 
 /// A stored object and warnings for the client.
@@ -821,6 +825,10 @@ impl Registry {
             }
             rules.set_defaults(&mut document);
             (resource.prepare)(&mut document);
+            if resource.is(&CERTIFICATE_SIGNING_REQUESTS) {
+                certificates::set_requester(&mut document, &self.requester.identity);
+                self.check_subject(&document)?;
+            }
             self.describe_policy(resource, Part::Main, &mut document);
             let mut causes = self.allocate(resource, &mut document, None)?;
             self.check_param_access(resource, &document, None, &mut causes)?;
@@ -1469,14 +1477,18 @@ impl Registry {
             self.describe_policy(resource, part, &mut new);
             let mut causes = match part {
                 Part::Main | Part::Scale => self.allocate(resource, &mut new, Some(&old))?,
-                Part::Status | Part::EphemeralContainers | Part::Finalizers => Vec::new(),
+                Part::Status | Part::Approval | Part::EphemeralContainers | Part::Finalizers => {
+                    Vec::new()
+                }
             };
             validation::metadata(resource, &new, &mut causes);
             rules.validate(&new, Some(&old), &mut causes);
             self.check_param_access(resource, &new, Some(&old), &mut causes)?;
             match part {
                 Part::Main | Part::Scale => (resource.validate_update)(&new, &old, &mut causes),
-                Part::Status => (resource.validate_status_update)(&new, &old, &mut causes),
+                Part::Status | Part::Approval => {
+                    (resource.validate_status_update)(&new, &old, &mut causes);
+                }
                 Part::Finalizers => {}
                 Part::EphemeralContainers => {
                     pod::validate_ephemeral_update(&new, &old, &mut causes);
@@ -1484,6 +1496,9 @@ impl Registry {
             }
             if !causes.is_empty() {
                 return Err(ApiError::invalid(resource, name, causes));
+            }
+            if resource.is(&CERTIFICATE_SIGNING_REQUESTS) {
+                self.check_signer_access(part, &new, &old)?;
             }
             // Writing an object again is how users change the version in which it is stored.
             let is_same = managed::is_unchanged(&old, &new) && is_current;
@@ -1989,6 +2004,17 @@ fn report_fields(
 /// Build the new object from the parts that the request may change.
 fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value {
     let resource = rules.resource;
+    if resource.is(&CERTIFICATE_SIGNING_REQUESTS) && matches!(part, Part::Status | Part::Approval) {
+        let mut new = old.clone();
+        new["status"] = certificates::combine_status(old, &changed, part == Part::Approval);
+        for key in ["labels", "annotations"] {
+            match at(&changed, &["metadata", key]) {
+                Value::Null => remove_metadata(&mut new, key),
+                value => set_metadata(&mut new, key, value.clone()),
+            }
+        }
+        return new;
+    }
     if part == Part::Status {
         let mut new = old.clone();
         new["status"] = changed["status"].take();

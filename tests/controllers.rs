@@ -3,10 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use kubelik::api::{
-    API_SERVICES, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
-    CUSTOM_RESOURCE_DEFINITIONS, Caller, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
-    ENDPOINTS, EVENTS, FieldValidation, Filter, HORIZONTAL_POD_AUTOSCALERS, JOBS, NAMESPACES,
-    NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS,
+    API_SERVICES, CERTIFICATE_SIGNING_REQUESTS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
+    CRON_JOBS, CUSTOM_RESOURCE_DEFINITIONS, Caller, DAEMON_SETS, DEPLOYMENTS, DeleteOptions,
+    ENDPOINT_SLICES, ENDPOINTS, EVENTS, FieldValidation, Filter, HORIZONTAL_POD_AUTOSCALERS, JOBS,
+    NAMESPACES, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS,
     PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
     RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
     STORAGE_CLASSES, STORAGE_VERSION_MIGRATIONS, Scope, VALIDATING_POLICIES,
@@ -85,6 +85,7 @@ impl Cluster {
                     tokens: Issuer::from_pem(&key).expect("create issuer").into(),
                 },
                 front_ca: tokio::sync::watch::channel("front".into()).1,
+                signer: None,
                 api_port: 6443,
                 addons: None,
                 autoscaling: Autoscaling::new(meter.clone()),
@@ -3621,4 +3622,151 @@ fn migrations_store_objects_in_the_current_version() {
         message.is_some_and(|message| message.contains("widgets stay")),
         "{migration}"
     );
+}
+
+/// A PEM request for a certificate with these names.
+fn certificate_request(common_name: &str, organization: &str, dns_names: &[&str]) -> String {
+    let names: Vec<String> = dns_names.iter().map(|name| (*name).to_owned()).collect();
+    let mut params = rcgen::CertificateParams::new(names).expect("params");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, common_name);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, organization);
+    let key = rcgen::KeyPair::generate().expect("key");
+    let request = params.serialize_request(&key).expect("request");
+    request.pem().expect("pem")
+}
+
+fn signing_request(name: &str, signer: &str, usages: Value, request: &str) -> Value {
+    use base64::Engine;
+    let request = base64::engine::general_purpose::STANDARD.encode(request);
+    json!({"metadata": {"name": name}, "spec": {
+        "request": request, "signerName": signer, "usages": usages, "expirationSeconds": 3600,
+    }})
+}
+
+#[test]
+fn approved_requests_get_certificates() {
+    use base64::Engine;
+    let mut cluster = Cluster::empty();
+    let pki_directory = cluster._dir.path().join("pki");
+    pki::ensure(
+        &pki_directory,
+        "node-1",
+        "127.0.0.1".parse().expect("ip"),
+        cluster.now,
+    )
+    .expect("create the authority");
+    cluster.settings.signer = Some(pki::Signer::new(&pki_directory));
+    let client = json!(["client auth", "digital signature"]);
+    let serving = json!(["server auth", "key encipherment", "digital signature"]);
+    let requests = [
+        (
+            "client",
+            "kubernetes.io/kube-apiserver-client",
+            &client,
+            "jane",
+            "dev",
+            &[][..],
+        ),
+        (
+            "serving",
+            "kubernetes.io/kubelet-serving",
+            &serving,
+            "system:node:a",
+            "system:nodes",
+            &["a.local"],
+        ),
+        (
+            "hostless",
+            "kubernetes.io/kubelet-serving",
+            &serving,
+            "system:node:a",
+            "system:nodes",
+            &[],
+        ),
+        (
+            "wrong-usage",
+            "kubernetes.io/kube-apiserver-client",
+            &serving,
+            "jane",
+            "dev",
+            &[],
+        ),
+        (
+            "pending",
+            "kubernetes.io/kube-apiserver-client",
+            &client,
+            "jane",
+            "dev",
+            &[],
+        ),
+        ("other", "example.com/signer", &client, "jane", "dev", &[]),
+    ];
+    for (name, signer, usages, common_name, organization, dns_names) in requests {
+        let pem = certificate_request(common_name, organization, dns_names);
+        let request = signing_request(name, signer, (*usages).clone(), &pem);
+        cluster.create(&CERTIFICATE_SIGNING_REQUESTS, request);
+        if name != "pending" {
+            let approved = json!({"status": {"conditions": [{
+                "type": "Approved", "status": "True", "reason": "Test",
+            }]}});
+            cluster.patch(
+                &CERTIFICATE_SIGNING_REQUESTS,
+                name,
+                Part::Approval,
+                approved,
+            );
+        }
+    }
+    cluster.settle();
+    let certificate = |name: &str| {
+        let request = cluster.get(&CERTIFICATE_SIGNING_REQUESTS, name);
+        let encoded = request["status"]["certificate"]
+            .as_str()
+            .unwrap_or_default();
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64")
+    };
+    let failed = |name: &str| {
+        let request = cluster.get(&CERTIFICATE_SIGNING_REQUESTS, name);
+        let conditions = request["status"]["conditions"].as_array().cloned();
+        conditions.unwrap_or_default().iter().any(|condition| {
+            condition["type"] == "Failed" && condition["reason"] == "SignerValidationFailure"
+        })
+    };
+    for name in ["client", "serving"] {
+        let pem = certificate(name);
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&pem).expect("pem");
+        let parsed = pem.parse_x509().expect("certificate");
+        let lifetime = parsed.validity().time_to_expiration().expect("valid");
+        assert!(lifetime <= Duration::hours(1), "{name}: {lifetime}");
+        assert!(parsed.subject().to_string().contains("CN="), "{name}");
+    }
+    for name in ["hostless", "wrong-usage"] {
+        assert!(failed(name), "{name} fails");
+        assert!(certificate(name).is_empty(), "{name} has no certificate");
+    }
+    for name in ["pending", "other"] {
+        assert!(
+            !failed(name) && certificate(name).is_empty(),
+            "{name} waits"
+        );
+    }
+
+    // Decided requests go after an hour, the others after a day.
+    cluster.now += Duration::hours(2);
+    cluster.settle();
+    let names: Vec<_> = cluster
+        .list(&CERTIFICATE_SIGNING_REQUESTS)
+        .iter()
+        .map(|request| name(request).to_owned())
+        .collect();
+    assert_eq!(names, ["pending"]);
+    cluster.now += Duration::days(1);
+    assert_eq!(cluster.settle(), None);
+    assert!(cluster.list(&CERTIFICATE_SIGNING_REQUESTS).is_empty());
 }

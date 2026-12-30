@@ -261,6 +261,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
                 addons,
                 autoscaling,
                 telemetry: telemetry.clone(),
+                signer: Some(pki::Signer::new(&data_dir.join("pki"))),
             },
         ));
         registry.set_caller(Arc::new(webhook::HttpCaller {

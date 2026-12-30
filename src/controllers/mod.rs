@@ -7,6 +7,7 @@
 mod api_groups;
 mod api_service;
 mod autoscaler;
+mod certificates;
 mod cluster_role;
 mod cron_job;
 mod custom_metrics;
@@ -89,6 +90,8 @@ pub struct Settings {
     pub addons: Option<AddonsConfig>,
     pub autoscaling: Autoscaling,
     pub telemetry: Arc<Telemetry>,
+    /// Issues certificates for approved requests. `None` if nobody may.
+    pub signer: Option<crate::pki::Signer>,
 }
 
 /// Collects when the next pass is necessary even if nothing changes.
@@ -161,7 +164,7 @@ impl Pass<'_> {
 type Controller = fn(&mut Pass, &Settings) -> Result<(), ApiError>;
 
 /// All controllers, in the order in which they run.
-const CONTROLLERS: [(&str, Controller); 20] = [
+const CONTROLLERS: [(&str, Controller); 21] = [
     ("garbage", |pass, _| garbage::collect(pass)),
     // Before Pods can start, because they need the certificate authority.
     ("service accounts", |pass, settings| {
@@ -200,6 +203,9 @@ const CONTROLLERS: [(&str, Controller); 20] = [
     ("quotas", |pass, _| quota::reconcile(pass)),
     ("storage version migrations", |pass, _| {
         migration::reconcile(pass)
+    }),
+    ("certificate signing requests", |pass, settings| {
+        certificates::reconcile(pass, settings.signer.as_ref())
     }),
 ];
 

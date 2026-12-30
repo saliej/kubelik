@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use super::http::{AppState, blocking};
 use super::{aggregation, json, protobuf, proxy, reviews, streams, usage, watch};
 use crate::api::{
-    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, NAMESPACES, PODS, Page,
-    Part, PatchType, Propagation, Registry, Requester, Resource, RowObject, SERVICE_ACCOUNTS,
-    ScaleChange, Scope, Types, Written, event, table,
+    ApiError, CERTIFICATE_SIGNING_REQUESTS, DeleteOptions, Deleted, FieldValidation, Filter,
+    Listed, NAMESPACES, PODS, Page, Part, PatchType, Propagation, Registry, Requester, Resource,
+    RowObject, SERVICE_ACCOUNTS, ScaleChange, Scope, Types, Written, event, table,
 };
 use crate::audit::Notes;
 use crate::auth::Identity;
@@ -216,6 +216,7 @@ async fn handle_objects(
     let part = match subresource.as_deref() {
         None => Part::Main,
         Some("status") if scope.resource.has_status => Part::Status,
+        Some("approval") if scope.resource.is(&CERTIFICATE_SIGNING_REQUESTS) => Part::Approval,
         Some("finalize") if scope.resource.is(&NAMESPACES) => {
             if method != Method::PUT {
                 return Err(ApiError::method_not_allowed());

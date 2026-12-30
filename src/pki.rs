@@ -325,6 +325,75 @@ fn remove(directory: &Path, name: &str) -> Result<(), PkiError> {
     Ok(())
 }
 
+/// Issues requested certificates with the certificate authority of the cluster. It reads the
+/// authority for every certificate, so that it always uses the current one.
+#[derive(Debug, Clone)]
+pub struct Signer {
+    directory: PathBuf,
+}
+
+/// What a requested certificate may be used for.
+pub(crate) struct Grant {
+    pub client: bool,
+    pub server: bool,
+    pub key_encipherment: bool,
+    pub lifetime: Duration,
+}
+
+impl Signer {
+    pub fn new(directory: &Path) -> Self {
+        Self {
+            directory: directory.to_owned(),
+        }
+    }
+
+    /// A PEM certificate for a PEM request.
+    pub(crate) fn sign(
+        &self,
+        request: &str,
+        grant: &Grant,
+        now: OffsetDateTime,
+    ) -> Result<String, String> {
+        let mut issued = Vec::new();
+        let ca = Ca::load(&self.directory, now, &mut issued).map_err(|error| error.to_string())?;
+        let mut request = rcgen::CertificateSigningRequestParams::from_pem(request)
+            .map_err(|error| format!("cannot read the request: {error}"))?;
+        let params = &mut request.params;
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.not_before = now - CLOCK_SKEW;
+        params.not_after = (now + grant.lifetime).min(ca.not_after);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        if grant.key_encipherment {
+            params.key_usages.push(KeyUsagePurpose::KeyEncipherment);
+        }
+        params.extended_key_usages = Vec::new();
+        if grant.client {
+            params
+                .extended_key_usages
+                .push(ExtendedKeyUsagePurpose::ClientAuth);
+        }
+        if grant.server {
+            params
+                .extended_key_usages
+                .push(ExtendedKeyUsagePurpose::ServerAuth);
+        }
+        params.use_authority_key_identifier_extension = true;
+        let serial: [u8; 16] = rand_serial();
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+        let certificate = request
+            .signed_by(&ca.issuer)
+            .map_err(|error| format!("cannot sign: {error}"))?;
+        Ok(certificate.pem())
+    }
+}
+
+/// A positive random serial number, as RFC 5280 asks for.
+fn rand_serial() -> [u8; 16] {
+    let mut serial = *uuid::Uuid::new_v4().as_bytes();
+    serial[0] &= 0x7f;
+    serial
+}
+
 struct Ca {
     certificate: String,
     not_after: OffsetDateTime,
@@ -332,6 +401,25 @@ struct Ca {
 }
 
 impl Ca {
+    /// The authority of the cluster, which must exist.
+    fn load(
+        directory: &Path,
+        now: OffsetDateTime,
+        issued: &mut Vec<&'static str>,
+    ) -> Result<Self, PkiError> {
+        let (certificate_path, key_path) = paths(directory, "ca");
+        if read(&certificate_path)?.is_none() {
+            return Err(invalid_ca(
+                &certificate_path,
+                "it does not exist".to_owned(),
+            ));
+        }
+        if read_key(&key_path)?.is_none() {
+            return Err(PkiError::CaKeyMissing(key_path));
+        }
+        Self::ensure(directory, "ca", CA_NAME, now, issued)
+    }
+
     fn ensure(
         directory: &Path,
         name: &'static str,

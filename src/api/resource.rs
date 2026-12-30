@@ -11,6 +11,7 @@ use k8s_openapi::api::apps::v1::{
 };
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::certificates::v1::CertificateSigningRequest;
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
     ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -42,9 +43,9 @@ use serde_json::{Value, json};
 use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
-    aggregation, autoscaling, batch, configuration, devices, disruption, event, flow_control, helm,
-    lease, limits, migration, namespace, networking, node, pod, policies, priority, quota, rbac,
-    registration, runtime_class, service, storage, workload,
+    aggregation, autoscaling, batch, certificates, configuration, devices, disruption, event,
+    flow_control, helm, lease, limits, migration, namespace, networking, node, pod, policies,
+    priority, quota, rbac, registration, runtime_class, service, storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -745,6 +746,21 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static CERTIFICATE_SIGNING_REQUESTS: Resource = Resource {
+    group: certificates::GROUP,
+    kind: "CertificateSigningRequest",
+    plural: "certificatesigningrequests",
+    singular: "certificatesigningrequest",
+    short_names: &["csr"],
+    namespaced: false,
+    decode: decode::<CertificateSigningRequest>,
+    validate: certificates::validate,
+    validate_update: certificates::validate_update,
+    validate_status_update: certificates::validate_status_update,
+    selectable_fields: &["spec.signerName"],
+    ..BASE
+};
+
 pub static DEVICE_CLASSES: Resource = Resource {
     group: devices::GROUP,
     kind: "DeviceClass",
@@ -959,7 +975,7 @@ pub static PRIORITY_LEVELS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 60] = [
+pub static RESOURCES: [&Resource; 61] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -1020,6 +1036,7 @@ pub static RESOURCES: [&Resource; 60] = [
     &RESOURCE_CLAIM_TEMPLATES,
     &RESOURCE_SLICES,
     &DEVICE_TAINT_RULES,
+    &CERTIFICATE_SIGNING_REQUESTS,
 ];
 
 /// A question to the server. It is answered immediately and not stored.
@@ -1273,6 +1290,15 @@ impl Resource {
                 "namespaced": true,
                 "kind": "ServiceProxyOptions",
                 "verbs": PROXY_VERBS,
+            }));
+        }
+        if self.is(&CERTIFICATE_SIGNING_REQUESTS) {
+            entries.push(json!({
+                "name": "certificatesigningrequests/approval",
+                "singularName": "",
+                "namespaced": false,
+                "kind": "CertificateSigningRequest",
+                "verbs": ["get", "patch", "update"],
             }));
         }
         if self.is(&SERVICE_ACCOUNTS) {

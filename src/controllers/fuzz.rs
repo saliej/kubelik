@@ -18,6 +18,7 @@ pub(crate) fn run(registry: &Registry) {
             tokens: Issuer::from_pem(&key).expect("create issuer").into(),
         },
         front_ca: tokio::sync::watch::channel("front".into()).1,
+        signer: None,
         api_port: 6443,
         addons: None,
         autoscaling: Autoscaling::new(Arc::new(Meter::default())),
