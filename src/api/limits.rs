@@ -158,7 +158,11 @@ pub(super) fn check_claim(claim: &Value, ranges: &[Value]) -> Result<(), String>
     let kind = "PersistentVolumeClaim";
     let requests = at(claim, &["spec", "resources", "requests"]);
     // Claims have no limits, so that both bounds are about the request.
-    let get = |_: &str, resource: &str| requests.get(resource).and_then(quantity);
+    let get = |key: &str, resource: &str| {
+        (key == "requests")
+            .then(|| requests.get(resource).and_then(quantity))
+            .flatten()
+    };
     let problems = limits(ranges, kind).flat_map(|limit| violations(limit, kind, get));
     summarize(&problems.collect::<Vec<_>>())
 }
@@ -195,15 +199,22 @@ fn violations(limit: &Value, kind: &str, get: impl Fn(&str, &str) -> Option<f64>
                 }
             };
             let (request, most) = (get("requests", resource), get("limits", resource));
-            let wanted = if key == "min" { request } else { most };
-            if wanted.is_none() {
+            // As upstream, the amount that the bound is about comes first. Claims only have
+            // requests, which both bounds are about.
+            let is_claim = kind == "PersistentVolumeClaim";
+            let order = if key == "min" || is_claim {
+                [("request", request), ("limit", most)]
+            } else {
+                [("limit", most), ("request", request)]
+            };
+            if order[0].1.is_none() {
                 problems.push(format!("{start}.  No {missing} is specified"));
-            } else if let Some(request) = request.filter(is_wrong) {
-                let request = quantity_text(resource, request);
-                problems.push(format!("{start}, but request is {request}"));
-            } else if let Some(most) = most.filter(is_wrong) {
-                let most = quantity_text(resource, most);
-                problems.push(format!("{start}, but limit is {most}"));
+            } else if let Some((name, amount)) = order
+                .iter()
+                .find_map(|(name, amount)| Some((name, amount.filter(is_wrong)?)))
+            {
+                let amount = quantity_text(resource, amount);
+                problems.push(format!("{start}, but {name} is {amount}"));
             }
         }
     }

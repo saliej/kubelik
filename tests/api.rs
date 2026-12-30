@@ -2386,6 +2386,128 @@ fn ephemeral_containers_can_only_be_added() {
 }
 
 #[test]
+fn containers_are_resized_through_their_subresource() {
+    let fixture = Fixture::new();
+    let scope = pods("default");
+    let mut web = pod("web");
+    web["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "100m"}});
+    web["spec"]["containers"][0]["resizePolicy"] =
+        json!([{"resourceName": "memory", "restartPolicy": "RestartContainer"}]);
+    let created = fixture.create(&scope, web);
+    assert_eq!(created["metadata"]["generation"], 1);
+    let patch = |part: Part, patch: &Value| {
+        let kind = PatchType::Strategic;
+        let validation = FieldValidation::Strict;
+        fixture
+            .registry
+            .patch(&scope, "web", part, kind, patch, validation)
+            .map(|written| written.object)
+    };
+    let resources = |resources: Value| json!({"spec": {"containers": [{"name": "main", "resources": resources}]}});
+    let grown = json!({"requests": {"cpu": "200m"}, "limits": {"cpu": "500m", "memory": "1Gi"}});
+    assert!(patch(Part::Main, &resources(grown.clone())).is_err());
+    let resized = patch(Part::Resize, &resources(grown)).expect("resize");
+    let container = &resized["spec"]["containers"][0];
+    assert_eq!(container["resources"]["limits"]["cpu"], "500m");
+    // Limits without requests mean the same requests.
+    assert_eq!(container["resources"]["requests"]["memory"], "1Gi");
+    assert_eq!(resized["metadata"]["generation"], 2);
+
+    // Nothing else changes here.
+    let other = json!({"metadata": {"labels": {"a": "b"}}, "spec": {"hostNetwork": true}});
+    assert_eq!(patch(Part::Resize, &other).expect("ignored"), resized);
+    let causes = |patch_body: Value| {
+        let error = patch(Part::Resize, &patch_body).expect_err("refused");
+        assert_eq!(error.code, 422, "{patch_body}");
+        fields(&error)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let removed = json!({"limits": {"cpu": null}});
+    assert_eq!(
+        causes(resources(removed)),
+        ["spec.containers[0].resources.limits"]
+    );
+    let disk = json!({"limits": {"cpu": "500m", "memory": "1Gi", "ephemeral-storage": "1Gi"}});
+    assert_eq!(causes(resources(disk)), ["spec"]);
+    // Equal requests and limits would make the Pod Guaranteed.
+    let guaranteed = json!({"requests": {"cpu": "500m"}});
+    assert_eq!(causes(resources(guaranteed)), ["spec"]);
+    let policy = json!({"spec": {"containers": [{"name": "main", "resizePolicy": []}]}});
+    assert_eq!(causes(policy), ["spec"]);
+    let renamed = json!({"spec": {"containers": [{"$patch": "replace"}, {"name": "other", "image": "nginx:1"}]}});
+    assert!(causes(renamed).contains(&"spec.containers[0].name".to_owned()));
+}
+
+#[test]
+fn upstream_resizes_are_accepted() {
+    let fixture = Fixture::new();
+    let scope = pods("default");
+    let container = |name: &str, resources: Value| {
+        json!({"name": name, "image": "busybox:1", "command": ["/bin/sh"], "args": ["-c", "sleep 1d"],
+               "resources": resources,
+               "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]},
+                                   "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": {"type": "RuntimeDefault"}}})
+    };
+    let web = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web"},
+        "spec": {"os": {"name": "linux"}, "restartPolicy": "OnFailure", "terminationGracePeriodSeconds": 0,
+                 "containers": [container("c1", json!({"requests": {"cpu": "100m"}})),
+                                container("c2", json!({"requests": {"memory": "100Mi"}}))]}});
+    fixture.create(&scope, web);
+    let patch = json!({"spec": {"$setElementOrder/containers": [{"name": "c1"}, {"name": "c2"}],
+        "containers": [{"name": "c1", "resources": {"limits": {"cpu": "300m"}, "requests": {"cpu": "200m"}}},
+                       {"name": "c2", "resources": {"limits": {"memory": "200Mi"}, "requests": {"memory": "50Mi"}}}]}});
+    let result = fixture.registry.patch(
+        &scope,
+        "web",
+        Part::Resize,
+        PatchType::Strategic,
+        &patch,
+        FieldValidation::Strict,
+    );
+    let old = fixture.registry.get(&scope, "web").expect("get");
+    if let Err(error) = &result {
+        panic!("{error:?}\n{}", old["spec"]);
+    }
+    let mut replaced = result.expect("resize").object;
+    replaced["spec"]["containers"][0]["resources"] =
+        json!({"requests": {"cpu": "250m"}, "limits": {"cpu": "300m"}});
+    fixture
+        .registry
+        .update(
+            &scope,
+            "web",
+            Part::Resize,
+            &replaced,
+            FieldValidation::Strict,
+        )
+        .expect("replace");
+}
+
+#[test]
+fn resize_policies_are_checked() {
+    let fixture = Fixture::new();
+    let scope = pods("default");
+    let with = |policy: Value, restart: &str| {
+        let mut web = pod("web");
+        web["spec"]["restartPolicy"] = restart.into();
+        web["spec"]["containers"][0]["resizePolicy"] = policy;
+        fixture.try_create(&scope, web)
+    };
+    let error = with(
+        json!([{"resourceName": "disk", "restartPolicy": "NotRequired"}]),
+        "Always",
+    )
+    .expect_err("unknown resource");
+    assert_eq!(fields(&error), ["spec.containers[0].resizePolicy"]);
+    let restart = json!([{"resourceName": "cpu", "restartPolicy": "RestartContainer"}]);
+    let error = with(restart.clone(), "Never").expect_err("never restarts");
+    assert_eq!(fields(&error), ["spec.containers[0].resizePolicy"]);
+    with(restart, "Always").expect("valid");
+}
+
+#[test]
 fn pod_templates_get_defaults_and_are_checked() {
     let fixture = Fixture::new();
     let templates = Scope {
@@ -2526,7 +2648,7 @@ fn limit_ranges_complete_and_check_pods() {
         ),
         (
             json!({"limits": {"memory": "2Gi"}}),
-            "maximum memory usage per Container is 1Gi, but request is 2Gi",
+            "maximum memory usage per Container is 1Gi, but limit is 2Gi",
         ),
         (
             json!({"requests": {"cpu": "100m"}}),
@@ -2537,6 +2659,35 @@ fn limit_ranges_complete_and_check_pods() {
         assert_eq!(error.code, 403);
         assert!(error.message.ends_with(message), "{}", error.message);
     }
+}
+
+#[test]
+fn resizes_stay_within_quotas_and_limit_ranges() {
+    let fixture = Fixture::new();
+    let quotas = scope("resourcequotas", Some("default"));
+    let quota = json!({"metadata": {"name": "cpu"}, "spec": {"hard": {"requests.cpu": "1"}}});
+    fixture.create(&quotas, quota);
+    let ranges = scope("limitranges", Some("default"));
+    let range = json!({"metadata": {"name": "memory"}, "spec": {"limits": [
+        {"type": "Container", "max": {"memory": "1Gi"}},
+    ]}});
+    fixture.create(&ranges, range);
+    let mut web = pod("web");
+    web["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "100m"}});
+    fixture.create(&pods("default"), web);
+    let resize = |resources: Value| {
+        let patch = json!({"spec": {"containers": [{"name": "main", "resources": resources}]}});
+        let (kind, validation) = (PatchType::Strategic, FieldValidation::Strict);
+        let scope = pods("default");
+        fixture
+            .registry
+            .patch(&scope, "web", Part::Resize, kind, &patch, validation)
+    };
+    let error = resize(json!({"requests": {"cpu": "2"}})).expect_err("over the quota");
+    assert_eq!(error.code, 403, "{}", error.message);
+    let error = resize(json!({"limits": {"memory": "2Gi"}})).expect_err("over the range");
+    assert_eq!(error.code, 403, "{}", error.message);
+    resize(json!({"requests": {"cpu": "900m"}})).expect("within both");
 }
 
 #[test]

@@ -20,6 +20,7 @@ use super::cri::{Container, Observed};
 use super::namespace::Port;
 use super::pressure::{self, Eviction};
 use super::probes::{self, HealthMap, Monitor, Target};
+use super::resize;
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
@@ -115,6 +116,16 @@ pub(super) struct Worker {
     ending: Mutex<HashSet<String>>,
     /// What was already removed after the end of the Pod.
     removed: Remains,
+    /// Why a resize waits for room on the node.
+    pending: Option<resize::Pending>,
+    /// Why the runtime could not change the resources of a container.
+    resize_error: Option<String>,
+    /// The reason and generation of the last event about a waiting resize.
+    pending_event: Option<(&'static str, i64)>,
+    /// When a container that started again after a resize can try again.
+    resize_wake: Option<OffsetDateTime>,
+    /// What the worker gave running containers, by container ID.
+    applied: Mutex<HashMap<String, resize::Applied>>,
 }
 
 /// What a finished Pod no longer needs.
@@ -174,6 +185,11 @@ impl Worker {
             monitors: HashMap::new(),
             ending: Mutex::default(),
             removed: Remains::Nothing,
+            pending: None,
+            resize_error: None,
+            pending_event: None,
+            resize_wake: None,
+            applied: Mutex::default(),
         }
     }
 
@@ -331,7 +347,7 @@ impl Worker {
             return Ok(Next::Stop);
         };
         if is_deleting(&pod) {
-            return self.delete(&pod).await;
+            return self.delete(&self.granted(&pod)).await;
         }
         if ["Succeeded", "Failed"].contains(&text(&pod, &["status", "phase"])) {
             pressure::forget(&self.node, &self.identity);
@@ -341,18 +357,26 @@ impl Worker {
         }
         let eviction = self.node.evictions().get(&self.identity.uid).cloned();
         if let Some(eviction) = eviction {
-            return self.evict(&pod, &eviction).await;
+            return self.evict(&self.granted(&pod), &eviction).await;
         }
+        // From here on, the Pod has the resources that the node granted.
+        let pod = self.allocate(&pod).await?;
         let client = &self.node.client;
-        let observed = client.observe(&self.identity.uid).await?;
+        let mut observed = client.observe(&self.identity.uid).await?;
         self.count_exits(&observed);
         let deadline = deadline(&pod);
         if deadline.is_some_and(|deadline| deadline <= OffsetDateTime::now_utc()) {
             return self.exceed_deadline(&pod).await;
         }
         self.supervise(&pod, &observed).await?;
+        self.resize_wake = None;
+        match self.resize(&pod, &observed).await? {
+            None => return Ok(Next::Wait(None)),
+            Some(true) => observed = self.node.client.observe(&self.identity.uid).await?,
+            Some(false) => {}
+        }
         let health = self.health();
-        let mut wake = deadline;
+        let mut wake = earliest(deadline, self.resize_wake);
         for step in state::next_steps(&pod, &observed, &health) {
             match step {
                 Step::Finish => {
@@ -414,6 +438,161 @@ impl Worker {
         self.rotate_logs(&observed).await;
         self.report(&pod).await?;
         Ok(Next::Wait(wake))
+    }
+
+    /// The Pod with the resources that the node granted, without granting anything new.
+    fn granted(&self, pod: &Value) -> Value {
+        match resize::load(&self.directory()) {
+            Some(granted) => resize::view(pod, &granted),
+            None => pod.clone(),
+        }
+    }
+
+    /// Grant a Pod what it asks for if there is room, and return the Pod with what it has.
+    async fn allocate(&mut self, pod: &Value) -> Result<Value, Error> {
+        let directory = self.directory();
+        let is_new = resize::load(&directory).is_none_or(|granted| granted != resize::wanted(pod));
+        if !is_new {
+            self.pending = None;
+            self.pending_event = None;
+            return Ok(self.granted(pod));
+        }
+        // Workers decide one after another, so that two of them cannot take the same room.
+        let _decision = self.node.allocation.lock().await;
+        let mut others = super::list(&self.node, &self.node.name).await?;
+        others.retain(|other| {
+            spec::uid(other) != self.identity.uid
+                && !["Succeeded", "Failed"].contains(&text(other, &["status", "phase"]))
+        });
+        // Others count with what was granted to them, not with what they ask for.
+        let others: Vec<_> = others
+            .iter()
+            .map(
+                |other| match resize::load(&self.node.pods.join(spec::uid(other))) {
+                    Some(granted) => resize::view(other, &granted),
+                    None => other.clone(),
+                },
+            )
+            .collect();
+        let capacity = &self.node.capacity;
+        let (granted, pending) =
+            tokio::task::block_in_place(|| resize::allocate(&directory, pod, capacity, &others))?;
+        let generation = pod["metadata"]["generation"].as_i64().unwrap_or(0);
+        if let Some((reason, message)) = &pending {
+            let event = (*reason, generation);
+            if self.pending_event != Some(event) {
+                let kind = match *reason {
+                    "Infeasible" => "ResizeInfeasible",
+                    _ => "ResizeDeferred",
+                };
+                self.event(pod, EventKind::Warning, kind, message.clone())
+                    .await;
+                self.pending_event = Some(event);
+            }
+        } else {
+            self.pending_event = None;
+        }
+        self.pending = pending;
+        Ok(resize::view(pod, &granted))
+    }
+
+    /// Give running containers the resources that were granted to them. Returns whether a
+    /// container started again, or `None` if the Pod is deleted in the meantime.
+    async fn resize(&mut self, pod: &Value, observed: &Observed) -> Result<Option<bool>, Error> {
+        let mut problems = Vec::new();
+        let mut restarted = false;
+        {
+            let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+            let ids: HashSet<_> = observed.containers.iter().map(|c| &c.status.id).collect();
+            applied.retain(|id, _| ids.contains(id));
+        }
+        for container in resize::all_containers(pod) {
+            let Some(latest) = observed.latest(container) else {
+                continue;
+            };
+            let status = &latest.status;
+            if !state::is_running(status) {
+                continue;
+            }
+            let name = text(container, &["name"]);
+            let applied = self.applied().get(&status.id).cloned();
+            match resize::change(pod, container, status, applied.as_ref()) {
+                resize::Change::None => {}
+                resize::Change::Update {
+                    send,
+                    record,
+                    is_lower,
+                } => {
+                    if is_lower {
+                        let usage = self.node.client.memory_usage(&status.id).await;
+                        let limit = send.memory_limit_in_bytes;
+                        let problem = match usage {
+                            Ok(Some(usage)) if usage >= limit.unsigned_abs() => Some(format!(
+                                "attempting to set container {name:?} memory limit ({limit}) \
+                                 below current usage ({usage})"
+                            )),
+                            Ok(Some(_)) => None,
+                            Ok(None) => Some(format!("missing container {name:?} memory usage")),
+                            Err(error) => Some(error.message().to_owned()),
+                        };
+                        if let Some(problem) = problem {
+                            problems.push(format!("cannot decrease memory limits: {problem}"));
+                            continue;
+                        }
+                    }
+                    match self.node.client.update_resources(&status.id, send).await {
+                        Ok(()) => {
+                            let mut applied =
+                                self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+                            applied.insert(status.id.clone(), record);
+                        }
+                        Err(error) => problems.push(format!(
+                            "cannot resize container {name}: {}",
+                            error.message()
+                        )),
+                    }
+                }
+                resize::Change::Restart => {
+                    let message = format!("Container {name} resize requires restart");
+                    self.event(pod, EventKind::Normal, "Killing", message).await;
+                    let grace = grace_period(pod);
+                    tokio::select! {
+                        result = self.end_container(pod, container, status, observed, grace, async {}) => {
+                            result?;
+                        }
+                        () = self.wait_for_deletion() => return Ok(None),
+                    }
+                    // This end is not a failure that delays the next start.
+                    self.seen.insert(status.id.clone());
+                    restarted = true;
+                    if self.pod().await?.is_none_or(|pod| is_deleting(&pod)) {
+                        return Ok(None);
+                    }
+                    let observed = self.node.client.observe(&self.identity.uid).await?;
+                    if let Some(time) = self.start(pod, container, &observed).await? {
+                        // In back-off, or the image is missing: the regular steps go on later.
+                        self.resize_wake = earliest(self.resize_wake, Some(time));
+                    }
+                }
+            }
+        }
+        let problem = (!problems.is_empty()).then(|| problems.join("; "));
+        // The usage in the messages changes all the time.
+        let without_numbers = |text: &Option<String>| {
+            text.as_ref()
+                .map(|text| text.replace(|c: char| c.is_ascii_digit(), ""))
+        };
+        if problem.is_some() && without_numbers(&problem) != without_numbers(&self.resize_error) {
+            let message = problem.clone().unwrap_or_default();
+            self.event(pod, EventKind::Warning, "ResizeError", message)
+                .await;
+        }
+        self.resize_error = problem;
+        Ok(Some(restarted))
+    }
+
+    fn applied(&self) -> std::sync::MutexGuard<'_, HashMap<String, resize::Applied>> {
+        self.applied.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn health(&self) -> HealthMap {
@@ -1086,6 +1265,8 @@ impl Worker {
             .create_container(&sandbox.id, config, spec::sandbox(&context, attempt))
             .await
             .map_err(|status| ("CreateContainerError", status.message().to_owned()))?;
+        self.applied()
+            .insert(id.clone(), resize::applied(pod, container));
         let message = format!("Created container: {container_name}");
         self.event(pod, EventKind::Normal, "Created", message).await;
         client
@@ -1143,6 +1324,9 @@ impl Worker {
             waiting: &self.waiting,
             messages: &messages,
             health: &self.health(),
+            pending: self.pending.as_ref(),
+            resize_error: self.resize_error.as_deref(),
+            applied: &self.applied().clone(),
         };
         let mut status = state::status(pod, &observed, &facts);
         // The containers of a deleted Pod do not start again, whatever the restart policy says.

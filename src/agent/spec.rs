@@ -696,7 +696,7 @@ fn security(
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "the values are limited")]
-fn resources(pod: &Value, container: &Value) -> v1::LinuxContainerResources {
+pub(super) fn resources(pod: &Value, container: &Value) -> v1::LinuxContainerResources {
     let amount = |kind: &str, resource: &str| {
         quantity(at(container, &["resources", kind, resource])).unwrap_or(0.0)
     };

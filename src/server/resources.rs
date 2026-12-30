@@ -224,6 +224,7 @@ async fn handle_objects(
             Part::Finalizers
         }
         Some("ephemeralcontainers") if scope.resource.is(&PODS) => Part::EphemeralContainers,
+        Some("resize") if scope.resource.is(&PODS) => Part::Resize,
         Some("binding") if scope.resource.is(&PODS) => {
             let name = name.unwrap_or_default();
             if method != Method::POST {

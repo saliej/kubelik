@@ -261,6 +261,37 @@ impl Client {
         }
     }
 
+    /// The memory that a container uses now, in bytes.
+    pub(super) async fn memory_usage(&self, id: &str) -> Result<Option<u64>, Status> {
+        let request = with_timeout(v1::ContainerStatsRequest {
+            container_id: id.to_owned(),
+        });
+        let response = self.runtime.clone().container_stats(request).await?;
+        let stats = response.into_inner().stats;
+        let memory = stats.and_then(|stats| stats.memory);
+        Ok(memory
+            .and_then(|memory| memory.usage_bytes)
+            .map(|usage| usage.value))
+    }
+
+    /// Change the resources of a running container.
+    pub(super) async fn update_resources(
+        &self,
+        id: &str,
+        linux: v1::LinuxContainerResources,
+    ) -> Result<(), Status> {
+        let request = with_timeout(v1::UpdateContainerResourcesRequest {
+            container_id: id.to_owned(),
+            linux: Some(linux),
+            ..Default::default()
+        });
+        self.runtime
+            .clone()
+            .update_container_resources(request)
+            .await?;
+        Ok(())
+    }
+
     /// Let the runtime write to a new file after the old one was moved.
     pub(super) async fn reopen_log(&self, id: &str) -> Result<(), Status> {
         let request = with_timeout(v1::ReopenContainerLogRequest {

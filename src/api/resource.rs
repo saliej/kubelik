@@ -1370,6 +1370,7 @@ impl Resource {
                     &["get", "patch", "update"][..],
                 ),
                 ("attach", "PodAttachOptions", &["create", "get"][..]),
+                ("resize", "Pod", &["get", "patch", "update"]),
                 ("exec", "PodExecOptions", &["create", "get"]),
                 ("log", "Pod", &["get"]),
                 ("portforward", "PodPortForwardOptions", &["create", "get"]),

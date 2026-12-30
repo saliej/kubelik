@@ -17,6 +17,7 @@ mod probes;
 mod proxy;
 mod reset;
 mod residue;
+mod resize;
 mod spec;
 mod state;
 mod storage;
@@ -119,6 +120,8 @@ struct Node {
     namespace: Option<Namespace>,
     /// Held while a Pod selects ports in the namespace of a regular user.
     host_ports: tokio::sync::Mutex<()>,
+    /// Held while a worker decides about a resize.
+    allocation: tokio::sync::Mutex<()>,
     /// See [`Runtime::protected`].
     protected: watch::Receiver<Revision>,
     /// Images that are never removed, because the machine may have no other source.
@@ -155,6 +158,7 @@ impl Node {
             systemd: runtime.uses_systemd(),
             namespace: runtime.namespace.clone(),
             host_ports: tokio::sync::Mutex::default(),
+            allocation: tokio::sync::Mutex::default(),
             protected: runtime.protected.subscribe(),
             kept_images,
             evictions: Mutex::default(),

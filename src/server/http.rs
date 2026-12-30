@@ -257,11 +257,12 @@ fn has_foreign_origin(request: &Request) -> bool {
 const LONG: [&str; 5] = ["attach", "exec", "log", "portforward", "proxy"];
 /// Subresources that run something, or reach it, even with GET.
 const SESSIONS: [&str; 3] = ["attach", "exec", "portforward"];
-const SUBRESOURCES: [&str; 7] = [
+const SUBRESOURCES: [&str; 8] = [
     "approval",
     "binding",
     "ephemeralcontainers",
     "eviction",
+    "resize",
     "scale",
     "status",
     "token",

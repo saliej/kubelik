@@ -10,7 +10,8 @@ use super::volumes::{NODE_ANNOTATION, Storage, claims_of, is_owned_by, is_reacha
 use super::{EventKind, Pass, condition, name, namespace, number, record, scope_of, uid};
 use crate::api::document::{at, is_deleting, items, now_timestamp, text};
 use crate::api::{
-    ApiError, DeleteOptions, FieldValidation, NODES, PODS, Part, PatchType, quantity, totals,
+    ApiError, DeleteOptions, FieldValidation, NODES, PODS, Part, PatchType, quantity, reserved,
+    totals,
 };
 
 const COMPONENT: &str = "default-scheduler";
@@ -36,7 +37,7 @@ impl<'a> Node<'a> {
     }
 
     fn add(&mut self, pod: &'a Value) {
-        for (resource, amount) in totals(pod, "requests") {
+        for (resource, amount) in reserved(pod) {
             *self.requested.entry(resource).or_default() += amount;
         }
         self.host_ports.extend(host_ports(pod));

@@ -299,6 +299,7 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
         for (index, container) in items(&spec[list]).iter().enumerate() {
             let field = format!("{field}[{index}]");
             validate_container(container, &field, &volumes, causes);
+            validate_resize_policy(spec, container, &field, causes);
             let ends = list == "initContainers" && container["restartPolicy"] != "Always";
             validate_health(container, &field, ends, causes);
         }
@@ -452,6 +453,23 @@ fn validate_ephemeral<'a>(
 
 /// Check that a new Pod or a template has no ephemeral containers.
 pub(super) fn validate_new(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
+    // As upstream, objects that already have such a policy keep it.
+    for (index, container) in items(&spec["initContainers"]).iter().enumerate() {
+        if container["restartPolicy"] == "Always" {
+            continue;
+        }
+        for (position, policy) in items(&container["resizePolicy"]).iter().enumerate() {
+            if policy["restartPolicy"] == "RestartContainer" {
+                causes.push(Cause::invalid(
+                    format!(
+                        "{field}.initContainers[{index}].resizePolicy[{position}].restartPolicy"
+                    ),
+                    &policy["restartPolicy"],
+                    "must not be set to 'RestartContainer' for non-sidecar initContainers",
+                ));
+            }
+        }
+    }
     if !items(&spec[EPHEMERAL]).is_empty() {
         let field = format!("{field}.{EPHEMERAL}");
         causes.push(Cause::forbidden(field, "cannot be set on create"));
@@ -466,6 +484,226 @@ pub(super) fn validate_new_pod(spec: &Value, causes: &mut Vec<Cause>) {
         if image.is_object() && text(image, &["reference"]).is_empty() {
             let field = format!("spec.volumes[{index}].image.reference");
             causes.push(Cause::required(field, ""));
+        }
+    }
+}
+
+/// Take over only what a resize can change: the resources and resize policies of containers. If
+/// containers were added, removed or renamed, the changed list stays, so that the validation
+/// refuses it.
+pub(super) fn with_resize(old: &Value, changed: &Value) -> Value {
+    let mut new = old.clone();
+    for list in CONTAINER_LISTS {
+        let wanted = items(at(changed, &["spec", list]));
+        let present = items(at(old, &["spec", list]));
+        let is_same = wanted.len() == present.len()
+            && wanted
+                .iter()
+                .zip(present)
+                .all(|(a, b)| a["name"] == b["name"]);
+        if !is_same {
+            new["spec"][list] = at(changed, &["spec", list]).clone();
+            continue;
+        }
+        for (container, wanted) in list_mut(&mut new["spec"], list).zip(wanted) {
+            for key in ["resources", "resizePolicy"] {
+                match wanted.get(key) {
+                    Some(value) => container[key] = value.clone(),
+                    None => {
+                        if let Some(fields) = container.as_object_mut() {
+                            fields.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Resizing Pod-level resources is not supported, and the validation says so.
+    match at(changed, &["spec", "resources"]) {
+        Value::Null => {
+            if let Some(fields) = new["spec"].as_object_mut() {
+                fields.remove("resources");
+            }
+        }
+        value => new["spec"]["resources"] = value.clone(),
+    }
+    new
+}
+
+/// The resources that a resize can change.
+const RESIZABLE: [&str; 2] = ["cpu", "memory"];
+
+/// Check a resize of the containers of a Pod, as upstream does.
+pub(super) fn validate_resize(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    let annotations = at(old, &["metadata", "annotations"]);
+    if !annotations["kubernetes.io/config.mirror"].is_null() {
+        causes.push(Cause::forbidden("", "static pods cannot be resized"));
+        return;
+    }
+    if text(old, &["spec", "os", "name"]) == "windows" {
+        causes.push(Cause::forbidden("", "windows pods cannot be resized"));
+        return;
+    }
+    let old_class = match text(old, &["status", "qosClass"]) {
+        "" => qos_class(old),
+        class => class,
+    };
+    if qos_class(new) != old_class {
+        causes.push(Cause::invalid(
+            "spec",
+            &json!(old_class),
+            "Pod QOS Class may not change as a result of resizing",
+        ));
+    }
+    let has_pod_resources = |pod: &Value| {
+        let resources = at(pod, &["spec", "resources"]);
+        ["requests", "limits"].iter().any(|kind| {
+            resources[kind]
+                .as_object()
+                .is_some_and(|list| !list.is_empty())
+        })
+    };
+    if has_pod_resources(old) || has_pod_resources(new) {
+        let detail = "resize of pods with pod-level resources is not supported";
+        causes.push(Cause::forbidden("", detail));
+        return;
+    }
+    let mut is_ordered = true;
+    for (list, kind) in [
+        ("containers", "containers"),
+        ("initContainers", "initContainers"),
+    ] {
+        let wanted = items(at(new, &["spec", list]));
+        let present = items(at(old, &["spec", list]));
+        if wanted.len() != present.len() {
+            let detail = format!("{kind} may not be added or removed on resize");
+            causes.push(Cause::forbidden(format!("spec.{list}"), &detail));
+            is_ordered = false;
+            continue;
+        }
+        for (index, (a, b)) in wanted.iter().zip(present).enumerate() {
+            if a["name"] != b["name"] {
+                let detail = format!("{kind} may not be renamed or reordered on resize");
+                causes.push(Cause::forbidden(
+                    format!("spec.{list}[{index}].name"),
+                    &detail,
+                ));
+                is_ordered = false;
+            }
+        }
+    }
+    if !is_ordered {
+        return;
+    }
+    let mut spec = at(new, &["spec"]).clone();
+    let old_spec = at(old, &["spec"]);
+    let mut is_other_change = false;
+    for list in CONTAINER_LISTS {
+        let present = items(&old_spec[list]);
+        for (index, (container, old)) in list_mut(&mut spec, list).zip(present).enumerate() {
+            let field = format!("spec.{list}[{index}]");
+            let is_sidecar = old["restartPolicy"] == "Always";
+            if list == "initContainers" && !is_sidecar {
+                if container != old {
+                    let detail = "resources for non-sidecar init containers are immutable";
+                    causes.push(Cause::forbidden("spec", detail));
+                }
+                continue;
+            }
+            for kind in ["requests", "limits"] {
+                let wanted = container["resources"][kind].as_object();
+                let present = old["resources"][kind].as_object();
+                let is_removed = present
+                    .into_iter()
+                    .flatten()
+                    .any(|(name, _)| !wanted.is_some_and(|wanted| wanted.contains_key(name)));
+                if is_removed {
+                    let detail = format!("resource {kind} cannot be removed");
+                    causes.push(Cause::forbidden(
+                        format!("{field}.resources.{kind}"),
+                        &detail,
+                    ));
+                }
+            }
+            // Whatever still differs after taking over the old amounts cannot change.
+            take_old_amounts(container, old);
+            if container != old {
+                is_other_change = true;
+            }
+        }
+    }
+    if is_other_change || (causes.is_empty() && spec != *old_spec) {
+        causes.push(Cause::forbidden(
+            "spec",
+            "only cpu and memory resources are mutable",
+        ));
+    }
+}
+
+/// Replace the amounts of CPU and memory of a container by the old ones. Lists that only had
+/// these disappear if the old container did not have them.
+fn take_old_amounts(container: &mut Value, old: &Value) {
+    let Some(fields) = container.as_object_mut() else {
+        return;
+    };
+    let mut resources = fields.remove("resources").unwrap_or_else(|| json!({}));
+    for kind in ["requests", "limits"] {
+        let mut list = match resources.get(kind).and_then(Value::as_object) {
+            Some(list) => list.clone(),
+            None => serde_json::Map::new(),
+        };
+        for name in RESIZABLE {
+            match old["resources"][kind].get(name) {
+                Some(amount) => list.insert(name.to_owned(), amount.clone()),
+                None => list.remove(name),
+            };
+        }
+        let has_list = old["resources"].get(kind).is_some() || !list.is_empty();
+        if let Some(object) = resources.as_object_mut() {
+            if has_list {
+                object.insert(kind.to_owned(), Value::Object(list));
+            } else {
+                object.remove(kind);
+            }
+        }
+    }
+    let is_empty = resources.as_object().is_some_and(serde_json::Map::is_empty);
+    if !is_empty || old.get("resources").is_some() {
+        fields.insert("resources".to_owned(), resources);
+    }
+}
+
+/// Check how containers react to a resize.
+fn validate_resize_policy(spec: &Value, container: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let policies = items(&container["resizePolicy"]);
+    let field = format!("{field}.resizePolicy");
+    let mut seen = HashSet::new();
+    for (index, policy) in policies.iter().enumerate() {
+        let name = text(policy, &["resourceName"]);
+        if !seen.insert(name) {
+            causes.push(Cause::duplicate(format!("{field}[{index}]"), name));
+        }
+        match name {
+            "cpu" | "memory" => {}
+            "" => causes.push(Cause::required(field.clone(), "")),
+            _ => causes.push(Cause::unsupported(field.clone(), name, &["cpu", "memory"])),
+        }
+        let restart = text(policy, &["restartPolicy"]);
+        match restart {
+            "NotRequired" | "RestartContainer" => {}
+            "" => causes.push(Cause::required(field.clone(), "")),
+            _ => causes.push(Cause::unsupported(
+                field.clone(),
+                restart,
+                &["NotRequired", "RestartContainer"],
+            )),
+        }
+        if text(spec, &["restartPolicy"]) == "Never" && restart != "NotRequired" {
+            causes.push(Cause::invalid(
+                field.clone(),
+                &policy["restartPolicy"],
+                "must be 'NotRequired' when pod `restartPolicy` is 'Never'",
+            ));
         }
     }
 }
@@ -1131,6 +1369,43 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
     }
 }
 
+/// The requests that a Pod holds on its node. During a resize, the node can still grant the old
+/// amounts, which are in the status, so the larger of both counts, as upstream.
+pub(crate) fn reserved(pod: &Value) -> HashMap<String, f64> {
+    let mut larger = pod.clone();
+    let status = at(pod, &["status"]);
+    // The node does not grant a resize that does not fit, so it holds only what it granted.
+    // Only a decision about the current generation counts: a newer resize can fit.
+    let generation = &pod["metadata"]["generation"];
+    let is_infeasible = items(&status["conditions"]).iter().any(|condition| {
+        condition["type"] == "PodResizePending"
+            && condition["reason"] == "Infeasible"
+            && condition["observedGeneration"] == *generation
+    });
+    for (list, statuses) in [
+        ("containers", "containerStatuses"),
+        ("initContainers", "initContainerStatuses"),
+    ] {
+        for container in list_mut(&mut larger["spec"], list) {
+            let granted = items(&status[statuses])
+                .iter()
+                .find(|status| status["name"] == container["name"])
+                .and_then(|status| status["allocatedResources"].as_object());
+            if is_infeasible && let Some(granted) = granted {
+                container["resources"]["requests"] = Value::Object(granted.clone());
+                continue;
+            }
+            for (resource, amount) in granted.into_iter().flatten() {
+                let present = quantity(&container["resources"]["requests"][resource]);
+                if quantity(amount) > present {
+                    container["resources"]["requests"][resource] = amount.clone();
+                }
+            }
+        }
+    }
+    totals(&larger, "requests")
+}
+
 /// The `requests` or `limits` of a Pod: the sum of its containers, or the largest init container.
 pub(crate) fn totals(pod: &Value, kind: &str) -> HashMap<String, f64> {
     let amounts = |container: &Value| -> Vec<(String, f64)> {
@@ -1292,5 +1567,25 @@ mod tests {
         validate_volume(&wrong, "spec.volumes[0]", &mut causes);
         let fields: Vec<_> = causes.into_iter().map(|cause| cause.field).collect();
         assert_eq!(fields, ["spec.volumes[0].image.pullPolicy"]);
+    }
+
+    #[test]
+    fn nodes_hold_what_they_granted() {
+        let mut pod = json!({
+            "metadata": {"generation": 2},
+            "spec": {"containers": [{"name": "a", "resources": {"requests": {"cpu": "1"}}}]},
+            "status": {"containerStatuses": [{"name": "a", "allocatedResources": {"cpu": "2"}}]},
+        });
+        // A smaller resize is not applied yet: the larger amount counts.
+        assert_eq!(reserved(&pod).get("cpu"), Some(&2.0));
+        pod["spec"]["containers"][0]["resources"]["requests"]["cpu"] = "100".into();
+        assert_eq!(reserved(&pod).get("cpu"), Some(&100.0));
+        let infeasible =
+            json!({"type": "PodResizePending", "reason": "Infeasible", "observedGeneration": 2});
+        pod["status"]["conditions"] = json!([infeasible]);
+        assert_eq!(reserved(&pod).get("cpu"), Some(&2.0));
+        // A newer resize can fit.
+        pod["metadata"]["generation"] = 3.into();
+        assert_eq!(reserved(&pod).get("cpu"), Some(&100.0));
     }
 }

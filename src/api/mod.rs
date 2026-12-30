@@ -75,7 +75,7 @@ pub(crate) use custom::Types;
 pub(crate) use disruption::protects;
 pub use error::{ApiError, Cause};
 pub use page::{Listed, Page};
-pub(crate) use pod::totals;
+pub(crate) use pod::{reserved, totals};
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
     API_SERVICES, CERTIFICATE_SIGNING_REQUESTS, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES,
@@ -174,6 +174,8 @@ pub enum Part {
     Finalizers,
     /// The decision about a request for a certificate.
     Approval,
+    /// The resources of the containers of a Pod.
+    Resize,
 }
 
 /// A stored object and warnings for the client.
@@ -1485,9 +1487,11 @@ impl Registry {
             self.describe_policy(resource, part, &mut new);
             let mut causes = match part {
                 Part::Main | Part::Scale => self.allocate(resource, &mut new, Some(&old))?,
-                Part::Status | Part::Approval | Part::EphemeralContainers | Part::Finalizers => {
-                    Vec::new()
-                }
+                Part::Status
+                | Part::Approval
+                | Part::EphemeralContainers
+                | Part::Finalizers
+                | Part::Resize => Vec::new(),
             };
             validation::metadata(resource, &new, &mut causes);
             rules.validate(&new, Some(&old), &mut causes);
@@ -1501,6 +1505,7 @@ impl Registry {
                 Part::EphemeralContainers => {
                     pod::validate_ephemeral_update(&new, &old, &mut causes);
                 }
+                Part::Resize => pod::validate_resize(&new, &old, &mut causes),
             }
             if !causes.is_empty() {
                 return Err(ApiError::invalid(resource, name, causes));
@@ -1544,8 +1549,13 @@ impl Registry {
                 self.check_expansion(&new)?;
                 self.check_claim_limits(scope, &new)?;
             }
+            if part == Part::Resize {
+                self.check_resize_limits(scope, &new)?;
+            }
             // Other objects cannot need more later.
-            let can_grow = is_claim || resource.is(&SERVICES) && part == Part::Main;
+            let can_grow = is_claim
+                || resource.is(&SERVICES) && part == Part::Main
+                || resource.is(&PODS) && part == Part::Resize;
             let quotas = can_grow.then(|| self.lock_quotas(scope)).transpose()?;
             let quotas = quotas.flatten();
             if quotas.is_some() {
@@ -1712,6 +1722,16 @@ impl Registry {
         let name = name(pod).to_owned();
         runtime_class::apply(pod, class.as_ref())
             .map_err(|error| ApiError::forbidden(&PODS, &name, &error))
+    }
+
+    /// A resized Pod has to stay within the limit ranges of its namespace, as a new one.
+    fn check_resize_limits(&self, scope: &Scope, pod: &Value) -> Result<(), ApiError> {
+        let ranges = Scope {
+            resource: &LIMIT_RANGES,
+            namespace: scope.namespace.clone(),
+        };
+        let (ranges, _) = self.list(&ranges, &Filter::default())?;
+        limits::check(pod, &ranges).map_err(|error| ApiError::forbidden(&PODS, name(pod), &error))
     }
 
     /// Compare a claim with the LimitRanges of its namespace.
@@ -2058,6 +2078,15 @@ fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value 
     if part == Part::Finalizers {
         let mut new = old.clone();
         new["spec"]["finalizers"] = changed["spec"]["finalizers"].take();
+        return new;
+    }
+    if part == Part::Resize {
+        let mut new = pod::with_resize(old, &changed);
+        // Limits without requests mean the same requests, as on creation.
+        rules.set_defaults(&mut new);
+        if new["spec"] != old["spec"] {
+            increase_generation(&mut new);
+        }
         return new;
     }
     if part == Part::EphemeralContainers {

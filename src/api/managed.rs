@@ -162,6 +162,7 @@ pub(super) fn subresource(part: Part) -> &'static str {
         Part::Scale => "scale",
         Part::Finalizers => "finalize",
         Part::Approval => "approval",
+        Part::Resize => "resize",
     }
 }
 
@@ -202,6 +203,19 @@ impl<'a> Writer<'a> {
                     kept.restore(key, metadata.take(key));
                 }
                 result.restore("metadata", kept);
+                result
+            }
+            Part::Resize => {
+                let mut taken = fields.take("spec");
+                let mut spec = Fields::default();
+                for list in ["containers", "initContainers"] {
+                    let items = taken
+                        .take(list)
+                        .only_in_items(&["resources", "resizePolicy"]);
+                    spec.restore(list, items);
+                }
+                let mut result = Fields::default();
+                result.restore("spec", spec);
                 result
             }
             Part::EphemeralContainers => {

@@ -93,6 +93,22 @@ impl Fields {
             .unwrap_or_default()
     }
 
+    /// Keep only some fields of the items of a list.
+    pub(super) fn only_in_items(&self, names: &[&str]) -> Self {
+        let mut result = Self::default();
+        for (key, item) in &self.children {
+            let mut kept = Self::default();
+            for name in names {
+                let name = format!("f:{name}");
+                if let Some(child) = item.children.get(&name) {
+                    kept.put(&name, child.clone());
+                }
+            }
+            result.put(key, kept);
+        }
+        result
+    }
+
     /// Put something back that was taken out.
     pub(super) fn restore(&mut self, name: &str, fields: Self) {
         self.put(&format!("f:{name}"), fields);

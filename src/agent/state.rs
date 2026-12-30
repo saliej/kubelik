@@ -9,6 +9,7 @@ use time::{Duration, OffsetDateTime};
 use super::cri::v1::{ContainerState, ContainerStatus, PodSandbox, PodSandboxState};
 use super::cri::{Container, Observed};
 use super::probes::{Health, HealthMap};
+use super::resize;
 use crate::api::document::{at, items, now_timestamp, text};
 
 const FIRST_DELAY: i64 = 10;
@@ -249,6 +250,12 @@ pub(super) struct Facts<'a> {
     /// What containers wrote before they ended, by container ID.
     pub(super) messages: &'a HashMap<String, String>,
     pub(super) health: &'a HealthMap,
+    /// Why a resize waits for room on the node.
+    pub(super) pending: Option<&'a (&'static str, String)>,
+    /// Why the runtime could not change the resources of a container.
+    pub(super) resize_error: Option<&'a str>,
+    /// What the worker gave running containers, by container ID.
+    pub(super) applied: &'a HashMap<String, resize::Applied>,
 }
 
 /// Build the status of a Pod.
@@ -264,14 +271,18 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
                 let old = old
                     .clone()
                     .find(|status| status["name"] == container["name"]);
-                container_status(
+                let mut status = container_status(
                     pod,
                     container,
                     observed,
                     old,
                     facts,
                     key == "initContainerStatuses",
-                )
+                );
+                if key != "ephemeralContainerStatuses" {
+                    add_resources(pod, container, observed, old, facts, &mut status);
+                }
+                status
             })
             .collect()
     };
@@ -356,6 +367,7 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
     .map(|(kind, is_true, reason, message)| {
         condition(pod, kind, is_true.then_some(()).ok_or((reason, message)))
     })
+    .chain(resize_conditions(pod, observed, facts))
     .collect();
 
     // Otherwise, a patch keeps the addresses from before.
@@ -389,6 +401,79 @@ pub(super) fn status(pod: &Value, observed: &Observed, facts: &Facts) -> Value {
         status["podIPs"] = json!([replace, {"ip": facts.pod_address}]);
     }
     status
+}
+
+/// The resources of a container: what the node granted, and what it runs with.
+fn add_resources(
+    pod: &Value,
+    container: &Value,
+    observed: &Observed,
+    old: Option<&Value>,
+    facts: &Facts,
+    status: &mut Value,
+) {
+    let requests = at(container, &["resources", "requests"]);
+    if requests.as_object().is_some_and(|list| !list.is_empty()) {
+        status["allocatedResources"] = requests.clone();
+    }
+    let latest = observed.latest(container).map(|latest| &latest.status);
+    let is_behind = latest.is_some_and(|latest| {
+        is_running(latest)
+            && !resize::is_applied(pod, container, latest, facts.applied.get(&latest.id))
+    });
+    let before = old
+        .map(|old| &old["resources"])
+        .filter(|old| old.is_object());
+    status["resources"] = match before {
+        // Until the runtime applies a resize, the container has what it had.
+        Some(before) if is_behind => before.clone(),
+        _ => resize::shown(container),
+    };
+}
+
+/// Conditions about a resize that waits, or that the runtime has not applied yet. Absent ones
+/// are removed from the status.
+fn resize_conditions(pod: &Value, observed: &Observed, facts: &Facts) -> Vec<Value> {
+    let is_behind = resize::all_containers(pod).any(|container| {
+        observed.latest(container).is_some_and(|latest| {
+            is_running(&latest.status)
+                && !resize::is_applied(
+                    pod,
+                    container,
+                    &latest.status,
+                    facts.applied.get(&latest.status.id),
+                )
+        })
+    });
+    let in_progress = match facts.resize_error {
+        Some(message) => Some(("Error", message)),
+        None => is_behind.then_some(("", "")),
+    };
+    let pending = facts
+        .pending
+        .map(|(reason, message)| (*reason, message.as_str()));
+    [
+        ("PodResizePending", pending),
+        ("PodResizeInProgress", in_progress),
+    ]
+    .into_iter()
+    .map(|(kind, state)| match state {
+        None => json!({"type": kind, "$patch": "delete"}),
+        Some((reason, message)) => {
+            let mut condition = condition(pod, kind, Ok(()));
+            condition["reason"] = (!reason.is_empty()).then_some(reason).into();
+            condition["message"] = (!message.is_empty()).then_some(message).into();
+            // Like the transition, the time stays while nothing changes.
+            let previous = items(at(pod, &["status", "conditions"]))
+                .iter()
+                .find(|old| old["type"] == kind && old["reason"] == condition["reason"])
+                .map(|old| old["lastProbeTime"].clone())
+                .filter(Value::is_string);
+            condition["lastProbeTime"] = previous.unwrap_or_else(|| now_timestamp().into());
+            condition
+        }
+    })
+    .collect()
 }
 
 /// The names of containers, as they appear in messages.
@@ -563,6 +648,7 @@ fn format_time(nanoseconds: i64) -> Value {
 mod tests {
     use super::super::cri::v1::ContainerMetadata;
     use super::*;
+    use crate::agent::cri::v1::ContainerResources;
 
     const SECOND: i64 = 1_000_000_000;
 
@@ -642,8 +728,48 @@ mod tests {
             waiting: &waiting,
             messages: &HashMap::new(),
             health: &HashMap::new(),
+            pending: None,
+            resize_error: None,
+            applied: &HashMap::new(),
         };
         status(pod, observed, &facts)
+    }
+
+    #[test]
+    fn statuses_show_resizes_until_the_runtime_applies_them() {
+        let mut pod = pod("Always", &[], &["a"]);
+        pod["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "100m"}});
+        let mut running = container("a", 0, None);
+        let applied = super::super::spec::resources(&pod, &pod["spec"]["containers"][0]);
+        running.status.resources = Some(ContainerResources {
+            linux: Some(applied),
+            ..Default::default()
+        });
+        let status = describe(&pod, &observed(&[running.clone()]), &[]);
+        let main = &status["containerStatuses"][0];
+        assert_eq!(main["allocatedResources"], json!({"cpu": "100m"}));
+        assert_eq!(main["resources"], json!({"requests": {"cpu": "100m"}}));
+        let types = |status: &Value| -> Vec<Value> {
+            let conditions = status["conditions"].as_array().cloned().unwrap_or_default();
+            let resize = conditions.into_iter().filter(|condition| {
+                condition["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("PodResize"))
+            });
+            resize
+                .map(|condition| condition["$patch"].clone())
+                .collect()
+        };
+        assert_eq!(types(&status), [json!("delete"), json!("delete")]);
+
+        // Granted, but not applied yet.
+        pod["status"] = status;
+        pod["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "200m"}});
+        let status = describe(&pod, &observed(&[running]), &[]);
+        let main = &status["containerStatuses"][0];
+        assert_eq!(main["allocatedResources"], json!({"cpu": "200m"}));
+        assert_eq!(main["resources"], json!({"requests": {"cpu": "100m"}}));
+        assert_eq!(types(&status), [json!("delete"), Value::Null]);
     }
 
     #[test]
