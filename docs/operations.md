@@ -114,14 +114,17 @@ kubectl apply -f cluster.yaml       # in the other cluster
 ```
 
 The file has no status, uids, versions, or other fields that the server fills in. It leaves out what every
-cluster makes for itself: add-ons, default RBAC and namespaces, service account tokens, Endpoints, Events,
-ReplicaSets and Pods that belong to a Deployment, and the releases of [Helm charts](helm.md), which the
-HelmChart objects in the file install again. PersistentVolumes that a provisioner made are left out, and their
-claims get new ones. Data of volumes is not in the file.
+cluster makes for itself: add-ons, default RBAC and namespaces, Events, objects that a controller made (such
+as the ReplicaSets and Pods of a Deployment, or the Endpoints of a Service with a selector), and the releases
+of [Helm charts](helm.md), which the HelmChart objects in the file install again. PersistentVolumes that a
+provisioner made are left out, and their claims get new ones. Data of volumes is not in the file.
 
 Secrets are left out, and `kbk export` names them. `kbk export --secrets` includes them, in plain text, so keep
-that file safe. Custom resources come after their definitions, but the server can need a moment to accept
-them: if `kubectl apply` reports missing kinds, run it a second time.
+that file safe. Tokens of ServiceAccounts are not in it: the new cluster writes new ones.
+
+Webhooks and admission policies come last, after the workloads that serve them. Custom resources come after
+their definitions, but the server can need a moment to accept them: if `kubectl apply` reports missing kinds,
+run it a second time.
 
 ## Upgrades
 

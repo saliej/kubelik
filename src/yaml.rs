@@ -184,7 +184,7 @@ fn indent(lines: Vec<String>, first: &str, rest: &str) -> Vec<String> {
 fn literal(text: &str) -> Option<Vec<String>> {
     let printable = text
         .chars()
-        .all(|character| character == '\n' || character == '\t' || !character.is_control());
+        .all(|character| matches!(character, '\n' | '\t') || !is_special(character));
     if !text.contains('\n') || !printable || text.starts_with([' ', '\t', '\n']) {
         return None;
     }
@@ -214,10 +214,23 @@ fn scalar(text: &str) -> String {
     // YAML 1.1 also reads y and n as true and false.
     let is_word = matches!(text, "y" | "Y" | "n" | "N") || plain(text) != text;
     if is_simple && !is_word {
-        text.to_owned()
-    } else {
-        Value::from(text).to_string()
+        return text.to_owned();
     }
+    let mut quoted = String::new();
+    for character in Value::from(text).to_string().chars() {
+        if is_special(character) {
+            quoted.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            quoted.push(character);
+        }
+    }
+    quoted
+}
+
+/// Characters that some readers of YAML refuse, or take as the end of a line: control characters,
+/// the line and paragraph separators of Unicode, and the byte order mark.
+fn is_special(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}' | '\u{feff}')
 }
 
 #[cfg(test)]
@@ -334,7 +347,9 @@ spec:
                 "words": ["yes", "no", "on", "off", "y", "N", "null", "~", "true", "0644", "1e3",
                     "1_000", "1:20", ".inf", "-", "- a", "a: b", "#x", "x #y", "", " ", "@a",
                     "'q'", "\"d\"", "tab\there", "ü", "a/b.c-d_e", "*", "&", "!", "%", "<<",
-                    "=", "?", "|", ">", "{", "[", ",", "\u{7}", "\r\n"],
+                    "=", "?", "|", ">", "{", "[", ",", "\u{7}", "\r\n", "\u{85}", "\u{7f}",
+                    "\u{9f}", "\u{feff}x", "a\u{2028}b", "a\u{2029}b"],
+                "separator": "a\u{2028}b\nc\n",
                 "nested": [[1, 2], [], [{"a": {"b": [{"c": "d"}]}}], {}],
                 "script": "#!/bin/sh\necho hi\n\n  indented\nlast\n",
                 "noEnd": "one\ntwo",
@@ -358,5 +373,10 @@ spec:
         );
         assert!(text.contains("\n  - name: a\n    value: \"1\"\n"), "{text}");
         assert!(text.contains("\n  - \"yes\"\n"), "{text}");
+        // Other readers take these as line breaks, or refuse them.
+        let special = [
+            '\u{85}', '\u{7f}', '\u{9f}', '\u{feff}', '\u{2028}', '\u{2029}', '\u{7}',
+        ];
+        assert!(!text.contains(special), "{text}");
     }
 }

@@ -13,15 +13,13 @@ use crate::config::EffectiveConfig;
 const NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
 
 /// Types whose objects the cluster makes and removes by itself, or that describe this machine.
-const SKIPPED: [(&str, &str); 13] = [
+const SKIPPED: [(&str, &str); 11] = [
     ("", "events"),
-    ("", "endpoints"),
     ("", "nodes"),
     ("", "componentstatuses"),
     ("apps", "controllerrevisions"),
     ("events.k8s.io", "events"),
     ("coordination.k8s.io", "leases"),
-    ("discovery.k8s.io", "endpointslices"),
     ("certificates.k8s.io", "certificatesigningrequests"),
     ("storage.k8s.io", "csinodes"),
     ("storage.k8s.io", "volumeattachments"),
@@ -47,6 +45,56 @@ const JOB_LABELS: [&str; 4] = [
     "job-name",
     "batch.kubernetes.io/job-name",
 ];
+
+/// Types whose objects run containers. They come after what they use, such as ServiceAccounts.
+const WORKLOADS: [(&str, &str); 8] = [
+    ("", "pods"),
+    ("", "replicationcontrollers"),
+    ("apps", "deployments"),
+    ("apps", "statefulsets"),
+    ("apps", "daemonsets"),
+    ("apps", "replicasets"),
+    ("batch", "jobs"),
+    ("batch", "cronjobs"),
+];
+
+/// Types that check or change other objects. They come last, because they can refuse everything
+/// else until the servers behind them run.
+const ADMISSION: [(&str, &str); 7] = [
+    (
+        "admissionregistration.k8s.io",
+        "mutatingwebhookconfigurations",
+    ),
+    (
+        "admissionregistration.k8s.io",
+        "validatingwebhookconfigurations",
+    ),
+    (
+        "admissionregistration.k8s.io",
+        "validatingadmissionpolicies",
+    ),
+    (
+        "admissionregistration.k8s.io",
+        "validatingadmissionpolicybindings",
+    ),
+    ("admissionregistration.k8s.io", "mutatingadmissionpolicies"),
+    (
+        "admissionregistration.k8s.io",
+        "mutatingadmissionpolicybindings",
+    ),
+    ("apiregistration.k8s.io", "apiservices"),
+];
+
+/// The managers of EndpointSlices that the cluster writes.
+const SLICE_MANAGERS: [&str; 2] = [
+    "endpointslice-controller.k8s.io",
+    "endpointslicemirroring-controller.k8s.io",
+];
+
+/// Fields of a token Secret that the cluster fills in. A uid of the old cluster would make the new
+/// one delete the Secret.
+const TOKEN_DATA: [&str; 3] = ["token", "ca.crt", "namespace"];
+const TOKEN_ACCOUNT_UID: &str = "kubernetes.io/service-account.uid";
 
 /// What an export contains.
 pub struct Export {
@@ -151,6 +199,18 @@ fn select(objects: Vec<(String, String, Value)>, with_secrets: bool) -> Export {
             (target.to_owned(), name.to_owned())
         })
         .collect();
+    // The cluster writes the Endpoints of Services with a selector.
+    let selected: BTreeSet<(String, String)> = objects
+        .iter()
+        .filter(|(group, name, _)| group.is_empty() && name == "services")
+        .filter(|(_, _, service)| !service["spec"]["selector"].is_null())
+        .map(|(_, _, service)| {
+            let metadata = &service["metadata"];
+            let namespace = text(metadata, &["namespace"]).to_owned();
+            (namespace, text(metadata, &["name"]).to_owned())
+        })
+        .collect();
+    let context = Context { releases, selected };
     let custom: BTreeSet<String> = objects
         .iter()
         .filter(|(_, name, _)| name == "customresourcedefinitions")
@@ -160,7 +220,7 @@ fn select(objects: Vec<(String, String, Value)>, with_secrets: bool) -> Export {
     let mut secrets = Vec::new();
     let mut kept = Vec::new();
     for (group, name, mut object) in objects {
-        if !is_made_by_people(&group, &name, &object, &releases) {
+        if !is_made_by_people(&group, &name, &object, &context) {
             continue;
         }
         if group.is_empty() && name == "secrets" && !with_secrets {
@@ -170,10 +230,13 @@ fn select(objects: Vec<(String, String, Value)>, with_secrets: bool) -> Export {
             continue;
         }
         clean(&group, &name, &mut object, &provisioned);
-        let rank = match (group.as_str(), name.as_str()) {
+        let kind = (group.as_str(), name.as_str());
+        let rank = match kind {
             ("", "namespaces") => 0,
             (_, "customresourcedefinitions") => 1,
-            _ if custom.contains(&group) => 4,
+            _ if ADMISSION.contains(&kind) => 6,
+            _ if custom.contains(&group) => 5,
+            _ if WORKLOADS.contains(&kind) => 4,
             _ if object["metadata"]["namespace"].is_null() => 2,
             _ => 3,
         };
@@ -200,13 +263,16 @@ fn is_provisioned(volume: &Value) -> bool {
     !annotations["pv.kubernetes.io/provisioned-by"].is_null()
 }
 
+/// What the choice of objects depends on, beyond the object itself.
+struct Context {
+    /// Helm releases that HelmCharts install, as namespace and name.
+    releases: BTreeSet<(String, String)>,
+    /// Services with a selector, as namespace and name.
+    selected: BTreeSet<(String, String)>,
+}
+
 /// Whether people made the object, rather than a controller, an add-on, or the cluster itself.
-fn is_made_by_people(
-    group: &str,
-    resource: &str,
-    object: &Value,
-    releases: &BTreeSet<(String, String)>,
-) -> bool {
+fn is_made_by_people(group: &str, resource: &str, object: &Value, context: &Context) -> bool {
     let metadata = &object["metadata"];
     let name = text(metadata, &["name"]);
     let namespace = text(metadata, &["namespace"]);
@@ -216,25 +282,48 @@ fn is_made_by_people(
         text(annotations, &["meta.helm.sh/release-namespace"]).to_owned(),
         text(annotations, &["meta.helm.sh/release-name"]).to_owned(),
     );
-    let is_system = !items(&metadata["ownerReferences"]).is_empty()
+    // A controller makes again what it controls. Other owners only remove what they own.
+    let is_controlled = items(&metadata["ownerReferences"])
+        .iter()
+        .any(|owner| owner["controller"] == true);
+    // Helm keeps the history of a release in Secrets, which a new installation starts again.
+    let is_release_history = text(object, &["type"]) == "helm.sh/release.v1"
+        && labels["owner"] == "helm"
+        && context
+            .releases
+            .contains(&(namespace.to_owned(), text(labels, &["name"]).to_owned()));
+    let is_system = is_controlled
         || !labels["kubelik.dev/addon"].is_null()
         || labels["kubernetes.io/bootstrapping"] == "rbac-defaults"
         || annotations["apf.kubernetes.io/autoupdate-spec"] == "true"
-        || releases.contains(&release);
+        || context.releases.contains(&release)
+        || is_release_history;
     if is_system {
         return false;
     }
     match (group, resource) {
         ("", "namespaces") => !NAMESPACES.contains(&name),
-        ("", "serviceaccounts") => name != "default",
+        // Every namespace has one, but people can add pull secrets to it.
+        ("", "serviceaccounts") => {
+            name != "default"
+                || !object["imagePullSecrets"].is_null()
+                || !object["automountServiceAccountToken"].is_null()
+        }
         ("", "configmaps") => {
             name != "kube-root-ca.crt" && !name.starts_with("extension-apiserver-authentication")
         }
         ("", "services") => !(namespace == "default" && name == "kubernetes"),
-        ("", "secrets") => !matches!(
-            text(object, &["type"]),
-            "kubernetes.io/service-account-token" | "bootstrap.kubernetes.io/token"
-        ),
+        ("", "endpoints") => {
+            let service = (namespace.to_owned(), name.to_owned());
+            let is_api = namespace == "default" && name == "kubernetes";
+            !is_api && !context.selected.contains(&service)
+        }
+        ("discovery.k8s.io", "endpointslices") => {
+            let manager = text(labels, &["endpointslice.kubernetes.io/managed-by"]);
+            let is_api = namespace == "default" && name == "kubernetes";
+            !is_api && !SLICE_MANAGERS.contains(&manager)
+        }
+        ("", "secrets") => text(object, &["type"]) != "bootstrap.kubernetes.io/token",
         ("", "persistentvolumes") => !is_provisioned(object),
         ("rbac.authorization.k8s.io", _) => !name.starts_with("system:"),
         ("scheduling.k8s.io", "priorityclasses") => !name.starts_with("system-"),
@@ -267,7 +356,23 @@ fn clean(group: &str, resource: &str, object: &mut Value, provisioned: &BTreeSet
                 .any(|added| key == added || added.ends_with('/') && key.starts_with(added))
         });
     }
+    // The new cluster writes another token into the Secret.
+    if resource == "secrets"
+        && map
+            .get("type")
+            .is_some_and(|kind| kind == "kubernetes.io/service-account-token")
+    {
+        if let Some(Value::Object(annotations)) = metadata.get_mut("annotations") {
+            annotations.remove(TOKEN_ACCOUNT_UID);
+        }
+        if let Some(data) = map.get_mut("data") {
+            remove(data, &TOKEN_DATA);
+        }
+    }
     metadata.retain(|_, value| !matches!(value, Value::Object(map) if map.is_empty()));
+    map.retain(|key, value| {
+        key != "data" || !matches!(value, Value::Object(data) if data.is_empty())
+    });
 
     let spec = map.get_mut("spec");
     match (group, resource, spec) {
@@ -397,7 +502,7 @@ mod tests {
                 "apps",
                 "replicasets",
                 json!({"kind": "ReplicaSet", "metadata": {"name": "web-1", "namespace": "shop",
-                    "ownerReferences": [{"kind": "Deployment", "name": "web"}]}}),
+                    "ownerReferences": [{"kind": "Deployment", "name": "web", "controller": true}]}}),
             ),
             object(
                 "",
@@ -415,7 +520,7 @@ mod tests {
                 "services",
                 json!({"kind": "Service", "metadata": {"name": "web", "namespace": "shop"},
                     "spec": {"clusterIP": "10.43.0.7", "clusterIPs": ["10.43.0.7"],
-                        "ports": [{"port": 80}]}}),
+                        "selector": {"app": "web"}, "ports": [{"port": 80}]}}),
             ),
             object(
                 "",
@@ -556,6 +661,81 @@ mod tests {
                         "containers": [{"name": "c", "volumeMounts": [
                             {"name": "kube-api-access-x1"}, {"name": "data"}]}]}}),
             ),
+            object(
+                "",
+                "services",
+                json!({"kind": "Service", "metadata": {"name": "external", "namespace": "shop"},
+                    "spec": {"ports": [{"port": 5432}]}}),
+            ),
+            object(
+                "",
+                "endpoints",
+                json!({"kind": "Endpoints", "metadata": {"name": "external", "namespace": "shop"},
+                    "subsets": [{"addresses": [{"ip": "192.0.2.4"}]}]}),
+            ),
+            object(
+                "",
+                "endpoints",
+                json!({"kind": "Endpoints", "metadata": {"name": "web", "namespace": "shop"}}),
+            ),
+            object(
+                "",
+                "endpoints",
+                json!({"kind": "Endpoints", "metadata": {"name": "kubernetes",
+                    "namespace": "default"}}),
+            ),
+            object(
+                "discovery.k8s.io",
+                "endpointslices",
+                json!({"kind": "EndpointSlice", "metadata": {"name": "web-x", "namespace": "shop",
+                    "labels": {"endpointslice.kubernetes.io/managed-by":
+                        "endpointslice-controller.k8s.io"}}}),
+            ),
+            object(
+                "discovery.k8s.io",
+                "endpointslices",
+                json!({"kind": "EndpointSlice", "metadata": {"name": "external-1",
+                    "namespace": "shop"}}),
+            ),
+            object(
+                "",
+                "configmaps",
+                json!({"kind": "ConfigMap", "metadata": {"name": "notes", "namespace": "shop",
+                    "ownerReferences": [{"kind": "Deployment", "name": "web"}]}}),
+            ),
+            object(
+                "",
+                "serviceaccounts",
+                json!({"kind": "ServiceAccount", "metadata": {"name": "builder",
+                    "namespace": "shop"}}),
+            ),
+            object(
+                "",
+                "serviceaccounts",
+                json!({"kind": "ServiceAccount", "metadata": {"name": "default",
+                    "namespace": "store"}, "imagePullSecrets": [{"name": "registry"}]}),
+            ),
+            object(
+                "",
+                "secrets",
+                json!({"kind": "Secret", "metadata": {"name": "ci", "namespace": "shop",
+                    "annotations": {"kubernetes.io/service-account.name": "builder",
+                        "kubernetes.io/service-account.uid": "7"}},
+                    "type": "kubernetes.io/service-account-token",
+                    "data": {"token": "eA==", "ca.crt": "eA==", "namespace": "eA=="}}),
+            ),
+            object(
+                "",
+                "secrets",
+                json!({"kind": "Secret", "metadata": {"name": "sh.helm.release.v1.blog.v1",
+                    "namespace": "shop", "labels": {"owner": "helm", "name": "blog"}},
+                    "type": "helm.sh/release.v1"}),
+            ),
+            object(
+                "admissionregistration.k8s.io",
+                "validatingwebhookconfigurations",
+                json!({"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "check"}}),
+            ),
         ]
     }
 
@@ -569,27 +749,50 @@ mod tests {
                 "CustomResourceDefinition crontabs.example.com",
                 "PersistentVolume music",
                 "ClusterRole reader",
+                "ConfigMap shop/notes",
                 "ConfigMap shop/settings",
+                "Endpoints shop/external",
                 "PersistentVolumeClaim shop/data",
                 "PersistentVolumeClaim shop/music",
-                "Pod shop/debug",
+                "ServiceAccount shop/builder",
+                "ServiceAccount store/default",
                 "Service shop/db",
+                "Service shop/external",
                 "Service shop/web",
+                "EndpointSlice shop/external-1",
+                "HelmChart default/blog",
+                "Pod shop/debug",
                 "Deployment shop/web",
                 "Job shop/once",
-                "HelmChart default/blog",
                 "CronTab shop/nightly",
+                "ValidatingWebhookConfiguration check",
             ]
         );
-        assert_eq!(export.secrets, ["shop/password"]);
+        assert_eq!(export.secrets, ["shop/ci", "shop/password", "shop/token"]);
     }
 
     #[test]
     fn secrets_are_exported_only_if_wanted() {
         let export = select(sample(), true);
         assert!(names(&export).contains(&"Secret shop/password".to_owned()));
-        assert!(!names(&export).contains(&"Secret shop/token".to_owned()));
+        assert!(
+            !names(&export)
+                .iter()
+                .any(|name| name.contains("sh.helm.release"))
+        );
         assert!(export.secrets.is_empty());
+        let token = export
+            .objects
+            .iter()
+            .find(|object| object["metadata"]["name"] == "ci");
+        assert_eq!(
+            token,
+            Some(
+                &json!({"kind": "Secret", "metadata": {"name": "ci", "namespace": "shop",
+                "annotations": {"kubernetes.io/service-account.name": "builder"}},
+                "type": "kubernetes.io/service-account-token"})
+            )
+        );
     }
 
     #[test]
@@ -615,7 +818,7 @@ mod tests {
         );
         assert_eq!(
             find("Service", "web")["spec"],
-            json!({"ports": [{"port": 80}]})
+            json!({"selector": {"app": "web"}, "ports": [{"port": 80}]})
         );
         assert_eq!(find("Service", "db")["spec"]["clusterIP"], "None");
         assert_eq!(
