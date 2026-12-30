@@ -1,11 +1,14 @@
 //! The container runtime that is included in the binary.
 
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use flate2::read::GzDecoder;
+use rustix::fs::{MemfdFlags, memfd_create};
 use tar::Archive;
 
 use crate::files;
@@ -57,6 +60,37 @@ impl Payload<'_> {
             }
         }
         Ok(directory)
+    }
+}
+
+impl Payload<'_> {
+    /// Run a program without unpacking the archive, and return its output.
+    pub(super) fn run(&self, name: &str, arguments: &[&str]) -> io::Result<String> {
+        let mut archive = Archive::new(GzDecoder::new(self.archive));
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if entry.path()?.file_name().is_none_or(|file| file != name) {
+                continue;
+            }
+            // Exists only in memory.
+            let file = memfd_create(name, MemfdFlags::CLOEXEC)?;
+            io::copy(&mut entry, &mut File::from(file.try_clone()?))?;
+            // A program does not start while it can be written.
+            let path = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+            let program = File::open(path)?;
+            drop(file);
+            let path = format!("/proc/{}/fd/{}", std::process::id(), program.as_raw_fd());
+            let output = Command::new(path)
+                .args(arguments)
+                .stdin(Stdio::null())
+                .output()?;
+            if !output.status.success() {
+                let message = String::from_utf8_lossy(&output.stderr);
+                return Err(io::Error::other(format!("{name}: {}", message.trim())));
+            }
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        Err(io::ErrorKind::NotFound.into())
     }
 }
 
@@ -175,5 +209,8 @@ mod tests {
         ] {
             assert!(directory.join("bin").join(program).is_file(), "{program}");
         }
+        let version = payload.run("nft", &["--version"]).expect("run");
+        assert!(version.starts_with("nftables v"), "{version}");
+        assert!(payload.run("missing", &[]).is_err());
     }
 }

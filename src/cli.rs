@@ -21,6 +21,7 @@ use crate::config::{
     ResolvedConfig, Source, process_environment, resolve_config, unknown_environment_keys,
 };
 use crate::server::{self, ServerError};
+use crate::{debug, doctor};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,6 +51,22 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Look for problems of the machine and the server, and explain how to solve them
+    ///
+    /// Works without a running server. The exit code is 0 unless something fails.
+    Doctor {
+        /// Print the results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Collect logs, objects, and facts about the machine in a file, to find a problem
+    ///
+    /// Secrets, ConfigMaps, keys, and variables of containers are not included.
+    Debug {
+        /// The new file or an existing directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Save the state of the cluster in a file
     ///
     /// The file contains all API objects, including Secrets, and the keys of the cluster. Keep it
@@ -76,6 +93,11 @@ enum Command {
         /// Also delete the files of persistent volumes, which otherwise stay
         #[arg(long)]
         delete_volumes: bool,
+        /// Delete nothing, and only look for what an earlier reset did not remove
+        ///
+        /// The exit code is 0 only if nothing is found.
+        #[arg(long, conflicts_with_all = ["yes", "delete_volumes"])]
+        verify: bool,
     },
     #[command(subcommand, hide = true)]
     Internal(Internal),
@@ -267,6 +289,27 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Command::Doctor { json } => {
+            let checks = doctor::examine(&resolve(cli.overrides)?.effective);
+            if json {
+                write_json(&checks)?;
+            } else {
+                write_stdout(doctor::describe(&checks).as_bytes())?;
+            }
+            if doctor::has_failed(&checks) {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Command::Debug { path } => {
+            let config = resolve(cli.overrides)?.effective;
+            let path = debug::collect(&config, &path, OffsetDateTime::now_utc())?;
+            let text = format!(
+                "wrote {}; it contains names, addresses, and logs, so look at it before you share \
+                 it\n",
+                path.display()
+            );
+            write_stdout(text.as_bytes())?;
+        }
         Command::Backup { path } => {
             let config = resolve(cli.overrides)?.effective;
             let now = OffsetDateTime::now_utc();
@@ -308,8 +351,20 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Reset {
             yes,
             delete_volumes,
+            verify,
         } => {
             let config = resolve(cli.overrides)?.effective;
+            if verify {
+                let found = server::residue(&config)?;
+                if found.is_empty() {
+                    write_stdout(b"nothing of Konex is left\n")?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                for item in found {
+                    write_stdout(format!("still exists: {item}\n").as_bytes())?;
+                }
+                return Ok(ExitCode::FAILURE);
+            }
             if !yes {
                 return Err(CliError::NotConfirmed(config.data_dir));
             }

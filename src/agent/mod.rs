@@ -15,6 +15,7 @@ mod pressure;
 mod probes;
 mod proxy;
 mod reset;
+mod residue;
 mod spec;
 mod state;
 mod storage;
@@ -57,8 +58,10 @@ use namespace::Namespace;
 pub(crate) use node::STARTING;
 use payload::Payload;
 use pressure::Eviction;
+pub(crate) use pressure::disk_limits;
 use proxy::Proxy;
 pub use reset::reset;
+pub use residue::residue;
 use worker::{Identity, Worker};
 
 /// Contains the volumes, in the data directory.

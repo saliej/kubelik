@@ -207,6 +207,38 @@ pub(crate) fn files(directory: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// When certificates end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Expiry {
+    pub(crate) authority: OffsetDateTime,
+    /// The first of the others.
+    pub(crate) issued: OffsetDateTime,
+}
+
+/// Read when the certificates in a directory end, without changing anything. `None` if there are
+/// none.
+pub(crate) fn expiry(directory: &Path) -> Result<Option<Expiry>, PkiError> {
+    let end = |name: &str| -> Result<Option<OffsetDateTime>, PkiError> {
+        let (path, _) = paths(directory, name);
+        let Some(certificate) = read(&path)? else {
+            return Ok(None);
+        };
+        let end = with_certificate(&certificate, |parsed| {
+            parsed.validity().not_after.to_datetime()
+        });
+        let unreadable = || invalid_ca(&path, "cannot read certificate".to_owned());
+        end.ok_or_else(unreadable).map(Some)
+    };
+    let Some(authority) = end("ca")? else {
+        return Ok(None);
+    };
+    let mut issued = authority;
+    for name in ["apiserver", "admin", "node"] {
+        issued = issued.min(end(name)?.unwrap_or(issued));
+    }
+    Ok(Some(Expiry { authority, issued }))
+}
+
 /// Check that a directory has a usable certificate authority. Everything else can be replaced.
 pub(crate) fn check(directory: &Path, now: OffsetDateTime) -> Result<(), PkiError> {
     let (certificate_path, _) = paths(directory, "ca");

@@ -1150,6 +1150,180 @@ same_containers() {
         admin wait --for=condition=Ready pod --all --timeout 5s
 }
 
+# server_returns: wait until the restarted server and its node are ready.
+server_returns() {
+    wait_until_ready 0 | grep ' s' && status_is_ok env KNX_MODE=rootful
+}
+
+# backup_restores: change something after a backup, and return to the backup.
+backup_restores() {
+    local result=1
+    admin create configmap before && knx backup --mode rootful /root/backup.tar &&
+        [ "$(stat -c %a /root/backup.tar)" = 600 ] &&
+        admin create configmap after && ! knx restore --mode rootful /root/backup.tar &&
+        systemctl stop konex.service && knx restore --mode rootful /root/backup.tar &&
+        systemctl start konex.service && server_returns &&
+        admin get configmap before && ! admin get configmap after && result=0
+    rm -f /root/backup.tar
+    return "$result"
+}
+
+# changes_survive: kill the server while it stores many objects. Each one that kubectl reported must
+# still exist.
+changes_survive() {
+    local round number names=()
+    for round in 1 2 3; do
+        (
+            for number in $(seq 1000); do
+                admin create configmap "crash-$round-$number" >/dev/null 2>&1 || exit
+                echo "crash-$round-$number"
+            done
+        ) >/tmp/created &
+        sleep 2
+        systemctl kill --kill-whom main --signal KILL konex.service
+        wait $!
+        mapfile -t -O "${#names[@]}" names </tmp/created
+        # The unit restarts it after five seconds.
+        for _ in $(seq 100); do
+            admin get --raw /readyz >/dev/null 2>&1 && break
+            sleep 0.2
+        done
+    done
+    echo "${#names[@]} objects"
+    [ "${#names[@]}" -gt 10 ] || return 1
+    admin get configmaps -o name >/tmp/found
+    for number in "${names[@]}"; do
+        grep -qx "configmap/$number" /tmp/found || { echo "$number is lost"; return 1; }
+    done
+    admin delete configmap "${names[@]}" --timeout 60s >/dev/null
+    systemctl reset-failed konex.service
+    server_returns
+}
+
+# damage_is_repaired: overwrite the database, and return to the state of a snapshot.
+damage_is_repaired() {
+    local count=0 database=/var/lib/konex/konex.db
+    admin create configmap marker || return 1
+    # Until the next snapshot that contains the marker.
+    touch /tmp/marker
+    for _ in $(seq 140); do
+        count=$(find /var/lib/konex/snapshots -name '2*.db' -newer /tmp/marker | wc -l)
+        [ "$count" -gt 0 ] && break
+        sleep 1
+    done
+    ls -l /var/lib/konex/snapshots
+    [ "$count" -gt 0 ] || return 1
+    systemctl stop konex.service
+    dd if=/dev/urandom of="$database" bs=4096 seek=1 conv=notrunc \
+        count=$(($(stat -c %s "$database") / 4096 - 1)) 2>/dev/null
+    systemctl start konex.service && server_returns | grep 'continued with the snapshot' &&
+        admin get configmap marker && ls "$database".replaced-*
+}
+
+# certificates_are_renewed: let the time jump to shortly before the certificates end, and back.
+certificates_are_renewed() {
+    local before now result=1
+    before=$(md5sum <"$data_dir/pki/apiserver.crt")
+    date --set '+340 days'
+    for _ in $(seq 60); do
+        now=$(md5sum <"$data_dir/pki/apiserver.crt")
+        [ "$now" != "$before" ] && break
+        sleep 0.5
+    done
+    sleep 1
+    [ "$now" != "$before" ] && admin get nodes && pod_answers && result=0
+    date --set '-340 days'
+    # The new ones are not valid yet at this time.
+    before=$now
+    for _ in $(seq 60); do
+        now=$(md5sum <"$data_dir/pki/apiserver.crt")
+        [ "$now" != "$before" ] && break
+        sleep 0.5
+    done
+    sleep 1
+    [ "$now" != "$before" ] && admin get nodes && return "$result"
+}
+
+# writer NAME SIZE LIMIT: run a pod that writes megabytes to a volume with a limit.
+writer() {
+    admin apply -f - <<MANIFEST
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: main
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: [sh, -c, "dd if=/dev/zero of=/data/big bs=1M count=$2; sleep 1000"]
+      volumeMounts: [{name: data, mountPath: /data}]
+  volumes:
+    - name: data
+      emptyDir: {sizeLimit: $3}
+MANIFEST
+}
+
+# is_evicted NAME: wait until the node ended a pod, and removed its files.
+is_evicted() {
+    admin wait --for=jsonpath='{.status.reason}'=Evicted "pod/$1" --timeout 100s || return 1
+    admin get pod "$1" -o jsonpath='{.status.message}{"\n"}'
+    for _ in $(seq 50); do
+        [ -e "$data_dir/agent/pods/$(admin get pod "$1" -o jsonpath='{.metadata.uid}')" ] || break
+        sleep 0.2
+    done
+    ! find "$data_dir/agent/pods" -name big | grep . && admin delete pod "$1" --timeout 30s
+}
+
+large_pods_end() { writer large 20 10Mi && is_evicted large; }
+
+# full_disk_is_cleaned: fill the disk with a pod and other files.
+full_disk_is_cleaned() {
+    local free images result=1
+    images=("$data_dir"/runtime/*/bin/ctr --address /run/konex/containerd.sock --namespace k8s.io images ls)
+    "${images[@]}" -q | grep private || return 1
+    writer greedy 200 1Gi && admin wait --for=condition=Ready pod/greedy --timeout 30s || return 1
+    sleep 5
+    free=$(df --output=avail --block-size=1M "$data_dir" | tail -n 1)
+    df -m "$data_dir"
+    # Less than five percent remain.
+    fallocate --length "$((free - 60))M" /var/filler
+    if is_evicted greedy; then
+        # Nothing else can start until there is space again.
+        admin get node -o jsonpath='{.items[0].spec.taints}' | grep disk-pressure &&
+            ! "${images[@]}" -q | grep private && result=0
+    fi
+    df -m "$data_dir"
+    rm /var/filler
+    for _ in $(seq 100); do
+        grep -q pressure <<<"$(admin get node -o jsonpath='{.items[0].spec.taints}')" ||
+            return "$result"
+        sleep 1
+    done
+    return 1
+}
+
+# bundle_is_safe: look for a password and a key in a bundle.
+bundle_is_safe() {
+    local directory
+    directory=$(mktemp -d)
+    admin create secret generic password --from-literal a=hunter2 &&
+        knx debug --mode rootful "$directory" && tar -xzf "$directory"/*.tar.gz -C "$directory" &&
+        rm "$directory"/*.tar.gz && find "$directory" -type f -size +1k >/tmp/files &&
+        grep objects/pods.json /tmp/files && grep logs/konex.log /tmp/files &&
+        ! grep -rlE "hunter2|$(printf hunter2 | base64)|PRIVATE KEY" "$directory" &&
+        rm -r "$directory" && admin delete secret password
+}
+
+leftovers_are_found() {
+    local found
+    found=$(/tmp/knx/uninstall.sh --verify) && return 1
+    printf '%s\n' "$found"
+    for item in 'a mount at' 'the process' 'network address' 'firewall table' konex.service; do
+        grep -q "$item" <<<"$found" || return 1
+    done
+}
+
 pods_are_deleted() {
     admin delete deployment/two pod/web --timeout 60s &&
         admin wait --for=delete pod --all --timeout 60s
@@ -1329,12 +1503,26 @@ check "system unit rejects an invalid configuration" \
 systemctl stop konex.service
 
 echo "# uninstall as root"
-echo '{}' >/etc/konex/config.json
+echo '{"datastore": {"snapshotIntervalMinutes": 1}}' >/etc/konex/config.json
 # The checks started the unit more often than its limit allows.
 systemctl reset-failed konex.service
 systemctl start konex.service || journalctl -u konex.service -o cat -n 20
 check "pods run again" pods_run
 check "a volume is in use" eval "keeper_runs && keep_file"
+running=$(containers)
+check "a backup brings back the state" backup_restores
+check "acknowledged changes survive the end of the server" changes_survive
+check "containers continue after a crash" same_containers "$running"
+check "a damaged datastore returns to a snapshot" damage_is_repaired
+check "containers continue after damage" same_containers "$running"
+check "certificates are renewed while everything runs" certificates_are_renewed
+check "containers continue with new certificates" same_containers "$running"
+check "a pod that uses too much disk space ends" large_pods_end
+check "a full disk ends the pod that filled it" full_disk_is_cleaned
+check "the other containers continue" same_containers "$running"
+check "the doctor finds no failure" knx doctor --mode rootful --config /etc/konex/config.json
+check "a bundle for debugging contains no secrets" bundle_is_safe
+check "leftovers are found before uninstalling" leftovers_are_found
 check "uninstalling needs a confirmation" bash -c '! /tmp/knx/uninstall.sh'
 check "reset refuses while the server runs" bash -c '! knx reset --yes --mode rootful'
 # The host has no program of its own to inspect its firewall.
@@ -1343,6 +1531,7 @@ cp /var/lib/konex/runtime/*/bin/nft "$nft"
 check "uninstallation as root" /tmp/knx/uninstall.sh --yes
 check "volumes stay after uninstalling" \
     grep -r kept /var/lib/konex/storage --include file
+check "no leftovers are found after uninstalling" /tmp/knx/uninstall.sh --verify
 rm -r /var/lib/konex/images /var/lib/konex/storage && rmdir /var/lib/konex
 check "nothing remains after uninstalling" host_is_clean
 
@@ -1424,6 +1613,7 @@ rm -r /home/tester/out
 check "a rootless volume is in use" eval "keeper_runs && keep_file"
 check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes --delete-volumes
 check "volumes are gone if this is wanted" test ! -e "$data_dir/storage"
+check "no leftovers are found in rootless mode" as_tester /tmp/knx/uninstall.sh --verify
 as_tester rm -r "$data_dir"
 as_tester rmdir /home/tester/.local/share /home/tester/.local/bin /home/tester/.local
 check "nothing remains after uninstalling as a user" host_is_clean

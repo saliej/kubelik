@@ -109,7 +109,10 @@ fn is_sub_path(point: &Path, directory: &Path) -> bool {
 
 /// Find the mount points at or below a directory, and what is mounted there, in the format of
 /// `mountinfo`.
-fn mounts_below<'a>(mounts: &'a str, directory: &Path) -> impl Iterator<Item = (PathBuf, &'a str)> {
+pub(crate) fn mounts_below<'a>(
+    mounts: &'a str,
+    directory: &Path,
+) -> impl Iterator<Item = (PathBuf, &'a str)> {
     let mounts = mounts.lines().filter_map(|line| {
         let (mount, file_system) = line.split_once(" - ")?;
         // The kernel replaces these characters, because they separate fields and lines.

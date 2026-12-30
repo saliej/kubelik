@@ -108,6 +108,8 @@ pub enum ServerError {
     Api(ApiError),
     #[error("{0} does not contain the state of Konex")]
     NoData(PathBuf),
+    #[error("this build has no container runtime, or XDG_RUNTIME_DIR is not set")]
+    NoRuntime,
     #[error("cannot reset: {0}")]
     Reset(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot set up TLS: {0}")]
@@ -323,6 +325,14 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
         fs::remove_dir(data_dir).map_err(io_error(data_dir))?;
     }
     Ok(others)
+}
+
+/// Look for what a reset should have removed.
+pub fn residue(config: &EffectiveConfig) -> Result<Vec<String>, ServerError> {
+    check_user(config.mode)?;
+    let settings = agent_settings(config, String::new(), Arc::default(), Arc::default());
+    let settings = settings.ok_or_else(|| ServerError::NoRuntime)?;
+    Ok(agent::residue(&settings))
 }
 
 /// Decide whether this server can run Pods.

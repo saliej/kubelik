@@ -32,7 +32,7 @@ use crate::server::STATUS_PATH;
 use crate::yaml;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_ANSWER: usize = 4 * 1024 * 1024;
+const MAX_ANSWER: usize = 64 * 1024 * 1024;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -67,6 +67,26 @@ struct Access {
 
 /// Ask the server with this configuration for its status.
 pub fn status(config: &EffectiveConfig) -> Result<Value, ClientError> {
+    get(config, STATUS_PATH)
+}
+
+/// Get a document from the server.
+pub fn get(config: &EffectiveConfig, path: &str) -> Result<Value, ClientError> {
+    let (server, body) = ask(config, path)?;
+    serde_json::from_slice(&body).map_err(|error| ClientError::Request {
+        server,
+        source: error.into(),
+    })
+}
+
+/// Get a text from the server.
+pub fn get_text(config: &EffectiveConfig, path: &str) -> Result<String, ClientError> {
+    let (_, body) = ask(config, path)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Send a request as the administrator. Returns the address of the server and its answer.
+fn ask(config: &EffectiveConfig, target: &str) -> Result<(String, Bytes), ClientError> {
     let path = config.data_dir.join("admin.kubeconfig");
     let access = match read_access(&path) {
         Ok(access) => access,
@@ -88,19 +108,21 @@ pub fn status(config: &EffectiveConfig) -> Result<Value, ClientError> {
         .map_err(Failure::from)
         .and_then(|runtime| {
             runtime.block_on(async {
-                timeout(TIMEOUT, request(access))
+                timeout(TIMEOUT, request(access, target))
                     .await
                     .map_err(|_| "it takes too long")?
             })
         });
-    result.map_err(|source| {
+    let answered = server.clone();
+    let body = result.map_err(|source| {
         let error = source.downcast_ref::<io::Error>();
         if error.is_some_and(|error| error.kind() == io::ErrorKind::ConnectionRefused) {
             ClientError::NotRunning(server)
         } else {
             ClientError::Request { server, source }
         }
-    })
+    })?;
+    Ok((answered, body))
 }
 
 fn read_access(path: &Path) -> Result<Access, Failure> {
@@ -131,7 +153,7 @@ fn read_access(path: &Path) -> Result<Access, Failure> {
     })
 }
 
-async fn request(access: Access) -> Result<Value, Failure> {
+async fn request(access: Access, path: &str) -> Result<Bytes, Failure> {
     let address = access.server.trim_start_matches("https://");
     let stream = TcpStream::connect(address).await?;
     let host = stream.peer_addr()?.ip();
@@ -141,14 +163,15 @@ async fn request(access: Access) -> Result<Value, Failure> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     // It ends with the runtime.
     tokio::spawn(connection);
-    let request = Request::get(STATUS_PATH)
+    let request = Request::get(path)
         .header(HOST, address)
         .body(Empty::<Bytes>::new())?;
     let response = sender.send_request(request).await?;
     let status = response.status();
     let body = Limited::new(response.into_body(), MAX_ANSWER);
-    let body: Value = serde_json::from_slice(&body.collect().await?.to_bytes())?;
+    let body = body.collect().await?.to_bytes();
     if !status.is_success() {
+        let body: Value = serde_json::from_slice(&body)?;
         return Err(text(&body, &["message"]).to_owned().into());
     }
     Ok(body)

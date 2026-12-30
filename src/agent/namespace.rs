@@ -671,7 +671,7 @@ fn succeed(command: &mut Command) -> io::Result<String> {
 }
 
 /// Explain what the administrator has to install or configure.
-fn check_requirements() -> Result<(), Error> {
+pub(crate) fn check_requirements() -> Result<(), Error> {
     for program in ["newuidmap", "newgidmap"] {
         if !is_installed(program) {
             let message = "is not installed; it is part of the package uidmap or shadow";

@@ -85,6 +85,12 @@ impl Limits {
     }
 }
 
+/// The free space at which Pods have to end, and at which images are removed.
+pub(crate) fn disk_limits(total: u64) -> (u64, u64) {
+    let limits = Limits::new(total);
+    (limits.evict, limits.collect)
+}
+
 impl Space {
     fn read(path: &Path) -> io::Result<Self> {
         let stat = statvfs(path)?;

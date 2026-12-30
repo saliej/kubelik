@@ -13,6 +13,8 @@ mod client;
 pub mod config;
 pub mod controllers;
 pub mod datastore;
+mod debug;
+mod doctor;
 mod files;
 pub mod kubeconfig;
 pub mod pki;
