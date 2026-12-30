@@ -191,6 +191,8 @@ fn expressions_have_results() {
         "type(self.any) == string ? self.any.replace('%', '') == '20' : self.any < 5",
         "any.spec.replicas + 1 == 3 && any.spec.items.all(i, i.name == 'x') && any.none == null",
         "Object{a: 1, ?b: optional.none()}.a == 1",
+        "jsonpatch.escapeKey('k8s.io/my~label') == 'k8s.io~1my~0label'",
+        "(true ? [] : ['a']) + ['b'] == ['b']",
         "// The rule.\n true",
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");

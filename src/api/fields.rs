@@ -548,6 +548,44 @@ fn merge_at(
     }))
 }
 
+/// The lists, maps, and objects in a configuration that have one owner, so that they would replace
+/// the whole value.
+pub(super) fn find_atomic(shape: Shape, config: &Value) -> Result<Vec<String>, String> {
+    let mut result = Vec::new();
+    find_atomic_at(shape, config, "", &mut result)?;
+    Ok(result)
+}
+
+fn find_atomic_at(
+    shape: Shape,
+    value: &Value,
+    path: &str,
+    result: &mut Vec<String>,
+) -> Result<(), String> {
+    match (shape, value) {
+        (Shape::Leaf, Value::Array(_) | Value::Object(_)) | (Shape::Unknown, Value::Array(_)) => {
+            result.push(path.to_owned());
+        }
+        (_, Value::Object(content)) => {
+            for (key, value) in content {
+                let (part, is_declared) = shape.part(key);
+                let path = format!("{path}.{key}");
+                if matches!(shape, Shape::Object(_)) && !is_declared {
+                    return Err(format!("{path}: field not declared in schema"));
+                }
+                find_atomic_at(part, value, &path, result)?;
+            }
+        }
+        (Shape::List(..) | Shape::CustomList(..), Value::Array(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                find_atomic_at(shape.part("").0, item, &format!("{path}[{index}]"), result)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The items of the configuration keep their order, and others stay where they were relative to
 /// them.
 fn merge_lists(

@@ -12,6 +12,7 @@ pub(crate) mod cron;
 pub(crate) mod custom;
 mod disruption;
 pub(crate) mod document;
+mod enforcement;
 mod error;
 pub(crate) mod event;
 mod fields;
@@ -27,6 +28,7 @@ mod node;
 mod page;
 mod patch;
 pub(crate) mod pod;
+mod policies;
 mod priority;
 mod quota;
 pub(crate) mod rbac;
@@ -37,6 +39,7 @@ mod rules;
 mod runtime_class;
 mod scale;
 pub(crate) mod schema;
+mod schema_types;
 mod selector;
 pub(crate) mod service;
 pub(crate) mod service_account;
@@ -67,13 +70,13 @@ pub use resource::{
     CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
     CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS,
     DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS,
-    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, MUTATING_WEBHOOKS,
-    NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
-    POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
-    RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
-    STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VALIDATING_WEBHOOKS, VOLUME_ATTACHMENTS,
-    VOLUME_ATTRIBUTES_CLASSES,
+    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, MUTATING_POLICIES,
+    MUTATING_POLICY_BINDINGS, MUTATING_WEBHOOKS, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES,
+    PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS,
+    PRIORITY_CLASSES, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS,
+    ROLE_BINDINGS, ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS,
+    SERVICE_CIDRS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VALIDATING_POLICIES,
+    VALIDATING_POLICY_BINDINGS, VALIDATING_WEBHOOKS, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
 };
 pub(crate) use scale::{Change as ScaleChange, replicas, selector};
 pub use selector::Filter;
@@ -664,11 +667,7 @@ impl Registry {
             Edit::Other(document) => (document, false),
         };
         set_identity(scope, &mut document)?;
-        if !text(&document, &["metadata", "resourceVersion"]).is_empty() {
-            return Err(ApiError::bad_request(
-                "resourceVersion should not be set on objects to be created",
-            ));
-        }
+        let has_revision = !text(&document, &["metadata", "resourceVersion"]).is_empty();
         let mut warnings = rules.check(&mut document, None, validation, &self.duplicates)?;
 
         let prefix = text(&document, &["metadata", "generateName"]).to_owned();
@@ -696,7 +695,9 @@ impl Registry {
         if self.has_mutating(&request) {
             rules.set_defaults(&mut document);
             let mut object = Some(document);
-            let finish = |object: &mut Value| admission::complete_change(&rules, object);
+            let finish = |object: &mut Value, validation| {
+                admission::complete_change(&rules, object, validation)
+            };
             let is_changed = self.mutate(&request, &mut object, &mut warnings, &finish)?;
             document = object.unwrap_or_default();
             if is_changed {
@@ -753,7 +754,9 @@ impl Registry {
             }
             rules.set_defaults(&mut document);
             (resource.prepare)(&mut document);
+            self.describe_policy(resource, Part::Main, &mut document);
             let mut causes = self.allocate(resource, &mut document, None)?;
+            self.check_param_access(resource, &document, None, &mut causes)?;
             validation::metadata(resource, &document, &mut causes);
             rules.validate(&document, None, &mut causes);
             if resource.is(&INGRESSES) {
@@ -785,6 +788,12 @@ impl Registry {
                 }
                 is_admitted = true;
                 continue;
+            }
+            // Users who may not do this at all should not see this error.
+            if has_revision {
+                return Err(ApiError::bad_request(
+                    "resourceVersion should not be set on objects to be created",
+                ));
             }
             let quotas = self.lock_quotas(scope)?;
             if quotas.is_some() {
@@ -1084,7 +1093,7 @@ impl Registry {
         let old = self.get(scope, name)?;
         request.old = Some(&old);
         let mut warnings = Vec::new();
-        self.mutate(&request, &mut None, &mut warnings, &|_| Ok(()))?;
+        self.mutate(&request, &mut None, &mut warnings, &|_, _| Ok(()))?;
         self.validate_with_hooks(&request, None, &mut warnings)?;
         let mut options = options.clone();
         let uid = || text(&old, &["metadata", "uid"]).to_owned();
@@ -1373,12 +1382,14 @@ impl Registry {
                 new = self.mutate_change(&rules, &request, part, new, &mut warnings)?;
                 services = self.lock_services(resource);
             }
+            self.describe_policy(resource, part, &mut new);
             let mut causes = match part {
                 Part::Main | Part::Scale => self.allocate(resource, &mut new, Some(&old))?,
                 Part::Status | Part::EphemeralContainers | Part::Finalizers => Vec::new(),
             };
             validation::metadata(resource, &new, &mut causes);
             rules.validate(&new, Some(&old), &mut causes);
+            self.check_param_access(resource, &new, Some(&old), &mut causes)?;
             match part {
                 Part::Main | Part::Scale => (resource.validate_update)(&new, &old, &mut causes),
                 Part::Status | Part::Finalizers => {}
@@ -1390,14 +1401,10 @@ impl Registry {
                 return Err(ApiError::invalid(resource, name, causes));
             }
             // Writing an object again is how users change the version in which it is stored.
-            if managed::is_unchanged(&old, &new) && is_current {
-                return Ok(Written {
-                    object: old,
-                    warnings,
-                    is_new: false,
-                });
+            let is_same = managed::is_unchanged(&old, &new) && is_current;
+            if !is_same {
+                guard(&new, Some(&old))?;
             }
-            guard(&new, Some(&old))?;
             if self.has_validating(&request) {
                 drop(services.take());
                 self.validate_change(&request, part, &new, &mut warnings)?;
@@ -1410,6 +1417,13 @@ impl Registry {
                 if !causes.is_empty() {
                     return Err(ApiError::invalid(resource, name, causes));
                 }
+            }
+            if is_same {
+                return Ok(Written {
+                    object: old,
+                    warnings,
+                    is_new: false,
+                });
             }
             let is_claim = resource.is(&PERSISTENT_VOLUME_CLAIMS) && part == Part::Main;
             if is_claim && storage::is_expansion(&new, &old) {
@@ -1482,13 +1496,14 @@ impl Registry {
                 old: Some(&old_scale),
                 ..request.clone()
             };
-            if !self.mutate(&request, &mut scale, warnings, &|_| Ok(()))? {
+            if !self.mutate(&request, &mut scale, warnings, &|_, _| Ok(()))? {
                 return Ok(new);
             }
             return scale::apply(rules.resource, &new, &scale.unwrap_or_default());
         }
         let mut object = Some(new);
-        let finish = |object: &mut Value| admission::complete_change(rules, object);
+        let finish =
+            |object: &mut Value, validation| admission::complete_change(rules, object, validation);
         let is_changed = self.mutate(request, &mut object, warnings, &finish)?;
         let new = object.unwrap_or_default();
         if !is_changed {
@@ -1717,9 +1732,9 @@ fn wrong_name(expected: &str, actual: &str) -> ApiError {
     ))
 }
 
-/// Whether objects of a type tell the server about webhooks.
+/// Whether objects of a type tell the server about webhooks and policies.
 fn is_configuration(resource: &Resource) -> bool {
-    resource.is(&MUTATING_WEBHOOKS) || resource.is(&VALIDATING_WEBHOOKS)
+    resource.group == registration::GROUP
 }
 
 /// Check that type and namespace fit the request, and fill them in.

@@ -23,6 +23,8 @@ pub(crate) use value::{Host, Value};
 
 /// Parts of an expression can be in each other this many times.
 const MAX_DEPTH: usize = 100;
+/// The type of the steps of a JSON patch.
+pub(crate) const PATCH: &str = "JSONPatch";
 const LIST_COST: u64 = 10;
 const MAP_COST: u64 = 30;
 const OBJECT_COST: u64 = 40;
@@ -162,6 +164,11 @@ impl Program {
             })
         })();
         result.map_err(|problem: Problem| problem.describe(source))
+    }
+
+    /// How many levels the expression has. Each one needs memory on the stack.
+    pub fn depth(&self) -> usize {
+        self.expression.depth
     }
 
     /// Whether the expression uses a variable.

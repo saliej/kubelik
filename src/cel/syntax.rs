@@ -11,7 +11,7 @@ pub(super) struct Expr {
     pub kind: Kind,
     /// Where it is, in characters from the start.
     pub at: usize,
-    depth: usize,
+    pub depth: usize,
 }
 
 #[derive(Debug, Clone)]

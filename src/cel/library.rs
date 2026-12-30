@@ -178,6 +178,7 @@ pub(super) fn result_size(name: &str, arguments: &[Type]) -> u64 {
             _ => 64,
         },
         "bytes" => size(0).saturating_mul(4),
+        "jsonpatch.escapeKey" => size(0).saturating_mul(2),
         "strings.quote" => size(0).saturating_mul(2).saturating_add(2),
         "charAt" => 1,
         "replace" => {
@@ -2108,7 +2109,16 @@ fn prefix_length(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
     Ok(Int(cidr(arguments)?.length.into()))
 }
 
+/// Write a key for the path of a JSON patch.
+fn escape_key(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
+    let [Text(text, _)] = arguments else {
+        return Err(wrong());
+    };
+    Ok(Value::text(text.replace('~', "~0").replace('/', "~1")))
+}
+
 const ADDRESSES: &[Row] = &[
+    ("jsonpatch.escapeKey(string): string", READ, escape_key),
     ("url(string): url", READ, to_url),
     ("isURL(string): bool", READ, is_url),
     ("url>getScheme(): string", ONE, scheme),

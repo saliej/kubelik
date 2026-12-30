@@ -19,7 +19,7 @@ pub(super) fn apply(target: &mut Value, kind: PatchType, patch: &Value) -> Resul
             return Err(ApiError::bad_request("the patch must be an object"));
         }
         PatchType::Json => {
-            json(target, patch).map_err(|error| ApiError::new(422, "Invalid", error))?;
+            json(target, patch).map_err(|error| ApiError::new(422, "Invalid", error.message))?;
         }
         PatchType::Apply { .. } => {
             let message = "server-side apply is not supported for this type or subresource";
@@ -51,17 +51,32 @@ pub(super) fn merge(target: &mut Value, patch: &Value) {
     }
 }
 
+/// Why a list of operations cannot be applied.
+#[derive(Debug)]
+pub(super) struct Problem {
+    pub message: String,
+    /// The object does not have the content that the patch expects.
+    pub is_test: bool,
+}
+
+impl From<String> for Problem {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            is_test: false,
+        }
+    }
+}
+
 /// Apply a list of operations. Either all of them succeed or the target is not changed.
 ///
 /// A few operations could build a document that is much larger or deeper than the patch, by copying
 /// what they created before.
-pub(super) fn json(target: &mut Value, patch: &Value) -> Result<(), String> {
+pub(super) fn json(target: &mut Value, patch: &Value) -> Result<(), Problem> {
     let operations: json_patch::Patch =
         Deserialize::deserialize(patch).map_err(|error| format!("invalid JSON patch: {error}"))?;
     if operations.len() > MAX_OPERATIONS {
-        return Err(format!(
-            "the patch has more than {MAX_OPERATIONS} operations"
-        ));
+        return Err(format!("the patch has more than {MAX_OPERATIONS} operations").into());
     }
     let levels = |pointer: &str| pointer.matches('/').count();
     let mut result = target.clone();
@@ -79,19 +94,23 @@ pub(super) fn json(target: &mut Value, patch: &Value) -> Result<(), String> {
                 let value = result.pointer(copy.from.as_str()).unwrap_or(&Value::Null);
                 copied += value.to_string().len();
                 if copied > MAX_SIZE {
-                    return Err("the patch copies too much".to_owned());
+                    return Err("the patch copies too much".to_owned().into());
                 }
                 levels(copy.path.as_str()) + depth(value)
             }
             PatchOperation::Remove(_) | PatchOperation::Test(_) => 0,
         });
-        json_patch::patch(&mut result, std::slice::from_ref(operation))
-            .map_err(|error| error.to_string())?;
+        json_patch::patch(&mut result, std::slice::from_ref(operation)).map_err(|error| {
+            Problem {
+                is_test: matches!(error.kind, json_patch::PatchErrorKind::TestFailed),
+                message: error.to_string(),
+            }
+        })?;
         if limit > MAX_DEPTH {
             limit = depth(&result);
         }
         if limit > MAX_DEPTH {
-            return Err("the patch nests values too deeply".to_owned());
+            return Err("the patch nests values too deeply".to_owned().into());
         }
     }
     *target = result;

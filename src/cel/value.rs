@@ -368,28 +368,48 @@ impl Value {
         }
     }
 
-    /// The value as JSON, if it has a form there.
-    #[expect(dead_code, reason = "admission policies need it")]
-    pub fn to_json(&self) -> Option<Json> {
-        Some(match self {
+    /// The value as JSON, if it has a form there. `limit` is how many bytes it can have, because
+    /// lists can contain the same long list many times.
+    pub fn to_json(&self, limit: &mut usize) -> Result<Json, Failure> {
+        let mut spend = |bytes: usize| {
+            *limit = limit.checked_sub(bytes).ok_or(Failure::Limit)?;
+            Ok::<_, Failure>(())
+        };
+        spend(1)?;
+        Ok(match self {
             Self::Null => Json::Null,
             Self::Bool(value) => (*value).into(),
             Self::Int(value) => (*value).into(),
             Self::Uint(value) => (*value).into(),
-            Self::Double(value) => serde_json::Number::from_f64(*value)?.into(),
-            Self::Bytes(bytes) => BASE64_STANDARD.encode(bytes).into(),
+            Self::Double(value) => serde_json::Number::from_f64(*value)
+                .ok_or_else(|| Failure::new("the number has no form in JSON"))?
+                .into(),
+            Self::Bytes(bytes) => {
+                spend(bytes.len())?;
+                BASE64_STANDARD.encode(bytes).into()
+            }
             Self::List(list) => {
-                let items = list.items.iter().map(Self::to_json);
-                items.collect::<Option<Vec<_>>>()?.into()
+                let items = list.items.iter().map(|item| item.to_json(limit));
+                items.collect::<Result<Vec<_>, _>>()?.into()
             }
             Self::Map(entries) => {
-                let entries = entries.iter().map(|(key, value)| {
-                    let key = key.value().convert_to_text()?;
-                    Some((key, value.to_json()?))
-                });
-                Json::Object(entries.collect::<Option<_>>()?)
+                let mut fields = serde_json::Map::new();
+                for (key, value) in entries.iter() {
+                    let Key::Text(key) = key else {
+                        return Err(Failure::new("the keys of maps must be strings"));
+                    };
+                    *limit = limit.checked_sub(key.len()).ok_or(Failure::Limit)?;
+                    fields.insert(key.to_string(), value.to_json(limit)?);
+                }
+                fields.into()
             }
-            other => other.convert_to_text()?.into(),
+            other => {
+                let text = other.convert_to_text().ok_or_else(|| {
+                    Failure::new(format!("{} has no form in JSON", other.type_name()))
+                })?;
+                spend(text.len())?;
+                text.into()
+            }
         })
     }
 }

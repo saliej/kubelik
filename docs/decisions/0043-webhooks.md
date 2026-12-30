@@ -35,9 +35,7 @@ neither stop the garbage collection nor keep a namespace.
   webhook that does not answer cannot keep a namespace forever. A webhook cannot protect single objects from the deletion of
   their namespace, but it can refuse the deletion of the namespace.
 - An endpoint of the Service that is no Pod of the cluster cannot be a webhook. A webhook outside has to use a URL.
-- Webhooks are not asked about updates that change nothing.
 - Events are shown in the core group, also if a client uses `events.k8s.io`.
-
 - `managedFields` name the fields as they were in the version of the request. If a webhook renames fields, server-side
   apply does not recognize the owners of the other version.
 

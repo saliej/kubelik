@@ -21,6 +21,8 @@ pub(crate) enum Type {
     List(Arc<Item>, u64),
     Map(Arc<Type>, Arc<Type>, u64),
     Object(Arc<Object>),
+    /// An object that the expression writes down, such as `Object.spec`. Its fields are not known.
+    Created(Arc<str>),
     Optional(Arc<Type>),
     Timestamp,
     Duration,
@@ -83,7 +85,7 @@ impl Type {
             | Self::List(_, size)
             | Self::Map(_, _, size) => *size,
             Self::Optional(inner) => inner.size(),
-            Self::Object(_) => UNKNOWN,
+            Self::Object(_) | Self::Created(_) => UNKNOWN,
             _ => 1,
         }
     }
@@ -103,6 +105,8 @@ impl Type {
     pub fn union(&self, other: &Self) -> Option<Self> {
         let size = self.size().max(other.size());
         Some(match (self, other) {
+            // The items of an empty list.
+            (Self::Any(0), other) | (other, Self::Any(0)) => other.clone().with_size(size),
             (Self::Any(_), _) | (_, Self::Any(_)) => Self::Any(size),
             (Self::List(one, _), Self::List(two, _)) => {
                 let item = Item {
@@ -123,7 +127,10 @@ impl Type {
             (Self::Object(one), Self::Object(two)) if Arc::ptr_eq(one, two) => self.clone(),
             (Self::Named(one), Self::Named(two)) if one == two => self.clone(),
             (Self::Same(one), Self::Same(two)) if one == two => self.clone(),
-            (Self::Object(_) | Self::Named(_) | Self::Same(_), _) => return None,
+            (Self::Created(one), Self::Created(two)) if one == two => self.clone(),
+            (Self::Object(_) | Self::Created(_) | Self::Named(_) | Self::Same(_), _) => {
+                return None;
+            }
             _ if std::mem::discriminant(self) == std::mem::discriminant(other) => {
                 self.clone().with_size(size)
             }
@@ -136,6 +143,7 @@ impl Type {
             self,
             Self::Null
                 | Self::Object(_)
+                | Self::Created(_)
                 | Self::Named(_)
                 | Self::Optional(_)
                 | Self::Timestamp
@@ -245,7 +253,7 @@ impl Type {
             | (Self::Text(_), Value::Text(..))
             | (Self::Bytes(_), Value::Bytes(_))
             | (Self::List(..), Value::List(_))
-            | (Self::Map(..) | Self::Object(_), Value::Map(_))
+            | (Self::Map(..) | Self::Object(_) | Self::Created(_), Value::Map(_))
             | (Self::Optional(_), Value::Optional(_))
             | (Self::Timestamp, Value::Timestamp(_))
             | (Self::Duration, Value::Duration(_))
@@ -272,6 +280,7 @@ impl fmt::Display for Type {
             Self::Kind => "type",
             Self::Named(name) => name,
             Self::Object(object) => &object.name,
+            Self::Created(name) => name,
             Self::Same(letter) => return write!(formatter, "{letter}"),
             Self::List(item, _) => return write!(formatter, "list({})", item.kind),
             Self::Map(key, value, _) => return write!(formatter, "map({key}, {value})"),

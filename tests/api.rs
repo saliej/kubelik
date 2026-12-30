@@ -298,7 +298,6 @@ fn malformed_objects_never_reach_the_defaults() {
         json!({"metadata": 1}),
         json!({"kind": "Node", "metadata": {"name": "a"}}),
         json!({"metadata": {"name": "a", "namespace": "other"}}),
-        json!({"metadata": {"name": "a", "resourceVersion": "1"}}),
         json!({"metadata": {"name": "a"}, "spec": "text"}),
         json!({"metadata": {"name": "a"}, "spec": {"containers": {"name": "a"}}}),
         json!({"metadata": {"name": "a"}, "spec": {"containers": ["a"]}}),
@@ -313,6 +312,13 @@ fn malformed_objects_never_reach_the_defaults() {
         .try_create(&pods("default"), json!({"metadata": {"name": "a"}}))
         .expect_err("no spec");
     assert_eq!(fields(&error), ["spec.containers"]);
+    let mut document = pod("a");
+    document["metadata"]["resourceVersion"] = "1".into();
+    let error = fixture
+        .try_create(&pods("default"), document)
+        .expect_err("old version");
+    assert_eq!(error.code, 400);
+    assert_eq!(fixture.names(&pods("default"), "", ""), [""; 0]);
 }
 
 #[test]

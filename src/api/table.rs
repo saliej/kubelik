@@ -298,6 +298,24 @@ pub fn table(
             ("Drivers", "integer", 0),
             ("Age", "string", 0),
         ],
+        "ValidatingAdmissionPolicy" => &[
+            ("Name", "string", 0),
+            ("Validations", "integer", 0),
+            ("ParamKind", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "MutatingAdmissionPolicy" => &[
+            ("Name", "string", 0),
+            ("Mutations", "integer", 0),
+            ("ParamKind", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "MutatingAdmissionPolicyBinding" | "ValidatingAdmissionPolicyBinding" => &[
+            ("Name", "string", 0),
+            ("PolicyName", "string", 0),
+            ("ParamRef", "string", 0),
+            ("Age", "string", 0),
+        ],
         "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => &[
             ("Name", "string", 0),
             ("Webhooks", "integer", 0),
@@ -482,6 +500,18 @@ pub fn table(
                     let drivers = items(at(object, &["spec", "drivers"])).len();
                     json!([name(object), drivers, age])
                 }
+                "MutatingAdmissionPolicy" => policy_cells(object, "mutations", age),
+                "ValidatingAdmissionPolicy" => policy_cells(object, "validations", age),
+                "MutatingAdmissionPolicyBinding" | "ValidatingAdmissionPolicyBinding" => {
+                    let params = &object["spec"]["paramRef"];
+                    let params = match (text(params, &["namespace"]), text(params, &["name"])) {
+                        _ if params.is_null() => "<unset>".to_owned(),
+                        (namespace, "") => format!("{namespace}/*"),
+                        ("", name) => name.to_owned(),
+                        (namespace, name) => format!("{namespace}/{name}"),
+                    };
+                    json!([name(object), object["spec"]["policyName"], params, age])
+                }
                 "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => {
                     json!([name(object), items(&object["webhooks"]).len(), age])
                 }
@@ -608,6 +638,15 @@ fn storage_class_cells(class: &Value, age: String) -> Value {
         class["allowVolumeExpansion"] == true,
         age,
     ])
+}
+
+fn policy_cells(policy: &Value, list: &str, age: String) -> Value {
+    let kind = &policy["spec"]["paramKind"];
+    let kind = match kind.is_null() {
+        true => "<unset>".to_owned(),
+        false => format!("{}/{}", text(kind, &["apiVersion"]), text(kind, &["kind"])),
+    };
+    json!([name(policy), items(&policy["spec"][list]).len(), kind, age])
 }
 
 fn csi_driver_cells(driver: &Value, age: String) -> Value {

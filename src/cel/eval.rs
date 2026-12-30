@@ -55,6 +55,8 @@ impl Evaluator<'_, '_> {
                 };
                 match object {
                     Value::Map(_) => Ok(Value::Bool(object.field(name).is_some())),
+                    // The type of the object says which fields it has.
+                    Value::Host(_) => Ok(Value::Bool(true)),
                     _ => Err(wrong()),
                 }
             }

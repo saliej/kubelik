@@ -1,4 +1,4 @@
-//! Webhooks that decide about requests, and change new objects.
+//! Webhooks and policies that decide about requests, and change new objects.
 //!
 //! The registry holds no lock while it waits for an answer, because webhooks can use the API.
 
@@ -12,10 +12,12 @@ use tracing::warn;
 
 use super::conditions::{self, AUTHORIZER, Conditions, REQUEST_CHECK, Variables};
 use super::document::{at, items, name, new_uid, text};
+use super::policies::Policy;
 use super::selector::matches_labels;
 use super::{
-    ApiError, FieldValidation, Filter, MUTATING_WEBHOOKS, NAMESPACES, Registry, Resource, Scope,
-    VALIDATING_WEBHOOKS, patch, registration, set_identity,
+    ApiError, FieldValidation, Filter, MUTATING_POLICIES, MUTATING_POLICY_BINDINGS,
+    MUTATING_WEBHOOKS, NAMESPACES, Registry, Resource, Scope, VALIDATING_POLICIES,
+    VALIDATING_POLICY_BINDINGS, VALIDATING_WEBHOOKS, patch, registration, set_identity,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self, Action, Authorizer};
@@ -54,6 +56,9 @@ impl Requester {
     }
 }
 
+/// Completes an object after a change. The second value says what to do with unknown fields.
+pub(super) type Finish<'a> = &'a dyn Fn(&mut Value, FieldValidation) -> Result<(), ApiError>;
+
 /// One webhook of a configuration.
 #[derive(Debug)]
 struct Hook {
@@ -65,15 +70,20 @@ struct Hook {
     can_repeat: bool,
 }
 
-/// All webhooks, in the order in which they are called.
+/// All webhooks and policies, in the order in which they are asked.
 #[derive(Debug, Default)]
 pub(super) struct Hooks {
     mutating: Vec<Hook>,
     validating: Vec<Hook>,
+    mutating_policies: Vec<Arc<Policy>>,
+    validating_policies: Vec<Arc<Policy>>,
 }
 
 impl Hooks {
-    fn new(mutating: &[Value], validating: &[Value]) -> Self {
+    /// Read everything. `list` returns the objects of a type.
+    fn new(
+        list: impl Fn(&'static Resource) -> Result<Vec<Value>, ApiError>,
+    ) -> Result<Self, ApiError> {
         let read = |configurations: &[Value]| {
             let mut configurations: Vec<_> = configurations.iter().collect();
             configurations.sort_by_key(|configuration| name(configuration));
@@ -97,10 +107,19 @@ impl Hooks {
                 })
                 .collect()
         };
-        Self {
-            mutating: read(mutating),
-            validating: read(validating),
-        }
+        let read_policies = |policies, bindings| {
+            let (mut policies, bindings) = (list(policies)?, list(bindings)?);
+            policies.sort_by(|one, other| name(one).cmp(name(other)));
+            let policies = policies.iter();
+            let policies = policies.map(|policy| Arc::new(Policy::read(policy, &bindings)));
+            Ok::<Vec<_>, ApiError>(policies.collect())
+        };
+        Ok(Self {
+            mutating: read(&list(&MUTATING_WEBHOOKS)?),
+            validating: read(&list(&VALIDATING_WEBHOOKS)?),
+            mutating_policies: read_policies(&MUTATING_POLICIES, &MUTATING_POLICY_BINDINGS)?,
+            validating_policies: read_policies(&VALIDATING_POLICIES, &VALIDATING_POLICY_BINDINGS)?,
+        })
     }
 }
 
@@ -117,8 +136,35 @@ pub(super) struct Attributes<'a> {
     pub old: Option<&'a Value>,
 }
 
-/// The resource type in the form in which a webhook wants to see it.
-struct Selected(&'static Resource);
+/// Something that can change an object.
+#[derive(Clone, PartialEq)]
+pub(super) enum Step {
+    /// A policy with a binding and a parameter.
+    Policy(String),
+    Hook(usize),
+}
+
+/// What happened to an object so far.
+#[derive(Default)]
+pub(super) struct Progress {
+    is_changed: bool,
+    /// Those that want to see the changes of later ones.
+    called: Vec<Step>,
+    /// Those that have to look again.
+    pub repeated: Vec<Step>,
+}
+
+impl Progress {
+    pub(super) fn add(&mut self, step: Step, is_different: bool, can_repeat: bool) {
+        if is_different {
+            self.is_changed = true;
+            self.repeated.append(&mut self.called);
+        }
+        if can_repeat {
+            self.called.push(step);
+        }
+    }
+}
 
 /// The answer of a webhook that allows a request.
 struct Allowed {
@@ -162,7 +208,7 @@ impl Attributes<'_> {
     }
 
     /// Requests about a namespace count as requests in it.
-    fn namespace(&self) -> &str {
+    pub(super) fn namespace(&self) -> &str {
         if self.resource().is(&NAMESPACES) {
             return self.name;
         }
@@ -192,7 +238,9 @@ impl Attributes<'_> {
             (plural == "*" || plural == resource.plural)
                 && (subresource == "*" || subresource == self.subresource)
         };
+        let names = items(&rule["resourceNames"]);
         has_scope
+            && (names.is_empty() || names.iter().any(|name| name == self.name))
             && contains("operations", self.operation)
             && contains("apiGroups", resource.group)
             && contains("apiVersions", resource.version())
@@ -203,11 +251,16 @@ impl Attributes<'_> {
     }
 
     /// The first version of the resource for which there is a rule.
-    fn select(&self, registry: &Registry, rules: &Value, is_exact: bool) -> Option<Selected> {
+    pub(super) fn select(
+        &self,
+        registry: &Registry,
+        rules: &Value,
+        is_exact: bool,
+    ) -> Option<&'static Resource> {
         let rules = items(rules);
         let own = self.resource();
         if rules.iter().any(|rule| self.matches(rule, own)) {
-            return Some(Selected(own));
+            return Some(own);
         }
         if is_exact || !own.is_custom() {
             return None;
@@ -216,11 +269,11 @@ impl Attributes<'_> {
         let versions = types.definition(own)?.served();
         rules.iter().find_map(|rule| {
             let found = versions.iter().find(|other| self.matches(rule, other));
-            found.map(|resource| Selected(resource))
+            found.copied()
         })
     }
 
-    fn selects_namespace(
+    pub(super) fn selects_namespace(
         &self,
         registry: &Registry,
         selector: &Value,
@@ -246,7 +299,7 @@ impl Attributes<'_> {
         Ok(matches_labels(selector, at(labels, &["metadata", "labels"])).unwrap_or(false))
     }
 
-    fn selects_object(&self, selector: &Value, object: Option<&Value>) -> bool {
+    pub(super) fn selects_object(&self, selector: &Value, object: Option<&Value>) -> bool {
         let matches = |object: &Value| {
             let labels = at(object, &["metadata", "labels"]);
             matches_labels(selector, labels).unwrap_or(false)
@@ -255,7 +308,7 @@ impl Attributes<'_> {
     }
 
     /// The question as the webhook gets it, without the objects.
-    fn describe(&self, registry: &Registry, resource: &Resource) -> Value {
+    pub(super) fn describe(&self, registry: &Registry, resource: &Resource) -> Value {
         let own = self.resource();
         let kind = |resource: &Resource| match self.kind {
             Some((group, version, kind)) => {
@@ -435,7 +488,7 @@ impl Registry {
         hooks.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Read the configurations of webhooks again.
+    /// Read the configurations of webhooks and the policies again.
     pub(super) fn settle_hooks(&self) -> Result<(), ApiError> {
         if self.store.is_dry_run() {
             return Ok(());
@@ -453,20 +506,20 @@ impl Registry {
             };
             self.list(&scope, &Filter::default()).map(|(list, _)| list)
         };
-        *hooks = Arc::new(Hooks::new(
-            &list(&MUTATING_WEBHOOKS)?,
-            &list(&VALIDATING_WEBHOOKS)?,
-        ));
+        *hooks = Arc::new(Hooks::new(list)?);
         Ok(())
     }
 
-    /// Whether webhooks could change something about a request. This is cheap.
+    /// Whether webhooks or policies could change something about a request. This is cheap.
     pub(super) fn has_mutating(&self, request: &Attributes) -> bool {
-        self.has_any(request, &self.hooks().mutating)
+        let hooks = self.hooks();
+        self.has_any(request, &hooks.mutating) || self.has_policy(&hooks.mutating_policies, request)
     }
 
     pub(super) fn has_validating(&self, request: &Attributes) -> bool {
-        self.has_any(request, &self.hooks().validating)
+        let hooks = self.hooks();
+        self.has_any(request, &hooks.validating)
+            || self.has_policy(&hooks.validating_policies, request)
     }
 
     fn has_any(&self, request: &Attributes, hooks: &[Hook]) -> bool {
@@ -478,44 +531,52 @@ impl Registry {
             })
     }
 
-    /// Let webhooks change an object. `finish` completes it after each change. Returns whether it
-    /// is different.
+    /// Let policies and then webhooks change an object. `finish` completes it after each change.
+    /// Returns whether it is different.
     pub(super) fn mutate(
         &self,
         request: &Attributes,
         object: &mut Option<Value>,
         warnings: &mut Vec<String>,
-        finish: &dyn Fn(&mut Value) -> Result<(), ApiError>,
+        finish: Finish,
     ) -> Result<bool, ApiError> {
-        if request.is_exempt() {
-            return Ok(false);
-        }
         let hooks = self.hooks();
-        let mut is_changed = false;
-        // Those that want to see the changes of later ones.
-        let mut called = Vec::new();
-        let mut repeated = Vec::new();
-        for round in 0..2 {
-            for (index, hook) in hooks.mutating.iter().enumerate() {
-                if round == 1 && !repeated.contains(&index) {
+        let webhooks = match request.is_exempt() {
+            true => &[][..],
+            false => &hooks.mutating[..],
+        };
+        let mut progress = Progress::default();
+        for is_repetition in [false, true] {
+            if is_repetition && progress.repeated.is_empty() {
+                break;
+            }
+            let policies = &hooks.mutating_policies;
+            self.mutate_with_policies(
+                policies,
+                request,
+                object.as_mut(),
+                (&mut progress, is_repetition),
+                finish,
+            )?;
+            for (index, hook) in webhooks.iter().enumerate() {
+                let step = Step::Hook(index);
+                if is_repetition && !progress.repeated.contains(&step) {
                     continue;
                 }
                 let answer = self.ask(hook, request, object.as_ref(), true, warnings)?;
                 let Some((resource, answer)) = answer else {
                     continue;
                 };
-                if let Some(patch) = answer.patch
-                    && self.change(hook, request, (resource, &patch), object, finish)?
-                {
-                    is_changed = true;
-                    repeated.append(&mut called);
-                }
-                if hook.can_repeat {
-                    called.push(index);
-                }
+                let is_different = match answer.patch {
+                    Some(patch) => {
+                        self.change(hook, request, (resource, &patch), object, finish)?
+                    }
+                    None => false,
+                };
+                progress.add(step, is_different, hook.can_repeat);
             }
         }
-        Ok(is_changed)
+        Ok(progress.is_changed)
     }
 
     /// Apply the patch of a webhook, which is for the version that it saw.
@@ -525,40 +586,58 @@ impl Registry {
         request: &Attributes,
         (resource, patch): (&'static Resource, &Value),
         object: &mut Option<Value>,
-        finish: &dyn Fn(&mut Value) -> Result<(), ApiError>,
+        finish: Finish,
     ) -> Result<bool, ApiError> {
         let internal = |detail: String| {
             let message = format!("Internal error occurred: {detail}");
             ApiError::new(500, "InternalError", message)
         };
-        let Some(old) = object else {
+        let Some(object) = object else {
             return Err(internal(format!(
                 "admission webhook {:?} attempted to modify the object, which is not supported for \
                  this operation",
                 hook.name
             )));
         };
+        self.edit(
+            request,
+            resource,
+            object,
+            &|object| patch::json(object, patch).map_err(|problem| internal(problem.message)),
+            &|object| finish(object, FieldValidation::Ignore),
+        )
+    }
+
+    /// Change an object in one of the versions of its type. Returns whether it is different.
+    pub(super) fn edit(
+        &self,
+        request: &Attributes,
+        resource: &'static Resource,
+        object: &mut Value,
+        change: &dyn Fn(&mut Value) -> Result<(), ApiError>,
+        finish: &dyn Fn(&mut Value) -> Result<(), ApiError>,
+    ) -> Result<bool, ApiError> {
         let own = request.resource();
-        let mut new = self.convert(own, resource, old.clone())?;
-        patch::json(&mut new, patch).map_err(internal)?;
+        let mut new = self.convert(own, resource, object.clone())?;
+        change(&mut new)?;
         let mut new = self.convert(resource, own, new)?;
         if request.kind.is_none() {
             set_identity(request.scope, &mut new)?;
             // They are for the changes of the client.
-            let managed = at(old, &["metadata", "managedFields"]).clone();
+            let managed = at(object, &["metadata", "managedFields"]).clone();
             match managed {
                 Value::Null => super::remove_metadata(&mut new, "managedFields"),
                 managed => super::set_metadata(&mut new, "managedFields", managed),
             }
         }
         finish(&mut new)?;
-        let is_changed = new != *old;
-        *old = new;
+        let is_changed = new != *object;
+        *object = new;
         Ok(is_changed)
     }
 
     /// Bring an object of a custom type into another version.
-    fn convert(
+    pub(super) fn convert(
         &self,
         from: &'static Resource,
         to: &'static Resource,
@@ -570,17 +649,18 @@ impl Registry {
         self.present_one(&self.rules(to)?, object)
     }
 
-    /// Ask webhooks whether they allow a request.
+    /// Ask policies and then webhooks whether they allow a request.
     pub(super) fn validate_with_hooks(
         &self,
         request: &Attributes,
         object: Option<&Value>,
         warnings: &mut Vec<String>,
     ) -> Result<(), ApiError> {
+        let hooks = self.hooks();
+        self.enforce(&hooks.validating_policies, request, object, warnings)?;
         if request.is_exempt() {
             return Ok(());
         }
-        let hooks = self.hooks();
         let mut first = None;
         // Upstream asks all of them, even if one refuses.
         for hook in &hooks.validating {
@@ -616,7 +696,7 @@ impl Registry {
         };
         let mut object = Some(object);
         let mut warnings = Vec::new();
-        self.mutate(&request, &mut object, &mut warnings, &|_| Ok(()))?;
+        self.mutate(&request, &mut object, &mut warnings, &|_, _| Ok(()))?;
         self.validate_with_hooks(&request, object.as_ref(), &mut warnings)?;
         Ok(object.unwrap_or_default())
     }
@@ -633,7 +713,7 @@ impl Registry {
     ) -> Result<Option<(&'static Resource, Allowed)>, ApiError> {
         let source = &hook.source;
         let is_exact = source["matchPolicy"] == "Exact";
-        let Some(Selected(resource)) = request.select(self, &source["rules"], is_exact) else {
+        let Some(resource) = request.select(self, &source["rules"], is_exact) else {
             return Ok(None);
         };
         let selector = &source["namespaceSelector"];
@@ -695,7 +775,7 @@ impl Registry {
     }
 
     /// The variables for expressions about a request.
-    fn variables(
+    pub(super) fn variables(
         &self,
         request: &Attributes,
         question: &Value,
@@ -866,8 +946,12 @@ impl cel::Host for Decision {
 }
 
 /// Changes do not have to be complete.
-pub(super) fn complete_change(rules: &super::Rules, object: &mut Value) -> Result<(), ApiError> {
-    rules.check(object, None, FieldValidation::Ignore, &[])?;
+pub(super) fn complete_change(
+    rules: &super::Rules,
+    object: &mut Value,
+    validation: FieldValidation,
+) -> Result<(), ApiError> {
+    rules.check(object, None, validation, &[])?;
     rules.set_defaults(object);
     Ok(())
 }

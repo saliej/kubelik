@@ -9,7 +9,7 @@ use super::library::{self, Cost};
 use super::syntax::{Expr, Kind, Loop, LoopKind};
 use super::types::{Item, Type, UNKNOWN};
 use super::value::Value;
-use super::{Environment, LIST_COST, MAP_COST, OBJECT_COST, Problem};
+use super::{Environment, LIST_COST, MAP_COST, OBJECT_COST, PATCH, Problem};
 
 pub(super) struct Checker<'a> {
     pub environment: &'a Environment,
@@ -176,12 +176,13 @@ impl Checker<'_> {
                     return Err(problem(at, message));
                 }
                 let mut total = OBJECT_COST;
-                for (_, value, optional) in fields {
+                for (field, value, optional) in fields {
                     let (kind, cost) = self.check(value)?;
-                    inner(kind, *optional, value.at)?;
+                    let kind = inner(kind, *optional, value.at)?;
+                    check_created(name, field, &kind, value.at)?;
                     total = total.saturating_add(cost);
                 }
-                Ok((Type::Any(UNKNOWN), total))
+                Ok((Type::Created(name.clone()), total))
             }
             Kind::Loop(parts) => self.check_loop(parts),
             Kind::Bind { name, value, body } => {
@@ -504,9 +505,42 @@ fn merge(known: Option<Type>, new: Type, at: usize) -> Result<Type, Problem> {
     })
 }
 
+/// Check a field of an object that the expression writes down.
+fn check_created(object: &str, field: &str, kind: &Type, at: usize) -> Result<(), Problem> {
+    if object == PATCH {
+        return match (field, kind) {
+            ("value", _) | ("op" | "path" | "from", Type::Text(_) | Type::Any(_)) => Ok(()),
+            ("op" | "path" | "from", other) => {
+                let message = format!(
+                    "expected type of field '{field}' is 'string' but provided type is '{other}'"
+                );
+                Err(problem(at, message))
+            }
+            _ => Err(problem(at, format!("undefined field '{field}'"))),
+        };
+    }
+    // The name of the type says where the object belongs.
+    let expected = format!("{object}.{field}");
+    let mut kind = kind;
+    loop {
+        match kind {
+            Type::List(item, _) => kind = &item.kind,
+            Type::Map(_, value, _) => kind = value,
+            Type::Created(name) if **name != expected => {
+                let message = format!(
+                    "unexpected type name \"{name}\", expected \"{expected}\", which matches \
+                     field name path from root Object type"
+                );
+                return Err(problem(at, message));
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn field(kind: &Type, name: &str, optional: bool, at: usize) -> Result<Type, Problem> {
     let result = match kind {
-        Type::Any(_) => Type::Any(UNKNOWN),
+        Type::Any(_) | Type::Created(_) => Type::Any(UNKNOWN),
         Type::Map(_, value, _) => (**value).clone(),
         Type::Object(object) => match object.fields.get(name) {
             Some(field) => field.kind.clone(),

@@ -1,7 +1,8 @@
 //! The resource types that the API serves.
 
 use k8s_openapi::api::admissionregistration::v1::{
-    MutatingWebhookConfiguration, ValidatingWebhookConfiguration,
+    MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
+    ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
 };
 use k8s_openapi::api::apps::v1::{
     ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet,
@@ -34,8 +35,8 @@ use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
     autoscaling, batch, configuration, disruption, event, helm, lease, limits, namespace,
-    networking, node, pod, priority, quota, rbac, registration, runtime_class, service, storage,
-    workload,
+    networking, node, pod, policies, priority, quota, rbac, registration, runtime_class, service,
+    storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -762,8 +763,67 @@ pub static VALIDATING_WEBHOOKS: Resource = Resource {
     ..BASE
 };
 
+pub static MUTATING_POLICIES: Resource = Resource {
+    group: registration::GROUP,
+    kind: "MutatingAdmissionPolicy",
+    plural: "mutatingadmissionpolicies",
+    singular: "mutatingadmissionpolicy",
+    categories: &["api-extensions"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<MutatingAdmissionPolicy>,
+    set_defaults: policies::set_policy_defaults,
+    validate: policies::validate_mutating,
+    has_generation: true,
+    ..BASE
+};
+
+pub static MUTATING_POLICY_BINDINGS: Resource = Resource {
+    group: registration::GROUP,
+    kind: "MutatingAdmissionPolicyBinding",
+    plural: "mutatingadmissionpolicybindings",
+    singular: "mutatingadmissionpolicybinding",
+    categories: &["api-extensions"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<MutatingAdmissionPolicyBinding>,
+    set_defaults: policies::set_binding_defaults,
+    validate: policies::validate_mutating_binding,
+    has_generation: true,
+    ..BASE
+};
+
+pub static VALIDATING_POLICIES: Resource = Resource {
+    group: registration::GROUP,
+    kind: "ValidatingAdmissionPolicy",
+    plural: "validatingadmissionpolicies",
+    singular: "validatingadmissionpolicy",
+    categories: &["api-extensions"],
+    namespaced: false,
+    decode: decode::<ValidatingAdmissionPolicy>,
+    set_defaults: policies::set_policy_defaults,
+    validate: policies::validate_validating,
+    has_generation: true,
+    ..BASE
+};
+
+pub static VALIDATING_POLICY_BINDINGS: Resource = Resource {
+    group: registration::GROUP,
+    kind: "ValidatingAdmissionPolicyBinding",
+    plural: "validatingadmissionpolicybindings",
+    singular: "validatingadmissionpolicybinding",
+    categories: &["api-extensions"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<ValidatingAdmissionPolicyBinding>,
+    set_defaults: policies::set_binding_defaults,
+    validate: policies::validate_validating_binding,
+    has_generation: true,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 47] = [
+pub static RESOURCES: [&Resource; 51] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -779,7 +839,11 @@ pub static RESOURCES: [&Resource; 47] = [
     &SECRETS,
     &SERVICE_ACCOUNTS,
     &SERVICES,
+    &MUTATING_POLICIES,
+    &MUTATING_POLICY_BINDINGS,
     &MUTATING_WEBHOOKS,
+    &VALIDATING_POLICIES,
+    &VALIDATING_POLICY_BINDINGS,
     &VALIDATING_WEBHOOKS,
     &CUSTOM_RESOURCE_DEFINITIONS,
     &CONTROLLER_REVISIONS,
