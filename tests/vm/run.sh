@@ -6,14 +6,25 @@
 # The tests upgrade it to the archive of version 9.0.0, which build-next.sh creates.
 #
 # Uses QEMU from the host if it is installed, otherwise from a Docker image.
-# VM_TIMEOUT sets the time limit in seconds (default: 900). VM_SYSTEM selects the distribution: debian
-# (default) for all tests, or ubuntu or fedora for a short test.
+# VM_TIMEOUT sets the time limit in seconds. VM_SYSTEM selects the distribution: debian
+# (default) for all tests, or ubuntu or fedora for a short test. VM_TESTS selects other tests on debian:
+# benchmark, or chaos, which need more time.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$PWD
 work=$root/target/vm
-timeout=${VM_TIMEOUT:-900}
+tests=${VM_TESTS:-all}
+case $tests in
+    all) timeout=900 ;;
+    benchmark) timeout=1200 ;;
+    chaos) timeout=2400 ;;
+    *)
+        echo "error: unknown VM_TESTS $tests" >&2
+        exit 2
+        ;;
+esac
+timeout=${VM_TIMEOUT:-$timeout}
 
 system=${VM_SYSTEM:-debian}
 
@@ -51,6 +62,10 @@ case $system in
         exit 2
         ;;
 esac
+if [ "$tests" != all ] && [ "$system" != debian ]; then
+    echo "error: VM_TESTS=$tests needs VM_SYSTEM=debian" >&2
+    exit 2
+fi
 
 # The kubectl release that matches the API baseline (ADR 0004).
 kubectl="kubectl-1.37.4"
@@ -126,8 +141,9 @@ for entry in "${packages[@]}"; do
     cp "$work/images/${entry%% *}" "$seed/"
 done
 echo "$system" >"$seed/system"
+echo "$tests" >"$seed/tests"
 cp docs/installation.md "$seed/"
-cp tests/vm/guest.sh tests/vm/registry.py tests/vm/publish.py "$seed/"
+cp tests/vm/*.py tests/vm/guest.sh tests/vm/chaos.sh "$seed/"
 # The archive can be from an earlier release.
 basename "$archive" | sed 's/^knx-\(.*\)-linux-.*/\1/' >"$seed/version"
 printf 'instance-id: konex-test\nlocal-hostname: konex-test\n' >"$seed/meta-data"

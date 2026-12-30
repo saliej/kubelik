@@ -1728,6 +1728,55 @@ other_system() {
     check "no leftovers are found" /tmp/knx/uninstall.sh --verify
 }
 
+# continue_after_reboot: run this script again whenever the machine starts.
+continue_after_reboot() {
+    echo "$failures" >/root/failures
+    cp "$0" /root/guest.sh
+    cat >/etc/systemd/system/konex-test.service <<'UNIT'
+[Unit]
+After=konex.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/guest.sh after-reboot
+StandardOutput=file:/dev/ttyS1
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl --quiet enable konex-test.service
+    # The commands for the first boot must not run again.
+    touch /etc/cloud/cloud-init.disabled
+}
+
+# benchmark_tests: how fast a new installation is.
+benchmark_tests() {
+    echo "# benchmark"
+    install -d -m 0700 "$data_dir" "$data_dir/images"
+    cp "$seed"/images/*.tar "$data_dir/images/"
+    check "installation as root" /tmp/knx/install.sh
+    wait_until_ready 0
+    check "the status is ok" status_is_ok env KNX_MODE=rootful
+    sleep 10
+    echo "baseline: memory: $(memory)"
+    python3 -B "$seed/benchmark.py" "$data_dir" 127.0.0.1:6443 || failures=$((failures + 1))
+    sleep 10
+    echo "baseline: memory afterwards: $(memory)"
+    check "the server and the runtime need less than 350 MB" memory_is_small
+    [ "$failures" -eq 0 ] || journalctl -o cat -u konex.service | tail -n 40
+}
+
+memory_is_small() {
+    local text
+    text=$(memory)
+    echo "$text"
+    awk '{ for (i = 1; i < NF; i++) if ($i ~ /^(knx|containerd|slirp4netns)$/) sum += $(i + 1) }
+        END { exit !(sum > 0 && sum < 350) }' <<<"$text"
+}
+
 # finish: report the result and end the test.
 finish() {
     if [ "$failures" -eq 0 ]; then
@@ -1740,6 +1789,13 @@ finish() {
 
 if [ "${1:-}" = after-reboot ]; then
     failures=$(cat /root/failures)
+    mountpoint --quiet "$seed" || mount -o ro /dev/disk/by-label/cidata "$seed"
+    if [ "$(cat "$seed/tests")" = chaos ]; then
+        # shellcheck source=tests/vm/chaos.sh
+        . "$seed/chaos.sh"
+        chaos_after_reboot
+        finish
+    fi
     check "pods end in order when the machine shuts down, and return" recorded_pods_return /root/out
     finish
 fi
@@ -1753,6 +1809,21 @@ if [ "$system" != debian ]; then
     other_system "$system"
     finish
 fi
+
+case $(cat "$seed/tests") in
+    benchmark)
+        benchmark_tests
+        finish
+        ;;
+    chaos)
+        # shellcheck source=tests/vm/chaos.sh
+        . "$seed/chaos.sh"
+        chaos_tests
+        echo 0 >/root/round
+        continue_after_reboot
+        power_fails
+        ;;
+esac
 
 echo "# host"
 check "cgroup v2 is in use" test -f /sys/fs/cgroup/cgroup.controllers
@@ -2008,25 +2079,6 @@ cp "$seed"/images/*.tar "$data_dir/images/"
 mkdir /root/out
 check "installation as root again" /tmp/knx/install.sh
 check "pods can record their end" recording_pods_run /root/out
-echo "$failures" >/root/failures
-cp "$0" /root/guest.sh
-cat >/etc/systemd/system/konex-test.service <<'UNIT'
-[Unit]
-After=konex.service
-SuccessAction=poweroff
-FailureAction=poweroff
-
-[Service]
-Type=oneshot
-ExecStart=/bin/bash /root/guest.sh after-reboot
-StandardOutput=file:/dev/ttyS1
-StandardError=inherit
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl --quiet enable konex-test.service
-# The commands for the first boot must not run again.
-touch /etc/cloud/cloud-init.disabled
+continue_after_reboot
 systemctl reboot
 sleep infinity
