@@ -62,13 +62,7 @@ impl Watch {
         selector: Selector,
         after: Revision,
     ) -> Result<Self, StoreError> {
-        let current = store.revision();
-        if after > current {
-            return Err(StoreError::FutureRevision {
-                requested: after,
-                current,
-            });
-        }
+        store.check_exists(after)?;
         let mut watch = Self {
             store,
             selector,
@@ -105,8 +99,9 @@ impl Watch {
 
     /// Read the next batch and advance the position.
     fn fill(&mut self) -> Result<(), StoreError> {
-        // The connection stays locked, so all three reads see the same state.
-        let connection = self.store.connection();
+        let mut reader = self.store.reader();
+        // All three reads see the same state.
+        let connection = reader.transaction()?;
         let compacted = compacted_revision(&connection)?;
         if self.position < compacted {
             return Err(StoreError::Compacted {

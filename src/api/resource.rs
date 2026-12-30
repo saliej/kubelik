@@ -1,5 +1,7 @@
 //! The resource types that the API serves.
 
+use std::sync::LazyLock;
+
 use k8s_openapi::api::admissionregistration::v1::{
     MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
@@ -1029,17 +1031,20 @@ impl Resource {
     }
 
     /// The names of all groups except the core group.
-    pub fn groups() -> Vec<&'static str> {
-        let mut groups: Vec<_> = RESOURCES
-            .iter()
-            .map(|resource| resource.group)
-            .chain([NEW_EVENTS.group, USAGE_GROUP])
-            .chain(REVIEWS.iter().map(|review| review.group))
-            .filter(|group| !group.is_empty())
-            .collect();
-        groups.sort_unstable();
-        groups.dedup();
-        groups
+    pub fn groups() -> &'static [&'static str] {
+        static GROUPS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+            let mut groups: Vec<_> = RESOURCES
+                .iter()
+                .map(|resource| resource.group)
+                .chain([NEW_EVENTS.group, USAGE_GROUP])
+                .chain(REVIEWS.iter().map(|review| review.group))
+                .filter(|group| !group.is_empty())
+                .collect();
+            groups.sort_unstable();
+            groups.dedup();
+            groups
+        });
+        &GROUPS
     }
 
     /// The version of the type.

@@ -440,17 +440,26 @@ impl Types {
 
     /// The names of all groups except the core group, the most important one first.
     pub fn groups(&self) -> Vec<&'static str> {
-        let custom = self
-            .custom
-            .iter()
-            .map(|definition| definition.stored().group);
-        let remotes = self.remotes.iter().map(|remote| remote.group);
-        let groups = Resource::groups().into_iter().chain(custom).chain(remotes);
-        let mut groups: Vec<_> = groups.collect();
+        let mut groups: Vec<_> = self.group_names().collect();
         groups.sort_by_cached_key(|group| (std::cmp::Reverse(self.priority(group)), *group));
         groups.dedup();
         groups.retain(|group| !self.versions(group).is_empty());
         groups
+    }
+
+    /// The same name as in the list of groups, if it is there.
+    pub(crate) fn group(&self, name: &str) -> Option<&'static str> {
+        let found = self.group_names().find(|group| *group == name);
+        found.filter(|group| !self.versions(group).is_empty())
+    }
+
+    /// Can contain duplicates and groups without a version.
+    fn group_names(&self) -> impl Iterator<Item = &'static str> {
+        let custom = self.custom.iter();
+        let custom = custom.map(|definition| definition.stored().group);
+        let remotes = self.remotes.iter().map(|remote| remote.group);
+        let own = Resource::groups().iter().copied();
+        own.chain(custom).chain(remotes)
     }
 
     fn priority(&self, group: &str) -> i64 {

@@ -23,6 +23,9 @@ documents. This decision records how the store in `src/datastore/` works.
 - **Durability.** SQLite runs in WAL mode with `synchronous=FULL`, which syncs every commit.
 - **Ownership.** One process owns the datastore through a lock file. Files are created with mode
   `0600`, and the directory with `0700` if the store creates it.
+- **Reads.** Four connections only read, so that a read does not wait until a change is on the disk.
+  A reader can see a change a moment before the server announces its revision. Whoever compares a
+  revision with the latest one therefore waits for the running change first.
 - **Snapshots.** `VACUUM INTO` copies a consistent state while writes continue. The copy is checked
   and synced before it gets its final name.
 - **Restore.** The snapshot is checked, copied, and put in place by a rename. If this is
@@ -35,8 +38,7 @@ documents. This decision records how the store in `src/datastore/` works.
 - SQLite is the first C code in the project. Development builds need a C compiler. Release builds
   use a pinned Zig, downloaded by `scripts/build-release.sh`, as the musl C compiler for both
   architectures.
-- All calls block and share one connection. The API server must run them on blocking threads. A
-  separate read connection can be added if measurements show a need.
+- All calls block. The API server must run them on blocking threads.
 - The event log holds each changed document before and after the change until compaction, which the
   server does regularly.
 - SQLite's integrity check finds structural damage, but not every changed byte inside a document,
@@ -45,6 +47,9 @@ documents. This decision records how the store in `src/datastore/` works.
 
 ## Alternatives considered
 
+- **One connection for everything:** used until the benchmark of ADR 0051 existed. While 100 Pods
+  started on two CPUs, one of 100 reads took longer than 150 ms, because reads waited for changes and
+  for each other.
 - **Only sending events from memory:** rejected. A watch could not resume after a reconnect or a
   restart without listing everything again.
 - **A musl cross toolchain from the distribution:** rejected. Versions differ between systems,

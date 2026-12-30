@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -375,7 +376,12 @@ fn secrets_are_encrypted_on_the_disk() {
         .create(&pod("a", "web"), json!("visible"))
         .expect("create");
     let check = |store: &Store| {
-        let list = |at| store.list_part(&selector, at, ("", "")).expect("list");
+        let list = |at| {
+            store
+                .list_part(&selector, at, ("", ""), None)
+                .expect("list")
+                .0
+        };
         assert_eq!(list(None).items, std::slice::from_ref(&second));
         assert_eq!(
             list(Some(first.revision)).items,
@@ -473,7 +479,11 @@ fn lists_can_show_an_earlier_revision() {
     store.create(&pod("y", "a"), json!({})).expect("create");
     let selector = pods(Some("x"));
     let states = |store: &Store| {
-        let list = |at| store.list_part(&selector, Some(at), ("", ""));
+        let list = |at| {
+            store
+                .list_part(&selector, Some(at), ("", ""), None)
+                .map(|(list, _)| list)
+        };
         (3..=9)
             .map(|at| list(at).expect("list"))
             .collect::<Vec<_>>()
@@ -494,17 +504,74 @@ fn lists_can_show_an_earlier_revision() {
     remember();
     assert_eq!(states(&store), expected);
 
-    let part = store.list_part(&selector, Some(4), ("x", "b"));
-    assert_eq!(part.expect("list").items, expected[1].items[2..]);
-    let future = store.list_part(&selector, Some(10), ("", ""));
+    let part = store.list_part(&selector, Some(4), ("x", "b"), None);
+    assert_eq!(part.expect("list").0.items, expected[1].items[2..]);
+    let future = store.list_part(&selector, Some(10), ("", ""), None);
     assert!(matches!(future, Err(StoreError::FutureRevision { .. })));
     store.compact(5).expect("compact");
-    let list = |at| store.list_part(&selector, Some(at), ("", ""));
+    let list = |at| {
+        store
+            .list_part(&selector, Some(at), ("", ""), None)
+            .map(|(list, _)| list)
+    };
     assert!(matches!(list(4), Err(StoreError::Compacted { .. })));
     assert_eq!(list(5).expect("list"), expected[2]);
 }
 
 /// Overwrite everything after the first page, which holds the header.
+#[test]
+fn a_list_can_have_a_limit() {
+    let store = Fixture::new().open();
+    for (namespace, name) in [("x", "a"), ("x", "b"), ("x", "c"), ("y", "a")] {
+        store
+            .create(&pod(namespace, name), json!({}))
+            .expect("create");
+    }
+    let config = ResourceKey::new("", "configmaps", "x", "d");
+    store.create(&config, json!({})).expect("create");
+    let list = |namespace, at, after, limit| {
+        let list = store.list_part(&pods(namespace), at, after, Some(limit));
+        let (list, missing) = list.expect("list");
+        let names = list.items.into_iter().map(|object| object.key.name);
+        (names.collect::<Vec<_>>().concat(), missing)
+    };
+    let start = ("", "");
+    assert_eq!(list(None, None, start, 2), ("ab".to_owned(), 2));
+    assert_eq!(list(Some("x"), None, start, 2), ("ab".to_owned(), 1));
+    assert_eq!(list(Some("x"), None, start, 3), ("abc".to_owned(), 0));
+    assert_eq!(list(None, Some(5), ("x", "b"), 1), ("c".to_owned(), 1));
+    assert_eq!(list(None, None, ("x", "c"), 9), ("a".to_owned(), 0));
+    // An earlier state can need all objects.
+    assert_eq!(list(None, Some(3), start, 1), ("abc".to_owned(), 0));
+}
+
+/// Readers have their own connections, and can see a change before it is announced.
+#[test]
+fn what_was_read_can_be_watched() {
+    let store = Fixture::new().open();
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                let mut last = 0;
+                while !is_done.load(Ordering::Relaxed) {
+                    let list = store.list(&pods(None)).expect("list");
+                    assert!(list.revision >= last);
+                    assert_eq!(list.items.len() as i64, list.revision);
+                    last = list.revision;
+                    store.watch(pods(None), last).expect("watch");
+                }
+            });
+        }
+        for index in 0..300 {
+            let key = pod("a", &index.to_string());
+            store.create(&key, json!({})).expect("create");
+            assert!(store.get(&key).expect("get").is_some());
+        }
+        is_done.store(true, Ordering::Relaxed);
+    });
+}
+
 fn corrupt_pages(path: &Path) {
     let file = fs::OpenOptions::new()
         .write(true)

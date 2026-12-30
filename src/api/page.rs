@@ -12,7 +12,7 @@ use crate::datastore::{Revision, StoreError};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Page {
     /// How many objects there may be. `None` if there is no limit.
-    limit: Option<usize>,
+    pub(super) limit: Option<usize>,
     /// The state of the list. `None` means the current one.
     pub(super) revision: Option<Revision>,
     /// The state must not be older than this one.
@@ -62,10 +62,16 @@ impl Page {
         Self { oldest, ..self }
     }
 
-    /// Take what belongs to this part from the objects that come after the part before.
-    pub(super) fn cut(&self, mut items: Vec<Value>, revision: Revision, is_all: bool) -> Listed {
+    /// Take what belongs to this part from the objects that come after the part before. `missing`
+    /// says how many more there are after them, unless the list has a filter.
+    pub(super) fn cut(
+        &self,
+        mut items: Vec<Value>,
+        revision: Revision,
+        missing: Option<usize>,
+    ) -> Listed {
         let limit = self.limit.unwrap_or(usize::MAX);
-        let remaining = items.len().saturating_sub(limit);
+        let remaining = items.len().saturating_sub(limit) + missing.unwrap_or_default();
         items.truncate(limit);
         let last = items.last().filter(|_| remaining > 0);
         let next = last.map(|last| {
@@ -73,7 +79,7 @@ impl Page {
             token(Some(revision), namespace, name(last))
         });
         Listed {
-            remaining: (next.is_some() && is_all).then_some(remaining),
+            remaining: (next.is_some() && missing.is_some()).then_some(remaining),
             next,
             items,
             revision,

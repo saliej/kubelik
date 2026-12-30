@@ -3,7 +3,8 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{self, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, ffi, params,
@@ -20,6 +21,10 @@ use super::{Revision, StoreError};
 
 /// Marks the file as a Konex datastore ("KNEX").
 const APPLICATION_ID: i64 = 0x4b4e_4558;
+/// How many reads can run at the same time.
+const READERS: usize = 4;
+/// How much each of them remembers, in KiB if negative. The system has the file in memory as well.
+const READER_CACHE: i64 = -512;
 pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Entry N upgrades schema version N to N + 1. Released entries must never change.
@@ -131,7 +136,7 @@ pub struct ObjectList {
     pub items: Vec<Object>,
 }
 
-/// Handle to the open datastore. Clones share the same connection.
+/// Handle to the open datastore. Clones share the same connections.
 #[derive(Clone)]
 pub struct Store {
     pub(super) inner: Arc<Inner>,
@@ -141,10 +146,13 @@ pub struct Store {
 
 pub(super) struct Inner {
     pub(super) path: PathBuf,
+    /// They close before the other connection, which then tidies up the files.
+    readers: Readers,
+    /// The only one that writes.
     connection: Mutex<Connection>,
     /// For the documents of Secrets.
     pub(super) keys: Keyring,
-    /// Latest committed revision, for waking watches.
+    /// Latest committed revision, for waking watches. Readers can see a newer one for a moment.
     head: Mutex<Revision>,
     changed: Condvar,
     /// The same revision, for async code.
@@ -190,10 +198,12 @@ impl Store {
         }
         encrypt_old_secrets(&mut connection, &keys).map_err(|error| corruption(error, path))?;
         let head = current_revision(&connection)?;
+        let readers = Readers::open(path)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 path: path.to_path_buf(),
+                readers,
                 connection: Mutex::new(connection),
                 keys,
                 head: Mutex::new(head),
@@ -256,6 +266,19 @@ impl Store {
     /// Latest committed revision. Zero means that nothing was ever written.
     pub fn revision(&self) -> Revision {
         *guard(&self.inner.head)
+    }
+
+    /// Fails if this revision does not exist yet.
+    pub(crate) fn check_exists(&self, requested: Revision) -> Result<(), StoreError> {
+        if requested > self.revision() {
+            // A reader can have seen it already. Then the writer is about to announce it.
+            drop(self.connection());
+            let current = self.revision();
+            if requested > current {
+                return Err(StoreError::FutureRevision { requested, current });
+            }
+        }
+        Ok(())
     }
 
     /// Follow the latest revision from async code.
@@ -366,22 +389,23 @@ impl Store {
     }
 
     pub fn get(&self, key: &ResourceKey) -> Result<Option<Object>, StoreError> {
-        self.observe(self.find(&self.connection(), key))
+        self.observe(self.find(&self.reader(), key))
     }
 
     pub fn list(&self, selector: &Selector) -> Result<ObjectList, StoreError> {
-        self.list_part(selector, None, ("", ""))
+        Ok(self.list_part(selector, None, ("", ""), None)?.0)
     }
 
     /// List the objects that come after a namespace and a name, optionally as of an earlier
-    /// revision.
+    /// revision. With a limit, the list can end early. The number says how many objects are missing.
     pub fn list_part(
         &self,
         selector: &Selector,
         at: Option<Revision>,
         after: (&str, &str),
-    ) -> Result<ObjectList, StoreError> {
-        self.observe(self.read_part(selector, at, after))
+        limit: Option<usize>,
+    ) -> Result<(ObjectList, usize), StoreError> {
+        self.observe(self.read_part(selector, at, after, limit))
     }
 
     fn read_part(
@@ -389,15 +413,21 @@ impl Store {
         selector: &Selector,
         at: Option<Revision>,
         after: (&str, &str),
-    ) -> Result<ObjectList, StoreError> {
-        // The connection is locked for all reads, so they see the same revision.
-        let connection = self.connection();
-        let items = connection
+        limit: Option<usize>,
+    ) -> Result<(ObjectList, usize), StoreError> {
+        let mut reader = self.reader();
+        // All reads see the same revision.
+        let connection = reader.transaction()?;
+        let current = current_revision(&connection)?;
+        // Changes to undo can add and remove objects.
+        let limit = limit.filter(|_| at.is_none_or(|requested| requested == current));
+        let maximum = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
+        let items: Vec<_> = connection
             .prepare_cached(
                 "SELECT api_group, resource, namespace, name, revision, value FROM objects
                  WHERE api_group = ?1 AND resource = ?2 AND (?3 IS NULL OR namespace = ?3)
                    AND (namespace, name) > (?4, ?5)
-                 ORDER BY namespace, name",
+                 ORDER BY namespace, name LIMIT ?6",
             )?
             .query_and_then(
                 params![
@@ -405,12 +435,16 @@ impl Store {
                     selector.resource,
                     selector.namespace,
                     after.0,
-                    after.1
+                    after.1,
+                    maximum
                 ],
                 |row| read_object(row, &self.inner.keys),
             )?
             .collect::<Result<_, _>>()?;
-        let current = current_revision(&connection)?;
+        let missing = match items.last() {
+            Some(last) if limit == Some(items.len()) => count_after(&connection, selector, last)?,
+            _ => 0,
+        };
         let list = ObjectList {
             revision: at.unwrap_or(current),
             items,
@@ -420,9 +454,10 @@ impl Store {
                 Err(StoreError::FutureRevision { requested, current })
             }
             Some(requested) if requested < current => {
-                undo_changes(&connection, &self.inner.keys, selector, after, list)
+                let list = undo_changes(&connection, &self.inner.keys, selector, after, list)?;
+                Ok((list, 0))
             }
-            _ => Ok(list),
+            _ => Ok((list, missing)),
         }
     }
 
@@ -434,7 +469,7 @@ impl Store {
     ) -> Result<Vec<Object>, StoreError> {
         // No name contains the last character.
         let end = format!("{prefix}\u{10ffff}");
-        self.connection()
+        self.reader()
             .prepare_cached(
                 "SELECT api_group, resource, namespace, name, revision, value FROM objects
                  WHERE api_group = ?1 AND resource = ?2 AND namespace = ?3
@@ -485,8 +520,13 @@ impl Store {
         self.observe(snapshot::create(&self.inner.path, destination))
     }
 
-    pub(super) fn connection(&self) -> MutexGuard<'_, Connection> {
+    fn connection(&self) -> MutexGuard<'_, Connection> {
         guard(&self.inner.connection)
+    }
+
+    /// A connection that does not wait for changes. It sees all that were announced.
+    pub(super) fn reader(&self) -> MutexGuard<'_, Connection> {
+        self.inner.readers.get()
     }
 
     /// Wait until the head passes `revision` or the timeout ends.
@@ -620,6 +660,43 @@ impl Store {
     }
 }
 
+/// Connections that only read. A change, which has to reach the disk, does not delay them.
+struct Readers {
+    connections: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl Readers {
+    fn open(path: &Path) -> Result<Self, StoreError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let open = |_| -> Result<_, StoreError> {
+            let connection = Connection::open_with_flags(path, flags)?;
+            connection.pragma_update(None, "cache_size", READER_CACHE)?;
+            Ok(Mutex::new(connection))
+        };
+        Ok(Self {
+            connections: (0..READERS).map(open).collect::<Result<_, _>>()?,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    /// Get one that is free, or wait.
+    fn get(&self) -> MutexGuard<'_, Connection> {
+        let free = self
+            .connections
+            .iter()
+            .find_map(|connection| match connection.try_lock() {
+                Ok(connection) => Some(connection),
+                Err(sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(sync::TryLockError::WouldBlock) => None,
+            });
+        free.unwrap_or_else(|| {
+            let next = self.next.fetch_add(1, Ordering::Relaxed);
+            guard(&self.connections[next % self.connections.len()])
+        })
+    }
+}
+
 /// Lock without regard to poisoning: an unfinished transaction rolls back when a panic unwinds,
 /// so the protected data stays consistent.
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -644,6 +721,31 @@ pub(super) fn current_revision(connection: &Connection) -> Result<Revision, Stor
     Ok(connection
         .prepare_cached("SELECT revision FROM state")?
         .query_row([], |row| row.get(0))?)
+}
+
+/// The number of selected objects after this one.
+fn count_after(
+    connection: &Connection,
+    selector: &Selector,
+    last: &Object,
+) -> Result<usize, StoreError> {
+    let count: i64 = connection
+        .prepare_cached(
+            "SELECT count(*) FROM objects
+             WHERE api_group = ?1 AND resource = ?2 AND (?3 IS NULL OR namespace = ?3)
+               AND (namespace, name) > (?4, ?5)",
+        )?
+        .query_row(
+            params![
+                selector.group,
+                selector.resource,
+                selector.namespace,
+                last.key.namespace,
+                last.key.name
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(usize::try_from(count).unwrap_or_default())
 }
 
 /// Turn the present objects into those that existed at the revision of the list.

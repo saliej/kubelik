@@ -676,20 +676,22 @@ impl Registry {
         page: &Page,
     ) -> Result<Listed, ApiError> {
         let rules = self.rules(scope.resource)?;
-        let current = self.store.revision();
-        if let Some(requested) = page.oldest.filter(|oldest| *oldest > current) {
-            return Err(StoreError::FutureRevision { requested, current }.into());
+        if let Some(oldest) = page.oldest {
+            self.store.check_exists(oldest)?;
         }
         let after = page.after.as_ref();
         let after = after.map_or(("", ""), |(namespace, name)| (namespace, name));
-        let list = self
+        // Only the filter knows how many objects it needs.
+        let limit = page.limit.filter(|_| filter.is_empty());
+        let (list, missing) = self
             .store
-            .list_part(&scope.selector(), page.revision, after)
+            .list_part(&scope.selector(), page.revision, after, limit)
             .map_err(|error| page.explain(error))?;
         let documents = list.items.into_iter().map(to_document).collect();
         let documents = self.present_with(&rules, documents)?.into_iter();
         let documents = documents.filter(|document| filter.matches(document));
-        Ok(page.cut(documents.collect(), list.revision, filter.is_empty()))
+        let remaining = filter.is_empty().then_some(missing);
+        Ok(page.cut(documents.collect(), list.revision, remaining))
     }
 
     pub fn watch(&self, scope: &Scope, after: Revision) -> Result<Watch, ApiError> {

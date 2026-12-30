@@ -244,8 +244,7 @@ fn kind_of(types: &Types, method: &Method, uri: &Uri) -> RequestKind {
     } = &action.target
     {
         let (plural, subresource) = resource.split_once('/').unwrap_or((resource, ""));
-        let mut groups = types.groups().into_iter();
-        kind.group = groups.find(|name| name == group).unwrap_or_default();
+        kind.group = types.group(group).unwrap_or_default();
         // For reviews and usage as well, which are not in the list of types.
         kind.version = Resource::version_of(kind.group);
         if let Some(remote) = aggregation::remote(types, uri.path()) {
