@@ -502,6 +502,9 @@ impl Store {
 
     /// Forget the events up to and including `revision`. Stored objects are not affected.
     pub fn compact(&self, revision: Revision) -> Result<(), StoreError> {
+        if self.dry_run {
+            return Ok(());
+        }
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = current_revision(&transaction)?;

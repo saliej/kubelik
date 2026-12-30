@@ -286,6 +286,21 @@ fn invalid_objects_are_rejected_with_the_fields() {
             "spec.securityContext.sysctls[4].name",
         ],
     );
+    check(
+        |pod| {
+            pod["spec"]["volumes"] = json!([
+                {"name": "a", "hostPath": {}},
+                {"name": "b", "hostPath": {"path": "/a/../b"}},
+                {"name": "c", "hostPath": {"path": "/a", "type": "Folder"}},
+                {"name": "d", "hostPath": {"path": "/a", "type": "Directory"}},
+            ]);
+        },
+        &[
+            "spec.volumes[0].hostPath.path",
+            "spec.volumes[1].hostPath.path",
+            "spec.volumes[2].hostPath.type",
+        ],
+    );
     assert_eq!(fixture.names(&pods("default"), "", ""), [""; 0]);
 }
 
@@ -818,7 +833,9 @@ fn many_owners_do_not_take_long() {
         });
         entries.collect::<Vec<_>>()
     };
-    let start = std::time::Instant::now();
+    // Unlike the time of a clock, this does not depend on what else the computer does.
+    let used = || rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime).tv_sec;
+    let start = used();
     for operation in ["Update", "Apply"] {
         let document = json!({
             "metadata": {"name": "a", "managedFields": entries(operation)},
@@ -839,7 +856,7 @@ fn many_owners_do_not_take_long() {
             .patch(&configs, "a", Part::Main, kind, &config, validation);
         result.expect("apply");
     }
-    assert!(start.elapsed() < std::time::Duration::from_secs(8));
+    assert!(used() - start < 8);
 }
 
 #[test]
@@ -1003,6 +1020,23 @@ fn deployment(name: &str) -> Value {
             },
         },
     })
+}
+
+#[test]
+fn labels_of_selectors_are_checked() {
+    let fixture = Fixture::new();
+    let selector = json!({"matchLabels": {"a b": "c"}});
+    let mut workload = deployment("web");
+    workload["spec"]["selector"] = selector.clone();
+    workload["spec"]["template"]["metadata"]["labels"] = json!({"a b": "c"});
+    let error = fixture.try_create(&scope("deployments", Some("default")), workload);
+    assert!(fields(&error.expect_err("invalid")).contains(&"spec.selector.matchLabels"));
+    let budget = json!({"metadata": {"name": "web"}, "spec": {"selector": selector}});
+    let error = fixture.try_create(&scope("poddisruptionbudgets", Some("default")), budget);
+    assert_eq!(
+        fields(&error.expect_err("invalid")),
+        ["spec.selector.matchLabels"]
+    );
 }
 
 #[test]
@@ -1515,7 +1549,23 @@ fn stateful_and_daemon_sets_have_defaults_and_rules() {
         set.as_object_mut().expect("object").remove("kind");
         set
     };
-    let mut document = set(json!({"volumeClaimTemplates": [{"metadata": {"name": "data"}}]}));
+    let templates = json!({"volumeClaimTemplates": [{"metadata": {"name": "Data"}}]});
+    let error = fixture.try_create(&stateful_sets, set(templates));
+    assert_eq!(
+        fields(&error.expect_err("invalid")),
+        [
+            "spec.template.spec.volumes[0].name",
+            "spec.volumeClaimTemplates[0].metadata.name",
+            "spec.volumeClaimTemplates[0].spec.accessModes",
+            "spec.volumeClaimTemplates[0].spec.resources[storage]",
+        ]
+    );
+    let claim = json!({
+        "accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": "1Gi"}},
+    });
+    let template = json!({"metadata": {"name": "data"}, "spec": claim});
+    let mut document = set(json!({"volumeClaimTemplates": [template]}));
     let mount = json!([{"name": "data", "mountPath": "/data"}]);
     document["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] = mount;
     let created = fixture.create(&stateful_sets, document);
@@ -1643,6 +1693,18 @@ fn services_get_addresses_and_ports() {
     let patch = json!({"spec": {"externalTrafficPolicy": "Local"}});
     let changed = fixture.merge(&services, "first", &patch).expect("change");
     assert!(changed["spec"]["healthCheckNodePort"].is_i64());
+    for port in [
+        json!(80),
+        json!(node_port),
+        changed["spec"]["healthCheckNodePort"].clone(),
+    ] {
+        let spec = json!({
+            "type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": port,
+        });
+        let error = fixture.try_create(&services, service("other", spec));
+        let error = error.expect_err("invalid port");
+        assert_eq!(fields(&error), ["spec.healthCheckNodePort"], "{port}");
+    }
     let patch = json!({"spec": {"type": "ClusterIP"}});
     let changed = fixture.merge(&services, "first", &patch).expect("change");
     assert_eq!(changed["spec"]["clusterIP"], address);

@@ -459,6 +459,7 @@ impl Ca {
                 && validity.not_before.to_datetime() <= now
                 && validity.not_after.to_datetime() >= renew_at
                 && common_name(certificate) == Some(&profile.common_name)
+                && organization(certificate) == profile.organization
                 && hosts(certificate) == profile.hosts
         })
         .unwrap_or(false)
@@ -503,6 +504,11 @@ fn common_name<'a>(certificate: &'a X509Certificate<'_>) -> Option<&'a str> {
         .next()?
         .as_str()
         .ok()
+}
+
+fn organization<'a>(certificate: &'a X509Certificate<'_>) -> Option<&'a str> {
+    let mut names = certificate.subject().iter_organization();
+    names.next()?.as_str().ok()
 }
 
 fn hosts(certificate: &X509Certificate<'_>) -> BTreeSet<String> {

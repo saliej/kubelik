@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 
 use super::document::{at, is_deleting, items, name, parse_timestamp, set_default, text};
 use super::error::Cause;
-use super::selector::matches_labels;
-use super::validation::{SUBDOMAIN_RULE, is_dns_subdomain, is_qualified_name, one_of, quantity};
+use super::validation::{
+    SUBDOMAIN_RULE, is_dns_subdomain, is_qualified_name, one_of, quantity, validate_selector,
+};
 
 pub(super) const GROUP: &str = "storage.k8s.io";
 const DEFAULT_ANNOTATION: &str = "storageclass.kubernetes.io/is-default-class";
@@ -23,6 +24,15 @@ const ACCESS_MODES: [&str; 4] = [
     "ReadWriteMany",
     "ReadWriteOnce",
     "ReadWriteOncePod",
+];
+const PATH_TYPES: [&str; 7] = [
+    "BlockDevice",
+    "CharDevice",
+    "Directory",
+    "DirectoryOrCreate",
+    "File",
+    "FileOrCreate",
+    "Socket",
 ];
 const VOLUME_MODES: [&str; 2] = ["Block", "Filesystem"];
 const IMMUTABLE: &str = "field is immutable";
@@ -98,17 +108,7 @@ pub(super) fn validate_volume(volume: &Value, causes: &mut Vec<Cause>) {
         }
     }
     for (kind, source) in sources(volume).filter(|(kind, _)| ["hostPath", "local"].contains(kind)) {
-        let field = format!("spec.{kind}.path");
-        let path = text(source, &["path"]);
-        if path.is_empty() {
-            causes.push(Cause::required(field, ""));
-        } else if path.split('/').any(|part| part == "..") {
-            causes.push(Cause::invalid(
-                field,
-                &source["path"],
-                "must not contain '..'",
-            ));
-        }
+        validate_path(source, &format!("spec.{kind}"), causes);
         if kind == "local" && at(spec, &["nodeAffinity", "required"]).is_null() {
             let detail = "Local volume requires node affinity";
             causes.push(Cause::required("spec.nodeAffinity", detail));
@@ -158,6 +158,28 @@ pub(super) fn validate_claim(claim: &Value, causes: &mut Vec<Cause>) {
     validate_claim_spec(at(claim, &["spec"]), "spec", causes);
 }
 
+/// Check the path of a volume on the node, and what has to be there.
+pub(super) fn validate_path(source: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let path = text(source, &["path"]);
+    let path_field = format!("{field}.path");
+    if path.is_empty() {
+        causes.push(Cause::required(path_field, ""));
+    } else if path.split('/').any(|part| part == "..") {
+        let detail = "must not contain '..'";
+        causes.push(Cause::invalid(path_field, &source["path"], detail));
+    }
+    // Volumes of the type `local` do not have this field.
+    if source["type"] != "" {
+        one_of(
+            source,
+            &["type"],
+            &format!("{field}.type"),
+            &PATH_TYPES,
+            causes,
+        );
+    }
+}
+
 /// Check the specification of a claim, which can also be part of a template.
 pub(super) fn validate_claim_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
     validate_common(spec, field, causes);
@@ -170,10 +192,7 @@ pub(super) fn validate_claim_spec(spec: &Value, field: &str, causes: &mut Vec<Ca
         causes.push(Cause::invalid(request_field, requested, detail));
     }
     let selector = at(spec, &["selector"]);
-    if let Err(error) = matches_labels(selector, &Value::Null) {
-        let field = format!("{field}.selector");
-        causes.push(Cause::invalid(field, selector, &error));
-    }
+    validate_selector(selector, &format!("{field}.selector"), causes);
 }
 
 /// Check what volumes and claims have in common.

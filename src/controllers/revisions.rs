@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::recorder::hash;
 use super::{Pass, controller_uid, namespace, number, owner_reference, scope_of, uid};
-use crate::api::document::{at, is_deleting, name, text};
+use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::{
     ApiError, CONTROLLER_REVISIONS, DeleteOptions, FieldValidation, Part, Resource, matches_labels,
 };
@@ -29,7 +29,10 @@ pub(super) fn claim(pass: &Pass, owner: &Value, all: &[Value]) -> Result<Vec<Val
                 && matches_labels(selector, at(revision, &["metadata", "labels"]))
                     .unwrap_or(false) =>
             {
-                let patch = json!({"metadata": {"ownerReferences": [owner_reference(owner)]}});
+                let mut owners = items(at(revision, &["metadata", "ownerReferences"])).to_vec();
+                owners.retain(|entry| entry["uid"] != uid(owner));
+                owners.push(owner_reference(owner));
+                let patch = json!({"metadata": {"ownerReferences": owners}});
                 own.push(pass.patch(&CONTROLLER_REVISIONS, revision, Part::Main, patch)?);
             }
             _ => {}

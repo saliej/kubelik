@@ -2197,6 +2197,44 @@ fn important_pods_replace_others() {
 }
 
 #[test]
+fn pods_that_have_to_go_are_counted_once() {
+    let cluster = Cluster::empty();
+    for name in ["node-1", "node-2"] {
+        cluster.add_node(name, json!({}));
+    }
+    for (name, value) in [("high", 1000), ("middle", 20), ("low", 10)] {
+        let class = json!({"metadata": {"name": name}, "value": value});
+        cluster.create(&PRIORITY_CLASSES, class);
+    }
+    let create = |name: &str, class: &str, cpu: &str, node: Option<&str>| {
+        let mut spec = container(&json!({"cpu": cpu}));
+        if !class.is_empty() {
+            spec["priorityClassName"] = class.into();
+        }
+        if let Some(node) = node {
+            spec["nodeName"] = node.into();
+        }
+        cluster.create(&PODS, pod(name, &spec));
+    };
+    create("large", "low", "2", Some("node-1"));
+    create("important", "middle", "1", Some("node-2"));
+    create("small", "", "1", Some("node-2"));
+    cluster.settle();
+    // Both find a place on the first node when the large Pod is gone.
+    create("first", "high", "1500m", None);
+    create("second", "high", "500m", None);
+    cluster.settle();
+    let is_deleting =
+        |name: &str| cluster.get(&PODS, name)["metadata"]["deletionTimestamp"].is_string();
+    assert!(is_deleting("large") && !is_deleting("important"));
+    assert!(!is_deleting("small"));
+    cluster.run(|_| {});
+    for name in ["first", "second"] {
+        assert_eq!(cluster.get(&PODS, name)["spec"]["nodeName"], "node-1");
+    }
+}
+
+#[test]
 fn some_pods_never_replace_others() {
     let cluster = Cluster::new();
     let class = json!({

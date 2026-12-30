@@ -8,6 +8,7 @@ use super::document::{at, items, text};
 use super::error::Cause;
 use super::rbac;
 use super::resource::{API_SERVICES, IP_ADDRESSES, NAMESPACES, Resource};
+use super::selector::matches_labels;
 
 const LABEL_RULE: &str = "must consist of at most 63 lower case alphanumeric characters or '-', \
                           and must start and end with an alphanumeric character";
@@ -140,6 +141,15 @@ pub(super) fn labels(labels: &Value, field: &str, causes: &mut Vec<Cause>) {
                  start and end with an alphanumeric character",
             ));
         }
+    }
+}
+
+/// Check a selector with `matchLabels` and `matchExpressions`. It can be missing.
+pub(super) fn validate_selector(selector: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let expected = at(selector, &["matchLabels"]);
+    labels(expected, &format!("{field}.matchLabels"), causes);
+    if let Err(error) = matches_labels(selector, &Value::Null) {
+        causes.push(Cause::invalid(field, selector, &error));
     }
 }
 

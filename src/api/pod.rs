@@ -505,6 +505,9 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
         validate_file_source(&volume[kind], &format!("{field}.{kind}"), name, causes);
     }
     storage::validate_pod_volume(volume, field, causes);
+    if volume["hostPath"].is_object() {
+        storage::validate_path(&volume["hostPath"], &format!("{field}.hostPath"), causes);
+    }
     let projected = &volume["projected"];
     let field = format!("{field}.projected");
     validate_mode(projected, "defaultMode", &field, causes);

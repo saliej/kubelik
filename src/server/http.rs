@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER, UPGRADE,
+};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -152,6 +154,7 @@ async fn handle(
         };
         telemetry.count_request(kind.clone(), code, duration);
     };
+    let has_certificate = !identity.is_anonymous();
     // A client certificate takes precedence over a token.
     let mut identity = match bearer_token(&request) {
         Some(token) if identity.is_anonymous() => match identify(&state, token).await {
@@ -169,15 +172,15 @@ async fn handle(
         },
         _ => identity,
     };
-    let allowed = check(
-        &state,
-        identity.clone(),
-        &method,
-        request.uri().clone(),
-        request.headers(),
-    );
     let sender = identity.clone();
-    let mut response = match allowed.await {
+    let allowed = if has_certificate && is_foreign(&request) {
+        let message = "a page of another site cannot use the client certificate of a browser";
+        Err(ApiError::new(403, "Forbidden", message))
+    } else {
+        let (uri, headers) = (request.uri().clone(), request.headers());
+        check(&state, identity.clone(), &method, uri, headers).await
+    };
+    let mut response = match allowed {
         Ok(user) => {
             identity = user.clone();
             request.extensions_mut().insert(user);
@@ -206,6 +209,16 @@ async fn handle(
         "request"
     );
     response
+}
+
+/// Whether a browser sends this for a page of another site, and it does more than read. Browsers add
+/// client certificates to such requests without asking. Other programs do not send this header.
+fn is_foreign(request: &Request) -> bool {
+    let headers = request.headers();
+    let site = headers.get("sec-fetch-site").map(HeaderValue::as_bytes);
+    let reads = [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method())
+        && !headers.contains_key(UPGRADE);
+    !reads && matches!(site, Some(b"cross-site" | b"same-site"))
 }
 
 /// Subresources whose requests can take any time.

@@ -86,6 +86,11 @@ pub(super) fn apply(resource: &Resource, object: &Value, scale: &Value) -> Resul
             return Err(ApiError::changed(resource, name));
         }
     }
+    let namespace = text(scale, &["metadata", "namespace"]);
+    if !namespace.is_empty() && namespace != text(object, &["metadata", "namespace"]) {
+        let message = "the namespace of the object does not match the namespace of the request";
+        return Err(ApiError::bad_request(message));
+    }
     let mut new = object.clone();
     let custom = resource.custom.as_ref();
     let Some(scale) = custom.and_then(|custom| custom.scale.as_ref()) else {

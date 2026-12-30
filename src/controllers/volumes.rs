@@ -101,7 +101,7 @@ impl Storage {
     }
 
     /// A volume that was already set aside for a claim.
-    fn reserved(&self, claim: &Value) -> Option<&Value> {
+    pub(super) fn reserved(&self, claim: &Value) -> Option<&Value> {
         let own = |volume: &&Value| {
             !is_deleting(volume)
                 && refers_to(volume, claim)

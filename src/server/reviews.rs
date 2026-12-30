@@ -261,10 +261,13 @@ pub(super) fn issue(
     if grant.audiences.is_empty() {
         grant.audiences.push(ISSUER.to_owned());
     }
-    let token = state
-        .authority
-        .tokens
-        .issue(&grant, OffsetDateTime::now_utc())?;
+    // A request that is only tried must not give access to anything.
+    let token = if state.registry.store().is_dry_run() {
+        String::new()
+    } else {
+        let tokens = &state.authority.tokens;
+        tokens.issue(&grant, OffsetDateTime::now_utc())?
+    };
     Ok(json!({
         "kind": "TokenRequest",
         "apiVersion": "authentication.k8s.io/v1",

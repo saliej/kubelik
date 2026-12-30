@@ -6,7 +6,8 @@ use super::document::{at, items, object_mut, set_default, text};
 use super::error::Cause;
 use super::pod;
 use super::selector::{matches_labels, selector_of};
-use super::validation::{labels, not_negative, one_of};
+use super::storage::validate_claim_spec;
+use super::validation::{is_dns_label, labels, not_negative, one_of};
 
 const TEMPLATE: &str = "spec.template";
 
@@ -129,6 +130,8 @@ fn validate_spec(spec: &Value, selector: &Value, pod_spec: &Value, causes: &mut 
     if is_empty {
         causes.push(Cause::required("spec.selector", ""));
     } else {
+        let field = "spec.selector.matchLabels";
+        labels(&selector["matchLabels"], field, causes);
         match matches_labels(selector, template_labels) {
             Ok(true) => {}
             Ok(false) => causes.push(Cause::invalid(
@@ -199,6 +202,20 @@ pub(super) fn validate_stateful_set(set: &Value, causes: &mut Vec<Cause>) {
     let spec = at(set, &["spec"]);
     let pod_spec = with_claims(spec, at(spec, &["template", "spec"]), "0");
     validate_spec(spec, at(spec, &["selector"]), &pod_spec, causes);
+    let templates = items(at(spec, &["volumeClaimTemplates"]));
+    for (index, template) in templates.iter().enumerate() {
+        let field = format!("spec.volumeClaimTemplates[{index}]");
+        let name = &template["metadata"]["name"];
+        if !name.as_str().is_some_and(is_dns_label) {
+            let detail = "must be a DNS label, because it is the name of a volume";
+            causes.push(Cause::invalid(
+                format!("{field}.metadata.name"),
+                name,
+                detail,
+            ));
+        }
+        validate_claim_spec(at(template, &["spec"]), &format!("{field}.spec"), causes);
+    }
     one_of(
         spec,
         &["podManagementPolicy"],

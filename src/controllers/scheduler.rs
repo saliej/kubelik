@@ -1,7 +1,7 @@
 //! Assigns Pods to nodes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -84,6 +84,8 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
     let has_claims = waiting.iter().any(|pod| claims_of(pod).next().is_some());
     let storage = has_claims.then(|| Storage::load(pass)).transpose()?;
     let mut assigned = Vec::new();
+    // They need their place until they are gone, but nobody has to make room for them any more.
+    let mut victims_before = HashSet::new();
     for pod in waiting {
         let claims = match &storage {
             Some(storage) => Claims::of(pod, storage, &pods, &assigned),
@@ -127,14 +129,17 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
             result
         } else {
             let result = explain(pass, pod, &describe(nodes.len(), &reasons));
-            let place = make_place(pod, &nodes, &claims);
-            let evictions = place.map(|(index, victims)| {
-                let result = preempt(pass, pod, nodes[index].document, &victims);
-                // Pods with a lower priority must not take what becomes free.
-                nodes[index].add(pod);
-                result
-            });
-            result.and(evictions.unwrap_or(Ok(())))
+            let preemption = match make_place(pod, &nodes, &claims, &victims_before) {
+                Some((index, victims)) => {
+                    let result = preempt(pass, pod, nodes[index].document, &victims);
+                    victims_before.extend(victims.iter().map(|victim| uid(victim)));
+                    // Pods with a lower priority must not take what becomes free.
+                    nodes[index].add(pod);
+                    result
+                }
+                None => nominate(pass, pod, &Value::Null),
+            };
+            result.and(preemption)
         };
         pass.check(pod, result);
     }
@@ -238,8 +243,9 @@ impl<'a> Claims<'a> {
             return Some("node(s) didn't match PersistentVolume's node affinity".to_owned());
         }
         let storage = self.storage?;
-        let has_volume = |claim: &&Value| {
-            storage.can_provision(claim) || storage.matching(claim, Some(node)).is_some()
+        let has_volume = |claim: &&Value| match storage.reserved(claim) {
+            Some(volume) => is_reachable(volume, node),
+            None => storage.can_provision(claim) || storage.matching(claim, Some(node)).is_some(),
         };
         if !self.unbound.iter().all(has_volume) {
             let reason = "node(s) didn't find available persistent volumes to bind";
@@ -282,11 +288,13 @@ fn make_place<'a>(
     pod: &Value,
     nodes: &[Node<'a>],
     claims: &Claims,
+    victims_before: &HashSet<&str>,
 ) -> Option<(usize, Vec<&'a Value>)> {
     let limit = priority(pod);
     let may_preempt = at(pod, &["spec", "preemptionPolicy"]) != "Never";
     let options = nodes.iter().enumerate().filter_map(|(index, node)| {
-        let pods = node.pods.iter().copied().filter(|pod| !is_deleting(pod));
+        let stays = |pod: &&Value| !is_deleting(pod) && !victims_before.contains(uid(pod));
+        let pods = node.pods.iter().copied().filter(stays);
         // Pods that wait for a place on this node in the same pass have at least this priority.
         let (mut lower, keep): (Vec<_>, Vec<_>) =
             pods.partition(|other| may_preempt && priority(other) < limit);
@@ -317,16 +325,23 @@ fn make_place<'a>(
     })
 }
 
+/// Remember the node where a Pod gets a place, or forget it.
+fn nominate(pass: &Pass, pod: &Value, node_name: &Value) -> Result<(), ApiError> {
+    let present = text(pod, &["status", "nominatedNodeName"]);
+    if present == node_name.as_str().unwrap_or_default() {
+        return Ok(());
+    }
+    let status = json!({"status": {"nominatedNodeName": node_name}});
+    pass.patch(&PODS, pod, Part::Status, status).map(drop)
+}
+
 /// Delete Pods so that a more important one can run on their node.
 fn preempt(pass: &Pass, pod: &Value, node: &Value, victims: &[&Value]) -> Result<(), ApiError> {
     let node_name = name(node);
-    if text(pod, &["status", "nominatedNodeName"]) != node_name {
-        let status = json!({"status": {"nominatedNodeName": node_name}});
-        pass.patch(&PODS, pod, Part::Status, status)?;
-    }
+    nominate(pass, pod, &json!(node_name))?;
     for victim in victims {
         let message = format!("Preempted by pod {} on node {node_name}", uid(pod));
-        let condition = json!({"status": {"conditions": [{
+        let condition = json!({"metadata": {"uid": uid(victim)}, "status": {"conditions": [{
             "type": "DisruptionTarget",
             "observedGeneration": victim["metadata"]["generation"],
             "status": "True",
@@ -397,7 +412,7 @@ fn explain(pass: &Pass, pod: &Value, message: &str) -> Result<(), ApiError> {
     if previous.is_some_and(|previous| previous["message"] == message) {
         return Ok(());
     }
-    let status = json!({"status": {"conditions": [{
+    let status = json!({"metadata": {"uid": uid(pod)}, "status": {"conditions": [{
         "type": "PodScheduled",
         "observedGeneration": pod["metadata"]["generation"],
         "status": "False",

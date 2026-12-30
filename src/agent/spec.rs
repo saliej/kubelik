@@ -959,7 +959,8 @@ fn mounts(
         let sub_path = part_of_volume(entry, variables)?;
         let is_generated = volumes::is_generated(volume);
         if is_generated && !sub_path.is_empty() {
-            path = inside(&path, &sub_path)?;
+            path = inside(&path, &sub_path)
+                .map_err(|error| format!("{}: {error}", describe_sub_path(entry)))?;
         } else if !sub_path.is_empty() {
             let directory = context.directory.join(SUB_PATHS).join(name);
             let target = directory.join(index.to_string());
@@ -968,7 +969,7 @@ fn mounts(
                 Some(namespace) => namespace.bind(&path, part, &target),
                 None => sub_path::bind(&path, part, &target),
             }
-            .map_err(|error| format!("subPath {sub_path:?}: {error}"))?;
+            .map_err(|error| format!("{}: {error}", describe_sub_path(entry)))?;
             path = target;
         }
         if path.as_os_str().is_empty() {
@@ -1016,20 +1017,27 @@ fn part_of_volume(mount: &Value, variables: &[(String, Vec<u8>)]) -> Result<Stri
     let path = String::from_utf8(path).map_err(|error| error.to_string())?;
     match check_sub_path(&path) {
         Ok(()) => Ok(path),
-        Err(detail) => Err(format!("subPathExpr {expression:?}: {path:?} {detail}")),
+        // Everybody who sees the Pod sees this, but the variables can come from a Secret.
+        Err(detail) => Err(format!("subPathExpr {expression:?}: the result {detail}")),
+    }
+}
+
+/// The path as it is in the Pod, without the values of variables.
+fn describe_sub_path(mount: &Value) -> String {
+    match text(mount, &["subPathExpr"]) {
+        "" => format!("subPath {:?}", text(mount, &["subPath"])),
+        expression => format!("subPathExpr {expression:?}"),
     }
 }
 
 /// Find a file or directory in a generated volume. The result does not change when the volume is updated.
 fn inside(volume: &Path, sub_path: &str) -> Result<PathBuf, String> {
-    let resolve = |path: &Path| {
-        fs::canonicalize(path).map_err(|error| format!("subPath {sub_path:?}: {error}"))
-    };
+    let resolve = |path: &Path| fs::canonicalize(path).map_err(|error| error.to_string());
     let path = resolve(&volume.join(sub_path))?;
     if path.starts_with(resolve(volume)?) {
         Ok(path)
     } else {
-        Err(format!("subPath {sub_path:?} leaves the volume"))
+        Err("it leaves the volume".to_owned())
     }
 }
 
@@ -1551,7 +1559,11 @@ mod tests {
             |expression: &str| part_of_volume(&json!({"subPathExpr": expression}), &variables);
         assert_eq!(sub_path("a/$(POD)").as_deref(), Ok("a/web"));
         assert!(sub_path("$(OTHER)").is_err());
-        assert!(sub_path("$(ROOT)").is_err());
+        // The value can be from a Secret.
+        let error = sub_path("$(ROOT)").expect_err("absolute path");
+        assert!(!error.contains("etc"), "{error}");
+        let mount = json!({"subPathExpr": "$(ROOT)", "subPath": ""});
+        assert_eq!(describe_sub_path(&mount), "subPathExpr \"$(ROOT)\"");
     }
 
     #[test]

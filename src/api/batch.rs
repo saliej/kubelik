@@ -181,11 +181,9 @@ fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
         &format!("{field}.metadata.labels"),
         causes,
     );
-    pod::validate_spec(
-        at(spec, &["template", "spec"]),
-        &format!("{field}.spec"),
-        causes,
-    );
+    let pod_spec = at(spec, &["template", "spec"]);
+    pod::validate_spec(pod_spec, &format!("{field}.spec"), causes);
+    pod::validate_new(pod_spec, &format!("{field}.spec"), causes);
     // Other values were already reported.
     if policy == "Always" {
         causes.push(Cause::required(

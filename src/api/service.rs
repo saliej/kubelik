@@ -273,6 +273,23 @@ fn allocate_ports(spec: &mut Value, old: &Value, others: &[&Value], causes: &mut
         } else {
             previous
         };
+    } else if spec[key] != old[key] {
+        let number = spec[key].as_u64();
+        let number = number.and_then(|number| u32::try_from(number).ok());
+        let own = |port: &Value| port["protocol"] == "TCP" && port["nodePort"] == spec[key];
+        let detail = match number.filter(|number| NODE_PORTS.contains(number)) {
+            None => {
+                "provided port is not in the valid range. The range of valid ports is 30000-32767"
+            }
+            Some(number)
+                if used.contains(&("TCP".to_owned(), number))
+                    || items(&spec["ports"]).iter().any(own) =>
+            {
+                "provided port is already allocated"
+            }
+            Some(_) => return,
+        };
+        causes.push(Cause::invalid(format!("spec.{key}"), &spec[key], detail));
     }
 }
 

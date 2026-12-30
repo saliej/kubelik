@@ -52,6 +52,21 @@ last four of them stay.
 jq -r 'select(.objectRef.resource == "secrets") | [.stageTimestamp, .user.username, .verb, .objectRef.name] | @tsv' audit.log
 ```
 
+## Who can control the machine
+
+As in every Kubernetes, **whoever can create Pods can control the node**, unless you limit what Pods can do. A Pod can
+use files of the host, be privileged, or use the network of the host, where NetworkPolicies have no effect. The role
+`edit` is enough for this. With a rootless installation, such a Pod gets no further than the user who runs Konex.
+
+If others create Pods, limit the namespace that they use:
+
+```sh
+kubectl label namespace team pod-security.kubernetes.io/enforce=baseline
+```
+
+The level `baseline` refuses all of these, and `restricted` also refuses Pods that run as root. The roles `edit` and
+`admin` cannot change the labels of a namespace.
+
 ## Keys of Secrets
 
 Secrets are encrypted in the database and in snapshots. The keys are in `pki/secrets.key` in the data directory.

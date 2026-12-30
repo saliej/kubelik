@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::document::{at, is_deleting, items, name, now_timestamp, object_mut, text};
 use super::error::Cause;
 use super::selector::matches_labels;
-use super::validation::one_of;
+use super::validation::{one_of, validate_selector};
 use super::workload::share;
 use super::{
     ApiError, DeleteOptions, FieldValidation, Filter, POD_DISRUPTION_BUDGETS, Part, PatchType,
@@ -39,9 +39,7 @@ pub(super) fn validate(budget: &Value, causes: &mut Vec<Cause>) {
         let detail = "minAvailable and maxUnavailable cannot be both set";
         causes.push(Cause::invalid("spec", spec, detail));
     }
-    if let Err(error) = matches_labels(&spec["selector"], &Value::Null) {
-        causes.push(Cause::invalid("spec.selector", &spec["selector"], &error));
-    }
+    validate_selector(&spec["selector"], "spec.selector", causes);
     let field = "spec.unhealthyPodEvictionPolicy";
     one_of(
         spec,

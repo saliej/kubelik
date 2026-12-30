@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 
 use super::document::{at, is_deleting, items, name, parse_timestamp, set_default, text};
 use super::error::Cause;
-use super::selector::matches_labels;
 use super::service::{NETWORK, NETWORK_PREFIX};
-use super::validation::{SUBDOMAIN_RULE, is_dns_label, is_dns_subdomain, one_of};
+use super::validation::{
+    SUBDOMAIN_RULE, is_dns_label, is_dns_subdomain, one_of, validate_selector,
+};
 
 pub(super) const GROUP: &str = "networking.k8s.io";
 /// Both existed before the field `ingressClassName`, and some programs still use them.
@@ -349,14 +350,6 @@ pub(super) fn validate_policy(policy: &Value, causes: &mut Vec<Cause>) {
         let field = format!("spec.policyTypes[{index}]");
         let kind = json!({"kind": kind});
         one_of(&kind, &["kind"], &field, &["Egress", "Ingress"], causes);
-    }
-}
-
-fn validate_selector(selector: &Value, field: &str, causes: &mut Vec<Cause>) {
-    let labels = at(selector, &["matchLabels"]);
-    super::validation::labels(labels, &format!("{field}.matchLabels"), causes);
-    if let Err(error) = matches_labels(selector, &Value::Null) {
-        causes.push(Cause::invalid(field, selector, &error));
     }
 }
 

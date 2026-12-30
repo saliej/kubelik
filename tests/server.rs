@@ -703,6 +703,37 @@ fn unsupported_requests_are_refused_clearly() {
     assert_eq!(server.get(Some("admin"), PODS).json()["items"], json!([]));
 }
 
+/// Browsers add a client certificate to the requests of any page.
+#[test]
+fn pages_of_other_sites_cannot_use_the_certificate() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let body = pod("web").to_string();
+    let send = |method: &str, path: &str, headers: &str, body: &str| {
+        server
+            .send(Some("admin"), method, path, headers, body)
+            .status
+    };
+    for site in ["cross-site", "same-site"] {
+        let site = format!("Sec-Fetch-Site: {site}\r\n");
+        assert_eq!(send("POST", PODS, &site, &body), 403);
+        assert_eq!(send("DELETE", PODS, &site, ""), 403);
+        assert_eq!(send("GET", PODS, &site, ""), 200);
+        let upgrade = format!("{site}Connection: Upgrade\r\nUpgrade: websocket\r\n");
+        let path = format!("{PODS}/web/exec?command=id");
+        assert_eq!(send("GET", &path, &upgrade, ""), 403);
+    }
+    assert_eq!(
+        send(
+            "POST",
+            PODS,
+            &format!("{JSON}Sec-Fetch-Site: same-origin\r\n"),
+            &body
+        ),
+        201
+    );
+}
+
 #[test]
 fn dry_runs_answer_without_changes() {
     let setup = Setup::new();
@@ -1255,6 +1286,11 @@ fn tokens_identify_service_accounts() {
     assert_eq!(answer.status, 201, "{}", answer.body);
     let answer = answer.json();
     assert_eq!(answer["spec"]["expirationSeconds"], 3600);
+    let tried = server.create(&format!("{accounts}/builder/token?dryRun=All"), &json!({}));
+    assert_eq!(
+        (tried.status, &tried.json()["status"]["token"]),
+        (201, &json!(""))
+    );
     let token = answer["status"]["token"]
         .as_str()
         .expect("token")
