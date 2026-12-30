@@ -1,0 +1,30 @@
+name: Dependencies
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Vulnerabilities become known without any change here.
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      version: 0.22.3
+      sha256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the version pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - name: Install cargo-deny
+        run: |
+          name=cargo-deny-$version-x86_64-unknown-linux-musl
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$name.tar.gz"
+          echo "$sha256  $RUNNER_TEMP/deny.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/deny.tar.gz" --directory "$RUNNER_TEMP" --strip-components=1
+      - run: $RUNNER_TEMP/cargo-deny --locked check

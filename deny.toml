@@ -1,0 +1,23 @@
+# Checks of dependencies: cargo deny check
+[graph]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+
+[advisories]
+# Every known vulnerability and every crate without a maintainer is an error. Exceptions need a reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Konex has no license yet (docs/implementation-plan.md).
+private = { ignore = true }
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# There is one cryptographic library, and TLS does not use OpenSSL of the system.
+deny = [{ crate = "openssl-sys" }, { crate = "ring" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
