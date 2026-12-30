@@ -22,10 +22,12 @@ use k8s_openapi::api::scheduling::v1::PriorityClass;
 use k8s_openapi::api::storage::v1::{
     CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment, VolumeAttributesClass,
 };
+use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
     autoscaling, batch, configuration, disruption, event, helm, lease, limits, namespace,
@@ -36,6 +38,7 @@ use super::{
 pub const USAGE_GROUP: &str = "metrics.k8s.io";
 
 /// How one resource type behaves. Everything else is the same for all types.
+#[derive(Debug)]
 pub struct Resource {
     /// Empty for the core group.
     pub group: &'static str,
@@ -58,6 +61,8 @@ pub struct Resource {
     pub(super) selectable_fields: &'static [&'static str],
     /// Whether `metadata.generation` counts changes of `spec`.
     pub(super) has_generation: bool,
+    /// Only for types that users define.
+    pub(super) custom: Option<Custom>,
 }
 
 /// Values for everything that a type does not define itself.
@@ -77,6 +82,7 @@ const BASE: Resource = Resource {
     validate_update: |_, _, _| {},
     selectable_fields: &[],
     has_generation: false,
+    custom: None,
 };
 
 pub static NAMESPACES: Resource = Resource {
@@ -491,6 +497,23 @@ pub static RUNTIME_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static CUSTOM_RESOURCE_DEFINITIONS: Resource = Resource {
+    group: custom::GROUP,
+    kind: "CustomResourceDefinition",
+    plural: "customresourcedefinitions",
+    singular: "customresourcedefinition",
+    short_names: &["crd", "crds"],
+    categories: &["api-extensions"],
+    namespaced: false,
+    decode: decode::<CustomResourceDefinition>,
+    prepare: custom::prepare,
+    set_defaults: custom::set_defaults,
+    validate: custom::validate,
+    validate_update: custom::validate_update,
+    has_generation: true,
+    ..BASE
+};
+
 pub static CLUSTER_ROLE_BINDINGS: Resource = Resource {
     group: rbac::GROUP,
     kind: "ClusterRoleBinding",
@@ -706,7 +729,7 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 44] = [
+pub static RESOURCES: [&Resource; 45] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -722,6 +745,7 @@ pub static RESOURCES: [&Resource; 44] = [
     &SECRETS,
     &SERVICE_ACCOUNTS,
     &SERVICES,
+    &CUSTOM_RESOURCE_DEFINITIONS,
     &CONTROLLER_REVISIONS,
     &DAEMON_SETS,
     &DEPLOYMENTS,
@@ -822,6 +846,26 @@ impl Resource {
         Self::in_group(group).find(|resource| resource.plural == plural)
     }
 
+    /// The common part of all types that users define.
+    pub(super) const fn custom() -> Self {
+        BASE
+    }
+
+    /// Whether users defined this type.
+    pub fn is_custom(&self) -> bool {
+        self.custom.is_some()
+    }
+
+    /// What users of the type should know.
+    pub fn warning(&'static self) -> Option<&'static str> {
+        self.custom.as_ref()?.warning.as_deref()
+    }
+
+    /// Whether this is a certain type. Users can define types with the same kind in other groups.
+    pub fn is(&self, other: &Self) -> bool {
+        (self.group, self.kind) == (other.group, other.kind)
+    }
+
     /// The type in which the objects are stored.
     pub fn stored(&'static self) -> &'static Resource {
         if self.is_new_event() { &EVENTS } else { self }
@@ -852,8 +896,16 @@ impl Resource {
         groups
     }
 
-    /// The version of a group. All groups have exactly one.
-    pub fn version(group: &str) -> &'static str {
+    /// The version of the type.
+    pub fn version(&self) -> &'static str {
+        match &self.custom {
+            Some(custom) => custom.version,
+            None => Self::version_of(self.group),
+        }
+    }
+
+    /// The version of a group of the server. All of them have exactly one.
+    pub fn version_of(group: &str) -> &'static str {
         match group {
             autoscaling::GROUP => "v2",
             USAGE_GROUP => "v1beta1",
@@ -863,7 +915,7 @@ impl Resource {
 
     /// The value of `apiVersion` for objects in a group.
     pub fn group_version(group: &str) -> String {
-        let version = Self::version(group);
+        let version = Self::version_of(group);
         if group.is_empty() {
             version.to_owned()
         } else {
@@ -872,11 +924,17 @@ impl Resource {
     }
 
     pub fn api_version(&self) -> String {
-        Self::group_version(self.group)
+        match &self.custom {
+            Some(custom) => format!("{}/{}", self.group, custom.version),
+            None => Self::group_version(self.group),
+        }
     }
 
     pub fn list_kind(&self) -> String {
-        format!("{}List", self.kind)
+        match &self.custom {
+            Some(custom) => custom.list_kind.to_owned(),
+            None => format!("{}List", self.kind),
+        }
     }
 
     /// Add the group to a name for messages, such as `deployments.apps`.
@@ -890,27 +948,30 @@ impl Resource {
 
     /// Whether one request can delete all objects. This would be too dangerous for namespaces.
     pub fn can_delete_all(&self) -> bool {
-        self.kind != "Namespace"
+        !self.is(&NAMESPACES)
     }
 
     /// Whether a subresource passes data to or from containers.
     pub fn has_connections(&self, subresource: &str) -> bool {
-        match self.kind {
-            "Pod" => ["attach", "exec", "log", "portforward", "proxy"].contains(&subresource),
-            "Service" => subresource == "proxy",
-            _ => false,
+        if self.is(&PODS) {
+            ["attach", "exec", "log", "portforward", "proxy"].contains(&subresource)
+        } else {
+            self.is(&SERVICES) && subresource == "proxy"
         }
     }
 
     /// Whether the objects have the subresource `scale`.
     pub fn is_scalable(&self) -> bool {
-        [
-            "Deployment",
-            "ReplicaSet",
-            "ReplicationController",
-            "StatefulSet",
-        ]
-        .contains(&self.kind)
+        let scalable = [
+            &DEPLOYMENTS,
+            &REPLICA_SETS,
+            &REPLICATION_CONTROLLERS,
+            &STATEFUL_SETS,
+        ];
+        match &self.custom {
+            Some(custom) => custom.scale.is_some(),
+            None => scalable.iter().any(|other| self.is(other)),
+        }
     }
 
     /// Entries for the discovery document of the group.
@@ -950,14 +1011,14 @@ impl Resource {
             entries.push(json!({
                 "name": format!("{}/scale", self.plural),
                 "singularName": "",
-                "namespaced": true,
+                "namespaced": self.namespaced,
                 "group": "autoscaling",
                 "version": "v1",
                 "kind": "Scale",
                 "verbs": ["get", "patch", "update"],
             }));
         }
-        if self.kind == "Service" {
+        if self.is(&SERVICES) {
             entries.push(json!({
                 "name": "services/proxy",
                 "singularName": "",
@@ -966,7 +1027,7 @@ impl Resource {
                 "verbs": PROXY_VERBS,
             }));
         }
-        if self.kind == "ServiceAccount" {
+        if self.is(&SERVICE_ACCOUNTS) {
             entries.push(json!({
                 "name": "serviceaccounts/token",
                 "singularName": "",
@@ -977,7 +1038,7 @@ impl Resource {
                 "verbs": ["create"],
             }));
         }
-        if self.kind == "Pod" {
+        if self.is(&PODS) {
             entries.push(json!({
                 "name": "pods/binding",
                 "singularName": "",

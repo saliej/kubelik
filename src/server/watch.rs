@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -14,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::http::{AppState, blocking};
 use super::resources::{Format, filter, is_true, represent, start_revision};
-use crate::api::{ApiError, Filter, Resource, Scope, with_revision};
+use crate::api::{ApiError, Filter, Registry, Resource, Scope, with_revision};
 use crate::datastore::{Event, EventType, Revision, Watch};
 
 /// Clients reconnect after this time unless they ask for something else.
@@ -54,6 +55,7 @@ pub(super) async fn respond(
     let start = start_revision(parameters)?;
     let revisions = state.registry.store().revisions();
 
+    let resource = scope.resource;
     let registry = state.registry.clone();
     let initial_filter = filter.clone();
     let (initial, watch) = blocking(move || match start {
@@ -66,6 +68,8 @@ pub(super) async fn respond(
     .await?;
 
     let mut stream = Stream {
+        registry: state.registry,
+        stored: resource,
         resource: shown,
         format,
         filter,
@@ -88,6 +92,9 @@ pub(super) async fn respond(
 }
 
 struct Stream {
+    registry: Arc<Registry>,
+    /// The type of the objects before their conversion to `resource`.
+    stored: &'static Resource,
     resource: &'static Resource,
     format: Format,
     filter: Filter,
@@ -111,11 +118,15 @@ impl Stream {
             let mut watch = self.watch.take()?;
             // Marking the revision as seen first makes sure that no later change is missed.
             self.revisions.borrow_and_update();
+            let (registry, stored) = (self.registry.clone(), self.stored);
             let result = blocking(move || {
                 let mut events = Vec::new();
                 while events.len() < BATCH_SIZE
-                    && let Some(event) = watch.next(Duration::ZERO)?
+                    && let Some(mut event) = watch.next(Duration::ZERO)?
                 {
+                    event.object.value = registry.present(stored, event.object.value);
+                    let previous = event.previous;
+                    event.previous = previous.map(|object| registry.present(stored, object));
                     events.push(event);
                 }
                 Ok((watch, events))

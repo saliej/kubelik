@@ -15,7 +15,7 @@ use super::http::{AppState, blocking};
 use super::status::components;
 use crate::addons::State;
 use crate::api::document::{name, text};
-use crate::api::{ApiError, Filter, PODS, Resource, Scope};
+use crate::api::{ApiError, Filter, PODS, Scope};
 use crate::telemetry::{BUCKETS, Durations, RequestKind};
 use crate::usage::Reading;
 use crate::{KUBERNETES_VERSION, VERSION};
@@ -78,15 +78,10 @@ impl Output {
 }
 
 fn request_labels(kind: &RequestKind) -> [(&'static str, &'static str); 5] {
-    let version = if kind.resource.is_empty() {
-        ""
-    } else {
-        Resource::version(kind.group)
-    };
     [
         ("verb", kind.verb),
         ("group", kind.group),
-        ("version", version),
+        ("version", kind.version),
         ("resource", kind.resource),
         ("subresource", kind.subresource),
     ]

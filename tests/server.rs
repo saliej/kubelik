@@ -409,13 +409,14 @@ fn discovery_lists_the_resources() {
     let pod = &get("/openapi/v2")["definitions"]["io.k8s.core.v1.Pod"];
     assert_eq!(pod["x-kubernetes-group-version-kind"][0]["kind"], "Pod");
     let groups = get("/apis")["groups"].clone();
-    assert_eq!(groups[0]["preferredVersion"]["groupVersion"], "apps/v1");
+    assert_eq!(groups[1]["preferredVersion"]["groupVersion"], "apps/v1");
     let names = groups.as_array().expect("groups").iter();
     let names: Vec<_> = names.map(|group| group["name"].as_str()).collect();
     let names: Vec<_> = names.into_iter().flatten().collect();
     assert_eq!(
         names,
         [
+            "apiextensions.k8s.io",
             "apps",
             "authentication.k8s.io",
             "authorization.k8s.io",
@@ -841,6 +842,86 @@ fn lists_have_parts() {
     ] {
         assert_eq!(get(&query).status, 400, "{query}");
     }
+}
+
+#[test]
+fn users_define_types() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let definitions = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    let schema = json!({"type": "object", "properties": {"spec": {
+        "type": "object",
+        "description": "What the user wants",
+        "properties": {"color": {"type": "string"}, "any": {"type": "object", "nullable": true}},
+    }}});
+    let version = |name: &str, is_new: bool| {
+        json!({
+            "name": name,
+            "served": true,
+            "storage": is_new,
+            "deprecated": !is_new,
+            "schema": {"openAPIV3Schema": schema},
+        })
+    };
+    let definition = json!({
+        "metadata": {"name": "widgets.example.org"},
+        "spec": {
+            "group": "example.org",
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "kind": "Widget"},
+            "versions": [version("v1beta1", false), version("v1", true)],
+        },
+    });
+    server.create(definitions, &definition);
+    let get = |path: &str| server.get(Some("admin"), path).json();
+    let group = get("/apis/example.org");
+    assert_eq!(group["preferredVersion"]["version"], "v1");
+    assert_eq!(group["versions"][1]["groupVersion"], "example.org/v1beta1");
+    let resources = get("/apis/example.org/v1");
+    assert_eq!(resources["resources"][0]["name"], "widgets");
+    assert_eq!(resources["resources"].as_array().map(Vec::len), Some(1));
+
+    let widgets = "/apis/example.org/v1/namespaces/default/widgets";
+    let mut events = server.watch(&format!("{widgets}?watch=true"));
+    let widget = json!({"metadata": {"name": "a"}, "spec": {"color": "red"}});
+    let old = widgets.replace("v1", "v1beta1");
+    server.create(&old, &widget);
+    let event = events.next().expect("event").expect("read");
+    let event: Value = serde_json::from_str(&event).expect("JSON");
+    assert_eq!(event["type"], "ADDED");
+    assert_eq!(event["object"]["apiVersion"], "example.org/v1");
+    let answer = server.get(Some("admin"), &format!("{old}/a"));
+    assert!(
+        answer
+            .head
+            .contains("v1beta1 widget is deprecated; use example.org/v1 widget")
+    );
+    let header = "Content-Type: application/strategic-merge-patch+json\r\n";
+    let path = format!("{widgets}/a");
+    let answer = server.send(Some("admin"), "PATCH", &path, header, "{}");
+    assert_eq!(answer.status, 415);
+
+    let index = get("/openapi/v3");
+    let path = index["paths"]["apis/example.org/v1"]["serverRelativeURL"].as_str();
+    let document = get(path.expect("path"));
+    let schema = &document["components"]["schemas"]["org.example.v1.Widget"];
+    assert_eq!(
+        schema["properties"]["spec"]["description"],
+        "What the user wants"
+    );
+    assert_eq!(schema["properties"]["kind"]["type"], "string");
+    let schema = &get("/openapi/v2")["definitions"]["org.example.v1.Widget"];
+    let fields = &schema["properties"]["spec"]["properties"];
+    assert_eq!(fields["color"]["type"], "string");
+    assert_eq!(fields["any"], json!({}));
+
+    let path = format!("{definitions}/widgets.example.org");
+    assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
+    let event = events.next().expect("event").expect("read");
+    let event: Value = serde_json::from_str(&event).expect("JSON");
+    assert_eq!(event["type"], "DELETED");
+    assert_eq!(server.get(Some("admin"), widgets).status, 404);
+    assert_eq!(server.get(Some("admin"), "/apis/example.org").status, 404);
 }
 
 #[test]

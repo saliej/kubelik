@@ -346,7 +346,10 @@ impl Authorizer {
         old: Option<&Value>,
     ) -> Result<(), ApiError> {
         let kind = text(new, &["kind"]);
-        let resource = POLICY.into_iter().find(|resource| resource.kind == kind);
+        // Users can define types with the same kinds in other groups.
+        let resource = POLICY
+            .into_iter()
+            .find(|resource| resource.kind == kind && new["apiVersion"] == resource.api_version());
         let Some(resource) = resource.filter(|_| !identity.is_in(MASTERS)) else {
             return Ok(());
         };

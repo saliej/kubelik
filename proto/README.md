@@ -2,8 +2,8 @@
 v0.37.4 (Apache License 2.0). It defines how the agent talks to containerd.
 
 `kubernetes.txt` describes the Protobuf form of the API objects, and how to merge them. `scripts/build-protobuf-schema.py`
-derives it from the Go types in `k8s.io/api` and `k8s.io/apimachinery` v0.37.4 (Apache License 2.0),
-which `https://proxy.golang.org/k8s.io/api/@v/v0.37.4.zip` contains. Every line is a message: its
+derives it from the Go types in `k8s.io/api`, `k8s.io/apimachinery`, and `k8s.io/apiextensions-apiserver`
+v0.37.4 (Apache License 2.0), which for example `https://proxy.golang.org/k8s.io/api/@v/v0.37.4.zip` contains. Every line is a message: its
 name, and for each field `number:name:presence:container:type`, or
 `number:name:presence:container:type:merge`.
 

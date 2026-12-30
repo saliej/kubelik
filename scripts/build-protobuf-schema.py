@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Describe the Protobuf form of the Kubernetes types, and how to merge them, for the API server.
 
-Usage: python3 -I scripts/build-protobuf-schema.py API_DIR APIMACHINERY_DIR > proto/kubernetes.txt
+Usage: python3 -I scripts/build-protobuf-schema.py API_DIR APIMACHINERY_DIR APIEXTENSIONS_DIR \\
+           > proto/kubernetes.txt
 
-The arguments are the unpacked Go modules k8s.io/api and k8s.io/apimachinery. The tags of the Go
+The arguments are the unpacked Go modules k8s.io/api, k8s.io/apimachinery, and
+k8s.io/apiextensions-apiserver. The tags of the Go
 types contain everything that the conversion to JSON needs. The .proto files do not say which fields
 are pointers, and therefore not whether a zero has a meaning. Markers in the comments say how
 several users can manage parts of a field.
@@ -14,6 +16,7 @@ import re
 import sys
 
 PACKAGES = [
+    "admissionregistration",
     "apps",
     "authentication",
     "authorization",
@@ -38,6 +41,7 @@ SCALARS = {
     "int": "int",
     "int32": "int",
     "int64": "int",
+    "float64": "float",
     "[]byte": "bytes",
 }
 # Types with their own form in JSON.
@@ -53,9 +57,14 @@ SPECIAL = {
     "meta.Time": "time",
     "meta.MicroTime": "microtime",
     "meta.Duration": "duration",
+    "apiextensions.JSON": "raw",
+    "apiextensions.JSONSchemaPropsOrArray": "schemaorarray",
+    "apiextensions.JSONSchemaPropsOrBool": "schemaorbool",
+    "apiextensions.JSONSchemaPropsOrStringArray": "schemaorstrings",
 }
 IMPORT = re.compile(r'^\s*(?:import\s+)?(\w+)?\s*"([^"]+)"$', re.M)
 STRUCT = re.compile(r"^type (\w+) struct \{\n(.*?)^\}", re.M | re.S)
+EMPTY = re.compile(r"^type (\w+) struct\s*\{\}$", re.M)
 ALIAS = re.compile(r"^(?:type |\t)(\w+)\s+((?:\[\]|map\[[\w.]+\])?[\w.]+)$", re.M)
 FIELD = re.compile(r'^\t(?:\w+\s+)?(\S+)\s+`(json:"[^"]*"[^`]*protobuf:"[^`]*)`', re.M)
 TAG = re.compile(r'(\w+):"([^"]*)"')
@@ -92,16 +101,20 @@ def markers_of(package, source):
 
 
 def main():
-    api, machinery = map(pathlib.Path, sys.argv[1:])
+    api, machinery, extensions = map(pathlib.Path, sys.argv[1:])
     files = {}
     for package in PACKAGES:
         name, _, version = package.partition("/")
         # Only packages with several versions need the version in their name.
-        files[name + version] = api / name / (version or "v1") / "types.go"
-    files["meta"] = machinery / "pkg/apis/meta/v1/types.go"
+        files[name + version] = [api / name / (version or "v1") / "types.go"]
+    files["meta"] = [machinery / "pkg/apis/meta/v1/types.go"]
+    files["apiextensions"] = [
+        extensions / "pkg/apis/apiextensions/v1" / name
+        for name in ("types.go", "types_jsonschema.go")
+    ]
     structs, aliases, markers = {}, {}, {}
-    for package, path in files.items():
-        source = path.read_text()
+    for package, paths in files.items():
+        source = "\n".join(path.read_text() for path in paths)
         markers |= markers_of(package, source)
         source = COMMENT.sub("", source)
         imports = {}
@@ -116,6 +129,8 @@ def main():
 
         for name, body in STRUCT.findall(source):
             structs[f"{package}.{name}"] = (FIELD.findall(body), qualify)
+        for name in EMPTY.findall(source):
+            structs[f"{package}.{name}"] = ([], qualify)
         for name, target in ALIAS.findall(STRUCT.sub("", source)):
             aliases[f"{package}.{name}"] = (target, qualify)
 
@@ -186,6 +201,8 @@ def main():
                 flag = "omitempty"
             else:
                 flag = "always"
+            if container == "items" and "rep" in tags["protobuf"].split(","):
+                container = "list"
             assert container != "items", (name, json_name)
             merge = merging(name, json_name, tags, container, kind)
             parts.append(":".join([number, json_name, flag, container, kind] + [merge] * bool(merge)))

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::{Map, Value, json};
 
 use super::schema::{self, Container, Field, Merge};
+use super::structural::{self, IDENTITY, Kind, Others, Schema};
 
 /// A set of fields in the form of `fieldsV1`.
 ///
@@ -198,7 +199,7 @@ impl Fields {
 
 /// How a value consists of parts that can have different owners.
 #[derive(Clone, Copy)]
-pub(super) enum Shape {
+pub(super) enum Shape<'a> {
     /// Has one owner.
     Leaf,
     /// The fields of a message.
@@ -212,9 +213,49 @@ pub(super) enum Shape {
         &'static str,
         &'static [(&'static str, Option<&'static str>)],
     ),
+    /// A value with a schema that users define. The second value is true for whole objects, which
+    /// have metadata.
+    Custom(&'a Schema, bool),
+    /// A list of such values, and the fields that tell them apart.
+    CustomList(&'a Schema, &'a [String]),
+    /// A value without a schema. Only objects have parts.
+    Unknown,
 }
 
-impl Shape {
+impl<'a> Shape<'a> {
+    fn of_schema(schema: &'a Schema) -> Self {
+        match (schema.kind, &schema.merge) {
+            (Kind::Object, structural::Merge::Usual) => Self::Custom(schema, false),
+            (Kind::Array, structural::Merge::Set) => Self::Set,
+            (Kind::Array, structural::Merge::By(keys)) => match &schema.items {
+                Some(items) => Self::CustomList(items, keys),
+                None => Self::Leaf,
+            },
+            (Kind::Any, _) if schema.preserves_unknown => Self::Unknown,
+            _ => Self::Leaf,
+        }
+    }
+
+    /// The shape of a field in a value with a schema.
+    fn of_custom_field(schema: &'a Schema, is_whole: bool, key: &str) -> (Self, bool) {
+        if (is_whole || schema.is_embedded) && IDENTITY.contains(&key) {
+            let metadata = Self::Object("meta.ObjectMeta");
+            return (
+                if key == "metadata" {
+                    metadata
+                } else {
+                    Self::Leaf
+                },
+                true,
+            );
+        }
+        match (schema.properties.get(key), &schema.others) {
+            (Some(property), _) => (Self::of_schema(property), true),
+            (None, Others::Schema(others)) => (Self::of_schema(others), false),
+            _ => (Self::Unknown, false),
+        }
+    }
+
     /// The shape of an object.
     pub(super) fn root(message: &str) -> Option<Self> {
         schema::name(message).map(Self::Object)
@@ -248,12 +289,15 @@ impl Shape {
             },
             Self::Map(kind) => (Self::of_type(kind), false),
             Self::List(message, _) => (Self::Object(message), false),
+            Self::Custom(schema, is_whole) => Self::of_custom_field(schema, is_whole, key),
+            Self::CustomList(schema, _) => (Self::of_schema(schema), false),
+            Self::Unknown => (Self::Unknown, false),
             Self::Leaf | Self::Set => (Self::Leaf, false),
         }
     }
 
     /// Split two versions of a value into their parts. A null has no parts.
-    fn split<'a>(self, values: [Option<&'a Value>; 2]) -> Result<Parts<'a>, String> {
+    fn split<'b>(self, values: [Option<&'b Value>; 2]) -> Result<Parts<'b>, String> {
         let is_empty = values.iter().flatten().all(|value| match value {
             Value::Null => true,
             Value::Object(content) => content.is_empty(),
@@ -266,7 +310,7 @@ impl Shape {
         }
         match self {
             Self::Leaf => Ok(Parts::None),
-            Self::Object(_) | Self::Map(_) => {
+            Self::Object(_) | Self::Map(_) | Self::Custom(..) | Self::Unknown => {
                 let maps = values.map(|value| match value {
                     None | Some(Value::Null) => Some(None),
                     Some(Value::Object(content)) => Some(Some(content)),
@@ -277,7 +321,7 @@ impl Shape {
                     _ => Parts::None,
                 })
             }
-            Self::Set | Self::List(..) => {
+            Self::Set | Self::List(..) | Self::CustomList(..) => {
                 let mut lists = [Vec::new(), Vec::new()];
                 for (list, value) in lists.iter_mut().zip(values) {
                     match value {
@@ -297,25 +341,35 @@ impl Shape {
 
     /// What tells an item of a list apart from others.
     fn key(self, item: &Value) -> Result<String, String> {
-        let Self::List(_, keys) = self else {
-            return match item {
-                Value::Null | Value::Array(_) | Value::Object(_) => {
-                    Err(format!("{item} cannot be in a list of simple values"))
-                }
-                simple => Ok(format!("v:{simple}")),
-            };
+        let keys: Vec<(&str, Value)> = match self {
+            Self::List(_, keys) => {
+                let keys = keys.iter();
+                keys.map(|(key, default)| (*key, default.map_or(Value::Null, Value::from)))
+                    .collect()
+            }
+            Self::CustomList(schema, keys) => {
+                let default = |key: &String| schema.properties.get(key)?.default.clone();
+                let keys = keys.iter();
+                keys.map(|key| (key.as_str(), default(key).unwrap_or_default()))
+                    .collect()
+            }
+            _ => {
+                return match item {
+                    Value::Null | Value::Array(_) | Value::Object(_) => {
+                        Err(format!("{item} cannot be in a list of simple values"))
+                    }
+                    simple => Ok(format!("v:{simple}")),
+                };
+            }
         };
         let mut result = Map::new();
-        for (key, default) in keys {
-            match &item[*key] {
-                Value::Null => {
-                    if let Some(default) = default {
-                        result.insert((*key).to_owned(), (*default).into());
-                    }
-                }
-                value => {
-                    result.insert((*key).to_owned(), value.clone());
-                }
+        for (key, default) in &keys {
+            let value = match &item[*key] {
+                Value::Null => default,
+                value => value,
+            };
+            if !value.is_null() {
+                result.insert((*key).to_owned(), value.clone());
             }
         }
         if result.is_empty() {
@@ -598,7 +652,7 @@ pub(super) fn with_parents(shape: Shape, fields: &Fields) -> Fields {
 mod tests {
     use super::*;
 
-    fn shape() -> Shape {
+    fn shape() -> Shape<'static> {
         Shape::root("core.Pod").expect("schema")
     }
 

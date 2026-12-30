@@ -1,24 +1,27 @@
 //! A minimal OpenAPI v3 description.
 //!
 //! kubectl looks up here whether the server validates fields itself, and otherwise refuses to
-//! create objects. There are no schemas, so `kubectl explain` does not work.
+//! create objects. Only types that users define have schemas, so `kubectl explain` does not work for
+//! others.
 //!
 //! For objects of the kind `List`, kubectl uses the older version 2 instead, and only in Protobuf.
 //! That document says which types exist, but not which fields they have.
 
+use std::fmt::Write;
 use std::iter;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use axum::Json;
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use prost::Message;
 use serde_json::{Map, Value, json};
 
-use super::http::check_version;
+use super::http::{AppState, check_version};
 use crate::VERSION;
-use crate::api::{ApiError, Resource, Review};
+use crate::api::{self, ApiError, Resource, Review};
 
 const V2_PROTOBUF: &str = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
 const TYPE_EXTENSION: &str = "x-kubernetes-group-version-kind";
@@ -85,23 +88,30 @@ struct Text {
 }
 
 /// The document in version 2.
-pub(super) async fn v2(headers: HeaderMap) -> Response {
-    let groups = Resource::groups();
-    let types = iter::once("").chain(groups).flat_map(|group| {
-        Resource::in_group(group).map(move |resource| {
-            let package = if group.is_empty() { "core" } else { group };
-            let version = Resource::version(group);
-            let name = format!("io.k8s.{package}.{version}.{}", resource.kind);
+pub(super) async fn v2(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let catalog = state.registry.types();
+    let types = all_versions(&catalog);
+    let types = types.into_iter().flat_map(|(group, version)| {
+        let resources: Vec<_> = catalog.in_version(group, version).collect();
+        resources.into_iter().map(move |resource| {
             let identity = json!([{"group": group, "version": version, "kind": resource.kind}]);
-            (name, identity)
+            (schema_name(resource), identity, resource)
         })
     });
     let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok());
     // kubectl still asks for the older name, `spec.v2@v1.0+protobuf`.
     if !accept.is_some_and(|accept| accept.contains("proto-openapi.spec.v2")) {
-        let definitions: Map<_, _> = types
-            .map(|(name, identity)| (name, json!({"type": "object", TYPE_EXTENSION: identity})))
-            .collect();
+        let definitions = types.map(|(name, identity, resource)| {
+            let source = catalog.schema_source(resource);
+            let mut schema = match source {
+                Some(source) => custom_schema(source, "#/definitions/", true),
+                None => json!({"type": "object"}),
+            };
+            schema[TYPE_EXTENSION] = identity;
+            (name, schema)
+        });
+        let metadata = (METADATA.to_owned(), metadata_schema());
+        let definitions: Map<_, _> = definitions.chain([metadata]).collect();
         return Json(json!({
             "swagger": "2.0",
             "info": {"title": "Konex", "version": VERSION},
@@ -110,7 +120,7 @@ pub(super) async fn v2(headers: HeaderMap) -> Response {
         }))
         .into_response();
     }
-    let schemas = types.map(|(name, identity)| {
+    let schemas = types.map(|(name, identity, _)| {
         let extension = Extension {
             name: TYPE_EXTENSION.to_owned(),
             // JSON is also YAML.
@@ -142,37 +152,183 @@ pub(super) async fn v2(headers: HeaderMap) -> Response {
     ([(CONTENT_TYPE, V2_PROTOBUF)], document.encode_to_vec()).into_response()
 }
 
-pub(super) async fn index() -> Json<Value> {
+/// All groups with their versions, beginning with the core group.
+fn all_versions(types: &api::Types) -> Vec<(&'static str, &'static str)> {
+    let groups = types.groups().into_iter();
+    let groups = groups.flat_map(|group| {
+        let versions = types.versions(group).into_iter();
+        versions.map(move |version| (group, version))
+    });
+    iter::once(("", "v1")).chain(groups).collect()
+}
+
+/// The name of the schema for a type, which begins with the domain of its group in reverse.
+fn schema_name(resource: &Resource) -> String {
+    let (group, version, kind) = (resource.group, resource.version(), resource.kind);
+    if resource.is_custom() {
+        let domain: Vec<_> = group.rsplit('.').collect();
+        return format!("{}.{version}.{kind}", domain.join("."));
+    }
+    let package = if group.is_empty() { "core" } else { group };
+    format!("io.k8s.{package}.{version}.{kind}")
+}
+
+const METADATA: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta";
+
+fn metadata_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "ObjectMeta is metadata that all persisted resources must have, which \
+                        includes all objects users must create.",
+    })
+}
+
+/// Add what all objects have to the schema of a custom type.
+fn custom_schema(source: &Value, references: &str, is_old: bool) -> Value {
+    if is_old && source[PRESERVE] == true {
+        // Clients would refuse all other fields.
+        return json!({"type": "object"});
+    }
+    let mut schema = source.clone();
+    complete(&mut schema, true, references, is_old);
+    schema
+}
+
+const PRESERVE: &str = "x-kubernetes-preserve-unknown-fields";
+
+/// Add the fields of objects, and remove what version 2 does not have.
+fn complete(schema: &mut Value, is_object: bool, references: &str, is_old: bool) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    let preserves = fields.get(PRESERVE).is_some_and(|value| *value == true);
+    if is_old {
+        let is_nullable = fields.remove("nullable").is_some_and(|value| value == true);
+        for key in ["allOf", "anyOf", "oneOf", "not"] {
+            fields.remove(key);
+        }
+        if is_nullable || preserves {
+            fields.remove("items");
+            fields.remove("properties");
+        }
+        let is_list = fields.get("type").is_some_and(|kind| kind == "array");
+        if is_nullable || preserves || is_list && !fields.contains_key("items") {
+            fields.remove("type");
+        }
+    }
+    let mut optional = Vec::new();
+    if let Some(Value::Object(properties)) = fields.get_mut("properties") {
+        for (name, property) in properties {
+            if is_old && property["nullable"] == true {
+                optional.push(name.clone());
+            }
+            complete(property, false, references, is_old);
+        }
+    }
+    if let Some(Value::Array(required)) = fields.get_mut("required") {
+        required.retain(|name| !optional.iter().any(|other| name == other));
+        if required.is_empty() {
+            fields.remove("required");
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(schema) = fields.get_mut(key) {
+            complete(schema, false, references, is_old);
+        }
+    }
+    let is_embedded = fields.get("x-kubernetes-embedded-resource");
+    let is_embedded = is_embedded.is_some_and(|value| *value == true) && !(is_old && preserves);
+    if !is_object && !is_embedded {
+        return;
+    }
+    let documentation = "https://git.k8s.io/community/contributors/devel/sig-architecture/\
+                         api-conventions.md";
+    let properties = fields.entry("properties").or_insert_with(|| json!({}));
+    properties["apiVersion"] = json!({
+        "type": "string",
+        "description": format!(
+            "APIVersion defines the versioned schema of this representation of an object. Servers \
+             should convert recognized schemas to the latest internal value, and may reject \
+             unrecognized values. More info: {documentation}#resources"
+        ),
+    });
+    properties["kind"] = json!({
+        "type": "string",
+        "description": format!(
+            "Kind is a string value representing the REST resource this object represents. Servers \
+             may infer this from the endpoint the client submits requests to. Cannot be updated. In \
+             CamelCase. More info: {documentation}#types-kinds"
+        ),
+    });
+    let description = format!("Standard object's metadata. More info: {documentation}#metadata");
+    let reference = format!("{references}{METADATA}");
+    properties["metadata"] = if is_old {
+        json!({"$ref": reference, "description": description})
+    } else {
+        // Nothing can be next to a reference in version 3.
+        json!({"allOf": [{"$ref": reference}], "description": description, "default": {}})
+    };
+    if is_embedded {
+        let required = fields.entry("required").or_insert_with(|| json!([]));
+        if let Some(required) = required.as_array_mut() {
+            for name in ["kind", "apiVersion"] {
+                if !required.iter().any(|other| other == name) {
+                    required.push(name.into());
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn index(State(state): State<AppState>) -> Json<Value> {
+    let types = state.registry.types();
     let mut paths = Map::new();
-    let groups = Resource::groups();
-    let groups = groups
-        .iter()
-        .map(|group| format!("apis/{}", Resource::group_version(group)));
-    for path in iter::once("api/v1".to_owned()).chain(groups) {
-        let url = json!({"serverRelativeURL": format!("/openapi/v3/{path}")});
-        paths.insert(path, url);
+    for (group, version) in all_versions(&types) {
+        let path = path_of(group, version);
+        let mut url = format!("/openapi/v3{path}");
+        // Clients keep documents until the URL changes.
+        if types.in_version(group, version).any(Resource::is_custom) {
+            let _ = write!(url, "?hash={}", hash(&document(&types, group, version)));
+        }
+        let path = path.trim_start_matches('/').to_owned();
+        paths.insert(path, json!({"serverRelativeURL": url}));
     }
     Json(json!({"paths": paths}))
 }
 
-pub(super) async fn core() -> Json<Value> {
-    Json(document(""))
+fn hash(document: &Value) -> String {
+    let digest = digest(&SHA256, document.to_string().as_bytes());
+    let bytes = digest.as_ref().iter().take(16);
+    bytes.map(|byte| format!("{byte:02X}")).collect()
 }
 
-pub(super) async fn group(Path(path): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
-    let (group, version) = path;
-    check_version(&group, &version)?;
-    Ok(Json(document(&group)))
-}
-
-fn document(group: &str) -> Value {
-    let mut paths = Map::new();
-    let root = if group.is_empty() {
-        "/api/v1".to_owned()
+fn path_of(group: &str, version: &str) -> String {
+    if group.is_empty() {
+        format!("/api/{version}")
     } else {
-        format!("/apis/{}", Resource::group_version(group))
-    };
-    for resource in Resource::in_group(group) {
+        format!("/apis/{group}/{version}")
+    }
+}
+
+pub(super) async fn core(State(state): State<AppState>) -> Json<Value> {
+    Json(document(&state.registry.types(), "", "v1"))
+}
+
+pub(super) async fn group(
+    State(state): State<AppState>,
+    Path((group, version)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let types = state.registry.types();
+    check_version(&types, &group, &version)?;
+    Ok(Json(document(&types, &group, &version)))
+}
+
+fn document(types: &api::Types, group: &str, version: &str) -> Value {
+    let mut paths = Map::new();
+    let mut schemas = Map::new();
+    let root = path_of(group, version);
+    let operation = |kind: &str, action: &str| operation([group, version, kind], action);
+    for resource in types.in_version(group, version) {
         let prefix = if resource.namespaced {
             "/namespaces/{namespace}"
         } else {
@@ -180,24 +336,37 @@ fn document(group: &str) -> Value {
         };
         let collection = format!("{root}{prefix}/{}", resource.plural);
         let object = format!("{collection}/{{name}}");
+        let mut get = operation(resource.kind, "get");
+        if let Some(source) = types.schema_source(resource) {
+            let references = "#/components/schemas/";
+            let name = schema_name(resource);
+            let mut schema = custom_schema(source, references, false);
+            schema[TYPE_EXTENSION] = json!([get[TYPE_EXTENSION]]);
+            get["responses"]["200"]["content"] = json!({
+                "application/json": {"schema": {"$ref": format!("{references}{name}")}},
+            });
+            schemas.insert(name, schema);
+            schemas.insert(METADATA.to_owned(), metadata_schema());
+        }
         paths.insert(
             collection,
             json!({
                 "parameters": path_parameters(resource, false),
-                "post": operation(group, resource.kind, "post"),
+                "post": operation(resource.kind, "post"),
             }),
         );
-        paths.insert(
-            object,
-            json!({
-                "parameters": path_parameters(resource, true),
-                "put": operation(group, resource.kind, "put"),
-                "patch": operation(group, resource.kind, "patch"),
-            }),
-        );
+        let mut entry = json!({
+            "parameters": path_parameters(resource, true),
+            "put": operation(resource.kind, "put"),
+            "patch": operation(resource.kind, "patch"),
+        });
+        if resource.is_custom() {
+            entry["get"] = get;
+        }
+        paths.insert(object, entry);
     }
     for review in Review::in_group(group) {
-        let post = operation(group, review.kind, "post");
+        let post = operation(review.kind, "post");
         let prefix = if review.namespaced {
             "/namespaces/{namespace}"
         } else {
@@ -206,11 +375,15 @@ fn document(group: &str) -> Value {
         let path = format!("{root}{prefix}/{}", review.plural);
         paths.insert(path, json!({"post": post}));
     }
-    json!({
+    let mut document = json!({
         "openapi": "3.0.0",
         "info": {"title": "Konex", "version": VERSION},
         "paths": paths,
-    })
+    });
+    if !schemas.is_empty() {
+        document["components"] = json!({"schemas": schemas});
+    }
+    document
 }
 
 fn path_parameters(resource: &Resource, has_name: bool) -> Vec<Value> {
@@ -230,12 +403,12 @@ fn path_parameters(resource: &Resource, has_name: bool) -> Vec<Value> {
 
 /// Request bodies are left out. If they listed strategic merge patches, kubectl would look for a
 /// schema. Without them it uses what it knows about the built-in types.
-fn operation(group: &str, kind: &str, action: &str) -> Value {
+fn operation([group, version, kind]: [&str; 3], action: &str) -> Value {
     json!({
         "x-kubernetes-action": action,
         TYPE_EXTENSION: {
             "group": group,
-            "version": Resource::version(group),
+            "version": version,
             "kind": kind,
         },
         "parameters": [{

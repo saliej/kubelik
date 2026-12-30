@@ -149,6 +149,10 @@ mod tests {
             "duration",
             "time",
             "microtime",
+            "float",
+            "schemaorarray",
+            "schemaorbool",
+            "schemaorstrings",
         ];
         for line in FILES.into_iter().flat_map(str::lines) {
             let (name, fields) = line.split_once(' ').unwrap_or((line, ""));
@@ -171,7 +175,7 @@ mod tests {
     #[test]
     fn all_resources_have_a_schema() {
         for resource in super::super::RESOURCES {
-            let version = super::super::Resource::version(resource.group);
+            let version = super::super::Resource::version_of(resource.group);
             let name = message_name(resource.group, version, resource.kind);
             assert!(fields(&name).is_some(), "{name}");
         }

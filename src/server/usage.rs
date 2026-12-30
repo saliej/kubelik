@@ -27,7 +27,7 @@ pub(super) struct Question {
 
 pub(super) fn find(path: &str) -> Option<Question> {
     let rest = path.strip_prefix("/apis/")?.strip_prefix(USAGE_GROUP)?;
-    let version = Resource::version(USAGE_GROUP);
+    let version = Resource::version_of(USAGE_GROUP);
     let segments: Vec<_> = rest.strip_prefix('/')?.split('/').collect();
     let (first, segments) = segments.split_first()?;
     if *first != version || segments.iter().any(|segment| segment.is_empty()) {
@@ -133,7 +133,7 @@ fn describe(resource: &Resource, object: &Value, latest: &Measurement) -> Option
             answer["metadata"][key] = value.clone();
         }
     }
-    if resource.kind == "Node" {
+    if resource.is(&NODES) {
         answer["usage"] = amounts(latest.node?);
         return Some(answer);
     }

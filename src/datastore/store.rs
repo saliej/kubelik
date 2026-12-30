@@ -191,6 +191,10 @@ impl Store {
 
     /// The same datastore for changes that are checked, but not stored. Objects keep the revision
     /// that they have, which is zero for new ones.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
     pub fn dry_run(&self) -> Self {
         Self {
             inner: self.inner.clone(),

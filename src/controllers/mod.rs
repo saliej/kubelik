@@ -46,12 +46,11 @@ pub(crate) use volumes::{
 use crate::addons;
 use crate::api::document::{at, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, EVENTS, FieldValidation, Filter, LEASES, Part, PatchType, RESOURCES, Registry,
-    Resource, Scope,
+    ApiError, EVENTS, FieldValidation, Filter, LEASES, Part, PatchType, Registry, Resource, Scope,
 };
 use crate::auth::Authority;
 use crate::config::AddonsConfig;
-use crate::datastore::{Revision, StoreError, Watch};
+use crate::datastore::{Event, EventType, Revision, StoreError, Watch};
 use crate::telemetry::Telemetry;
 
 /// Time until a failed operation is tried again if nothing else happens.
@@ -60,8 +59,8 @@ const RETRY: Duration = Duration::seconds(5);
 const UNWATCHED: [&Resource; 2] = [&EVENTS, &LEASES];
 
 /// The types whose changes can require action. Garbage collection looks at all of them.
-fn watched() -> Vec<&'static Resource> {
-    let mut resources = RESOURCES.to_vec();
+fn watched(registry: &Registry) -> Vec<&'static Resource> {
+    let mut resources = registry.types().stored();
     resources.retain(|resource| {
         !UNWATCHED
             .iter()
@@ -253,7 +252,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings) {
         loop {
             let registry = registry.clone();
             let after = position;
-            let check = move || changed_since(&registry, &watched(), after);
+            let check = move || changed_since(&registry, &watched(&registry), after);
             match tokio::task::spawn_blocking(check).await {
                 Ok(Ok((is_relevant, current))) => {
                     position = current;
@@ -290,11 +289,27 @@ pub(crate) fn changed_since(
             namespace: None,
         };
         let mut watch: Watch = registry.store().watch(scope.selector(), after)?;
-        if watch.next(StdDuration::ZERO)?.is_some() {
-            return Ok((true, current));
+        while let Some(event) = watch.next(StdDuration::ZERO)? {
+            if !resource.is_custom() || concerns_others(&event) {
+                return Ok((true, current));
+            }
         }
     }
     Ok((false, current))
+}
+
+/// Whether a change of a custom object can require action. Only garbage collection looks at them, and
+/// their own controllers can change them all the time.
+fn concerns_others(event: &Event) -> bool {
+    let Some(previous) = &event.previous else {
+        return true;
+    };
+    let is_new =
+        |key| at(previous, &["metadata", key]) != at(&event.object.value, &["metadata", key]);
+    event.event_type == EventType::Deleted
+        || ["ownerReferences", "finalizers", "deletionTimestamp"]
+            .into_iter()
+            .any(is_new)
 }
 
 fn namespace(object: &Value) -> &str {

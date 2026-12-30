@@ -6,12 +6,15 @@ mod autoscaling;
 mod batch;
 pub(crate) mod configuration;
 pub(crate) mod cron;
+pub(crate) mod custom;
 mod disruption;
 pub(crate) mod document;
 mod error;
 pub(crate) mod event;
 mod fields;
+mod format;
 mod helm;
+mod json_path;
 mod lease;
 mod limits;
 mod managed;
@@ -24,7 +27,9 @@ pub(crate) mod pod;
 mod priority;
 mod quota;
 pub(crate) mod rbac;
+mod regular;
 mod resource;
+mod rules;
 mod runtime_class;
 mod scale;
 pub(crate) mod schema;
@@ -32,6 +37,7 @@ mod selector;
 pub(crate) mod service;
 pub(crate) mod service_account;
 pub(crate) mod storage;
+mod structural;
 mod table;
 mod validation;
 mod workload;
@@ -44,6 +50,7 @@ use time::{Duration, OffsetDateTime};
 use tracing::warn;
 
 pub(crate) use autoscaling::rules as scaling_rules;
+pub(crate) use custom::Types;
 pub(crate) use disruption::protects;
 pub use error::{ApiError, Cause};
 pub use page::{Listed, Page};
@@ -51,18 +58,18 @@ pub(crate) use pod::totals;
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
     CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
-    CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES,
-    ENDPOINTS, EVENTS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS, INGRESS_CLASSES, INGRESSES,
-    IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES,
-    PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS,
-    PRIORITY_CLASSES, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS,
-    ROLE_BINDINGS, ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS,
-    SERVICE_CIDRS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VOLUME_ATTACHMENTS,
-    VOLUME_ATTRIBUTES_CLASSES,
+    CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS,
+    DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS,
+    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, NAMESPACES,
+    NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
+    POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
+    RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
+    STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
 };
-pub(crate) use scale::Change as ScaleChange;
+pub(crate) use scale::{Change as ScaleChange, replicas, selector};
 pub use selector::Filter;
-pub(crate) use selector::{matches_labels, selector_of};
+pub(crate) use selector::{matches_labels, parse_selector, selector_of};
 pub(crate) use table::short_duration;
 pub use table::{RowObject, table};
 pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity, quantity_text};
@@ -75,6 +82,7 @@ use document::{
 };
 
 use managed::Writer;
+use rules::Rules;
 
 const CLASSES: Scope = Scope {
     resource: &STORAGE_CLASSES,
@@ -149,6 +157,18 @@ pub struct Written {
     pub is_new: bool,
 }
 
+impl Written {
+    /// Add the warnings about fields that are no longer in the object.
+    fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        for warning in warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        self
+    }
+}
+
 /// What a request makes of an object.
 enum Edit {
     /// Contains who owns which field.
@@ -213,6 +233,10 @@ struct Locks {
     services: Mutex<()>,
     /// Held while an object is compared with the quotas of its namespace.
     quotas: Mutex<()>,
+    /// Held while definitions of types are compared with each other.
+    definitions: Mutex<()>,
+    /// All types. Changes together with their definitions.
+    types: RwLock<Arc<Types>>,
 }
 
 impl Registry {
@@ -255,6 +279,12 @@ impl Registry {
             _ => {}
         }
         registry.ensure_policy()?;
+        registry.settle_definitions()?;
+        for definition in registry.types().definitions() {
+            if let Err(error) = registry.finish_definition(&definition.name) {
+                warn!("cannot delete {}: {}", definition.name, error.message);
+            }
+        }
         for namespace in registry.list(&scope, &Filter::default())?.0 {
             // One namespace must not prevent the start. Another change in it tries again.
             if let Err(error) = registry.finish_namespace(name(&namespace)) {
@@ -298,11 +328,172 @@ impl Registry {
         }
     }
 
-    fn writer<'a>(&'a self, resource: &'a Resource, part: Part) -> Writer<'a> {
+    fn writer<'a>(&'a self, rules: &'a Rules, part: Part) -> Writer<'a> {
         Writer {
-            resource,
+            resource: rules.resource,
             manager: &self.manager,
             part,
+            schema: rules.schema(),
+        }
+    }
+
+    /// All types that the server has at the moment.
+    pub fn types(&self) -> Arc<Types> {
+        let types = self.locks.types.read();
+        types.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn rules(&self, resource: &'static Resource) -> Result<Rules, ApiError> {
+        Rules::new(resource, &self.types())
+    }
+
+    /// Bring a stored object into the version of a type. Objects without a definition stay as they
+    /// are.
+    pub(crate) fn present(&self, resource: &'static Resource, object: Value) -> Value {
+        match self.rules(resource) {
+            Ok(rules) => rules.present(object),
+            Err(_) => object,
+        }
+    }
+
+    /// Decide about the names in all definitions of types, and let the server use them.
+    fn settle_definitions(&self) -> Result<(), ApiError> {
+        if self.store.is_dry_run() {
+            return Ok(());
+        }
+        let _guard = self.locks.definitions.lock();
+        let scope = Scope {
+            resource: &CUSTOM_RESOURCE_DEFINITIONS,
+            namespace: None,
+        };
+        let mut objects = self.store.list(&scope.selector())?.items;
+        // Those that have their names already keep them.
+        objects.sort_by_key(|object| {
+            let created = text(&object.value, &["metadata", "creationTimestamp"]);
+            let is_accepted = custom::has_condition(&object.value, "NamesAccepted");
+            (!is_accepted, created.to_owned())
+        });
+        let mut all: Vec<_> = objects.iter().map(|object| object.value.clone()).collect();
+        for (index, mut object) in objects.into_iter().enumerate() {
+            loop {
+                let mut new = object.value.clone();
+                custom::settle(&mut new, &all);
+                if new == object.value {
+                    all[index] = new;
+                    break;
+                }
+                match self.store.update(&object.key, object.revision, new) {
+                    Ok(object) => {
+                        all[index] = object.value;
+                        break;
+                    }
+                    Err(StoreError::Conflict { .. } | StoreError::NotFound(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                // Changed in the meantime. Decide again.
+                let Some(latest) = self.store.get(&object.key)? else {
+                    all[index] = Value::Null;
+                    break;
+                };
+                object = latest;
+            }
+        }
+        let types = Arc::new(Types::new(&all));
+        *self
+            .locks
+            .types
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = types;
+        Ok(())
+    }
+
+    /// Delete the objects of a type whose definition is being deleted, and the definition itself
+    /// once there are none.
+    fn finish_definition(&self, name: &str) -> Result<(), ApiError> {
+        let scope = Scope {
+            resource: &CUSTOM_RESOURCE_DEFINITIONS,
+            namespace: None,
+        };
+        let key = scope.key(name);
+        let is_ending = |object: &Option<Object>| {
+            object
+                .as_ref()
+                .is_some_and(|object| is_deleting(&object.value))
+        };
+        if !is_ending(&self.store.get(&key)?) {
+            return Ok(());
+        }
+        let mut namespaces = HashSet::new();
+        {
+            // Nobody creates objects from here on.
+            let guard = self.locks.namespaces.write();
+            let _guard = guard.unwrap_or_else(PoisonError::into_inner);
+            self.settle_definitions()?;
+            let types = self.types();
+            let definition = types.definitions().iter().find(|other| other.name == name);
+            let mut remaining = 0;
+            if let Some(definition) = definition {
+                let contents = Scope {
+                    resource: definition.stored(),
+                    namespace: None,
+                };
+                for object in self.store.list(&contents.selector())?.items {
+                    let (namespace, name) = (object.key.namespace, object.key.name);
+                    let contents = Scope {
+                        resource: contents.resource,
+                        namespace: Some(namespace.clone()).filter(|name| !name.is_empty()),
+                    };
+                    match self.mark_or_remove(&contents, &name, &DeleteOptions::default()) {
+                        Ok(Deleted::Removed(_)) => {
+                            namespaces.insert(namespace);
+                        }
+                        Ok(Deleted::Terminating(_)) => remaining += 1,
+                        Err(error) if error.code == 404 => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            while remaining == 0
+                && let Some(object) = self.store.get(&key)?
+                && is_deleting(&object.value)
+            {
+                let mut new = object.value.clone();
+                let mut finalizers = items(at(&new, &["metadata", "finalizers"])).to_vec();
+                finalizers.retain(|entry| entry != custom::CLEANUP_FINALIZER);
+                let result = if finalizers.is_empty() {
+                    self.store.delete(&key, Some(object.revision))
+                } else {
+                    set_metadata(&mut new, "finalizers", finalizers);
+                    if new == object.value {
+                        break;
+                    }
+                    self.store.update(&key, object.revision, new)
+                };
+                match result {
+                    Ok(_) | Err(StoreError::NotFound(_)) => break,
+                    Err(StoreError::Conflict { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            self.settle_definitions()?;
+        }
+        for namespace in namespaces.iter().filter(|name| !name.is_empty()) {
+            self.finish_namespace(namespace)?;
+        }
+        Ok(())
+    }
+
+    /// Continue the deletions that can wait for an object that is gone now.
+    fn finish_others(&self, scope: &Scope) -> Result<(), ApiError> {
+        if scope.resource.custom.is_some()
+            && let Some(definition) = self.types().definition(scope.resource)
+            && definition.is_ending
+        {
+            self.finish_definition(&definition.name)?;
+        }
+        match &scope.namespace {
+            Some(namespace) => self.finish_namespace(namespace),
+            None => Ok(()),
         }
     }
 
@@ -353,13 +544,16 @@ impl Registry {
     }
 
     pub fn get(&self, scope: &Scope, name: &str) -> Result<Value, ApiError> {
-        Ok(to_document(self.find(scope, name)?))
+        let rules = self.rules(scope.resource)?;
+        Ok(rules.present(to_document(self.find(scope, name)?)))
     }
 
     /// Return the matching objects and the revision of the list.
     pub fn list(&self, scope: &Scope, filter: &Filter) -> Result<(Vec<Value>, Revision), ApiError> {
+        let rules = self.rules(scope.resource)?;
         let list = self.store.list(&scope.selector())?;
         let documents = list.items.into_iter().map(to_document);
+        let documents = documents.map(|document| rules.present(document));
         Ok((
             documents
                 .filter(|document| filter.matches(document))
@@ -370,8 +564,10 @@ impl Registry {
 
     /// Get the objects whose names start with this text.
     pub(crate) fn list_prefix(&self, scope: &Scope, prefix: &str) -> Result<Vec<Value>, ApiError> {
+        let rules = self.rules(scope.resource)?;
         let objects = self.store.list_prefix(&scope.selector(), prefix)?;
-        Ok(objects.into_iter().map(to_document).collect())
+        let documents = objects.into_iter().map(to_document);
+        Ok(documents.map(|document| rules.present(document)).collect())
     }
 
     /// Get a part of a list, or the list as of an earlier revision.
@@ -381,6 +577,7 @@ impl Registry {
         filter: &Filter,
         page: &Page,
     ) -> Result<Listed, ApiError> {
+        let rules = self.rules(scope.resource)?;
         let current = self.store.revision();
         if let Some(requested) = page.oldest.filter(|oldest| *oldest > current) {
             return Err(StoreError::FutureRevision { requested, current }.into());
@@ -392,6 +589,7 @@ impl Registry {
             .list_part(&scope.selector(), page.revision, after)
             .map_err(|error| page.explain(error))?;
         let documents = list.items.into_iter().map(to_document);
+        let documents = documents.map(|document| rules.present(document));
         let documents = documents.filter(|document| filter.matches(document));
         Ok(page.cut(documents.collect(), list.revision, filter.is_empty()))
     }
@@ -427,6 +625,7 @@ impl Registry {
         guard: Guard,
     ) -> Result<Written, ApiError> {
         let resource = scope.resource;
+        let rules = self.rules(resource)?;
         let (mut document, is_applied) = match edit {
             Edit::Applied(document) => (document, true),
             Edit::Other(document) => (document, false),
@@ -437,7 +636,7 @@ impl Registry {
                 "resourceVersion should not be set on objects to be created",
             ));
         }
-        let warnings = check_fields(resource, &document, None, validation, &self.duplicates)?;
+        let warnings = rules.check(&mut document, None, validation, &self.duplicates)?;
 
         let prefix = text(&document, &["metadata", "generateName"]).to_owned();
         let generated = name(&document).is_empty() && !prefix.is_empty();
@@ -445,8 +644,8 @@ impl Registry {
             // What the server adds later belongs to nobody.
             remove_metadata(&mut document, "managedFields");
             let mut complete = document.clone();
-            (resource.set_defaults)(&mut complete);
-            let managed = self.writer(resource, Part::Main).after_creation(&complete);
+            rules.set_defaults(&mut complete);
+            let managed = self.writer(&rules, Part::Main).after_creation(&complete);
             if !managed.is_null() {
                 set_metadata(&mut document, "managedFields", managed);
             }
@@ -462,11 +661,11 @@ impl Registry {
         }
         set_metadata(&mut document, "uid", new_uid());
         set_metadata(&mut document, "creationTimestamp", now_timestamp());
-        if resource.has_generation {
+        if resource.has_generation || resource.custom.is_some() {
             set_metadata(&mut document, "generation", 1);
         }
 
-        if resource.kind == PODS.kind {
+        if resource.is(&PODS) {
             self.apply_service_account(scope, &mut document)?;
             let classes = Scope {
                 resource: &PRIORITY_CLASSES,
@@ -490,7 +689,7 @@ impl Registry {
             }
         }
 
-        if resource.kind == INGRESSES.kind {
+        if resource.is(&INGRESSES) {
             let classes = Scope {
                 resource: &INGRESS_CLASSES,
                 namespace: None,
@@ -499,7 +698,7 @@ impl Registry {
             networking::apply_class(&mut document, &classes);
         }
 
-        if resource.kind == PERSISTENT_VOLUME_CLAIMS.kind {
+        if resource.is(&PERSISTENT_VOLUME_CLAIMS) {
             if storage::wants_default_class(&document) && document["spec"].is_object() {
                 let classes = self.list(&CLASSES, &Filter::default())?.0;
                 if let Some(class) = storage::default_class(&classes) {
@@ -515,6 +714,21 @@ impl Registry {
             .namespaces
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        if resource.custom.is_some() {
+            let present = self.rules(resource)?.definition;
+            if present.is_some_and(|definition| definition.is_ending) {
+                return Err(ApiError::new(
+                    405,
+                    "MethodNotAllowed",
+                    "create not allowed while custom resource definition is terminating",
+                ));
+            }
+            if resource.has_status
+                && let Some(fields) = document.as_object_mut()
+            {
+                fields.remove("status");
+            }
+        }
         let _services = self.lock_services(resource);
         for attempt in 1.. {
             if generated {
@@ -524,15 +738,15 @@ impl Registry {
                     format!("{prefix}{}", random_suffix()),
                 );
             }
-            (resource.set_defaults)(&mut document);
+            rules.set_defaults(&mut document);
             (resource.prepare)(&mut document);
             let mut causes = self.allocate(resource, &mut document, None)?;
             validation::metadata(resource, &document, &mut causes);
-            (resource.validate)(&document, &mut causes);
-            if resource.kind == INGRESSES.kind {
+            rules.validate(&document, None, &mut causes);
+            if resource.is(&INGRESSES) {
                 networking::validate_new_ingress(&document, &mut causes);
             }
-            if resource.kind == PODS.kind {
+            if resource.is(&PODS) {
                 pod::validate_new(at(&document, &["spec"]), "spec", &mut causes);
             }
             let name = name(&document).to_owned();
@@ -547,10 +761,15 @@ impl Registry {
             if quotas.is_some() {
                 self.check_quotas(scope, &document, None)?;
             }
-            match self.store.create(&scope.key(&name), document.clone()) {
+            let mut stored = document.clone();
+            rules.store(&mut stored);
+            match self.store.create(&scope.key(&name), stored) {
                 Ok(object) => {
+                    if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
+                        self.settle_definitions()?;
+                    }
                     return Ok(Written {
-                        object: to_document(object),
+                        object: rules.present(to_document(object)),
                         warnings,
                         is_new: true,
                     });
@@ -638,8 +857,9 @@ impl Registry {
         let mut config = config.clone();
         set_identity(scope, &mut config)?;
         // The types have to be right before fields can be merged.
-        check_fields(scope.resource, &config, None, FieldValidation::Ignore, &[])?;
-        let writer = self.writer(scope.resource, part);
+        let rules = self.rules(scope.resource)?;
+        let warnings = rules.check(&mut config, None, validation, &[])?;
+        let writer = self.writer(&rules, part);
         loop {
             let written = self.modify(scope, name, part, validation, guard, |old| {
                 let mut new = writer.apply(old, &config, force)?;
@@ -648,7 +868,7 @@ impl Registry {
             });
             let is_missing = matches!(&written, Err(error) if error.code == 404);
             if !is_missing || part != Part::Main {
-                return written;
+                return written.map(|written| written.with_warnings(warnings));
             }
             match document::name(&config) {
                 "" => set_metadata(&mut config, "name", name),
@@ -663,7 +883,7 @@ impl Registry {
             match self.create_edit(scope, Edit::Applied(new), validation, guard) {
                 // Somebody else was faster.
                 Err(error) if error.reason == "AlreadyExists" => {}
-                result => return result,
+                result => return result.map(|written| written.with_warnings(warnings)),
             }
         }
     }
@@ -714,17 +934,23 @@ impl Registry {
         name: &str,
         options: &DeleteOptions,
     ) -> Result<Deleted, ApiError> {
-        if scope.resource.kind == "Namespace" && namespace::PROTECTED.contains(&name) {
+        if scope.resource.is(&NAMESPACES) && namespace::PROTECTED.contains(&name) {
             let detail = "this namespace may not be deleted";
             return Err(ApiError::forbidden(scope.resource, name, detail));
         }
+        let rules = self.rules(scope.resource)?;
         let deleted = self.mark_or_remove(scope, name, options)?;
-        if scope.resource.kind == "Namespace" {
+        if scope.resource.is(&NAMESPACES) {
             self.finish_namespace(name)?;
-        } else if let (Deleted::Removed(_), Some(namespace)) = (&deleted, &scope.namespace) {
-            self.finish_namespace(namespace)?;
+        } else if scope.resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
+            self.finish_definition(name)?;
+        } else if matches!(deleted, Deleted::Removed(_)) {
+            self.finish_others(scope)?;
         }
-        Ok(deleted)
+        Ok(match deleted {
+            Deleted::Removed(document) => Deleted::Removed(rules.present(document)),
+            Deleted::Terminating(document) => Deleted::Terminating(rules.present(document)),
+        })
     }
 
     /// Delete all objects that match a filter. Returns them as they were before.
@@ -797,7 +1023,7 @@ impl Registry {
 
             let finalizer = match options.propagation {
                 // Garbage collection does not look at them.
-                _ if resource.kind == EVENTS.kind => None,
+                _ if resource.is(&EVENTS) => None,
                 Propagation::Background => None,
                 Propagation::Foreground => Some(FOREGROUND_FINALIZER),
                 Propagation::Orphan => Some(ORPHAN_FINALIZER),
@@ -813,15 +1039,14 @@ impl Registry {
                 set_metadata(&mut document, "finalizers", finalizers);
             }
 
-            let is_pod = resource.kind == "Pod";
+            let is_pod = resource.is(&PODS);
             let was_deleting = is_deleting(&document);
             let grace = if is_pod {
                 pod_grace_period(&document, options.grace_period_seconds)
             } else {
                 0
             };
-            let result = if grace == 0 && !has_finalizers(&document) && resource.kind != "Namespace"
-            {
+            let result = if grace == 0 && !has_finalizers(&document) && !resource.is(&NAMESPACES) {
                 self.store
                     .delete(&key, Some(revision))
                     .map(|object| Deleted::Removed(to_document(object)))
@@ -834,10 +1059,11 @@ impl Registry {
                 let deadline = timestamp(Duration::seconds(grace));
                 set_metadata(&mut document, "deletionTimestamp", deadline);
                 set_metadata(&mut document, "deletionGracePeriodSeconds", grace);
-                if resource.has_generation && !was_deleting {
+                let has_generation = resource.has_generation || resource.custom.is_some();
+                if has_generation && !was_deleting {
                     increase_generation(&mut document);
                 }
-                if resource.kind == "Namespace"
+                if resource.is(&NAMESPACES)
                     && let Some(status) = object_mut(&mut document, "status")
                 {
                     status.insert("phase".to_owned(), "Terminating".into());
@@ -884,17 +1110,17 @@ impl Registry {
         // Helm needs what it stored about a release to remove it. Running programs can need the
         // other objects until the end, such as NetworkPolicies. Jobs keep their Pods until they are
         // deleted themselves.
-        let steps = [HELM_CHARTS.kind, PODS.kind, JOBS.kind];
-        let step = |resource: &Resource| match steps.iter().position(|kind| *kind == resource.kind)
-        {
-            Some(0) => 0,
-            Some(_) => 1,
-            None => 2,
+        let step = |resource: &Resource| {
+            if resource.is(&HELM_CHARTS) {
+                0
+            } else if resource.is(&PODS) || resource.is(&JOBS) {
+                1
+            } else {
+                2
+            }
         };
-        let mut resources: Vec<_> = RESOURCES
-            .into_iter()
-            .filter(|other| other.namespaced)
-            .collect();
+        let mut resources = self.types().stored();
+        resources.retain(|resource| resource.namespaced);
         resources.sort_by_key(|resource| step(resource));
         let mut present = 0;
         for resource in resources {
@@ -956,10 +1182,12 @@ impl Registry {
         let resource = scope.resource;
         let mut services = self.lock_services(resource);
         loop {
+            let rules = self.rules(resource)?;
             let object = self.find(scope, name)?;
             let (key, revision) = (object.key.clone(), object.revision);
-            let old = to_document(object);
-            let (changed, is_applied) = match change(&old)? {
+            let is_current = rules.is_current(&object.value);
+            let old = rules.present(to_document(object));
+            let (mut changed, is_applied) = match change(&old)? {
                 Edit::Applied(document) => (document, true),
                 Edit::Other(document) => (document, false),
             };
@@ -977,15 +1205,14 @@ impl Registry {
             if !requested_name.is_empty() && requested_name != name {
                 return Err(wrong_name(name, requested_name));
             }
-            let warnings =
-                check_fields(resource, &changed, Some(&old), validation, &self.duplicates)?;
+            let warnings = rules.check(&mut changed, Some(&old), validation, &self.duplicates)?;
 
             let requested = at(&changed, &["metadata", "managedFields"]).clone();
-            let mut new = combine(resource, part, &old, changed);
+            let mut new = combine(&rules, part, &old, changed);
             let managed = if is_applied {
                 requested
             } else {
-                let writer = self.writer(resource, part);
+                let writer = self.writer(&rules, part);
                 writer.after_update(&old, &new, &requested)
             };
             if managed.is_null() {
@@ -998,7 +1225,7 @@ impl Registry {
                 Part::Status | Part::EphemeralContainers | Part::Finalizers => Vec::new(),
             };
             validation::metadata(resource, &new, &mut causes);
-            (resource.validate)(&new, &mut causes);
+            rules.validate(&new, Some(&old), &mut causes);
             match part {
                 Part::Main | Part::Scale => (resource.validate_update)(&new, &old, &mut causes),
                 Part::Status | Part::Finalizers => {}
@@ -1009,7 +1236,8 @@ impl Registry {
             if !causes.is_empty() {
                 return Err(ApiError::invalid(resource, name, causes));
             }
-            if managed::is_unchanged(&old, &new) {
+            // Writing an object again is how users change the version in which it is stored.
+            if managed::is_unchanged(&old, &new) && is_current {
                 return Ok(Written {
                     object: old,
                     warnings,
@@ -1017,13 +1245,13 @@ impl Registry {
                 });
             }
             guard(&new, Some(&old))?;
-            let is_claim = resource.kind == PERSISTENT_VOLUME_CLAIMS.kind && part == Part::Main;
+            let is_claim = resource.is(&PERSISTENT_VOLUME_CLAIMS) && part == Part::Main;
             if is_claim && storage::is_expansion(&new, &old) {
                 self.check_expansion(&new)?;
                 self.check_claim_limits(scope, &new)?;
             }
             // Other objects cannot need more later.
-            let can_grow = is_claim || resource.kind == SERVICES.kind && part == Part::Main;
+            let can_grow = is_claim || resource.is(&SERVICES) && part == Part::Main;
             let quotas = can_grow.then(|| self.lock_quotas(scope)).transpose()?;
             let quotas = quotas.flatten();
             if quotas.is_some() {
@@ -1031,9 +1259,10 @@ impl Registry {
             }
 
             remove_metadata(&mut new, "resourceVersion");
+            rules.store(&mut new);
             // Removing the last finalizer completes a deletion.
             let grace = at(&new, &["metadata", "deletionGracePeriodSeconds"]);
-            let is_done = resource.kind != "Namespace"
+            let is_done = !resource.is(&NAMESPACES)
                 && is_deleting(&new)
                 && !has_finalizers(&new)
                 && grace.as_i64().unwrap_or(0) == 0;
@@ -1047,13 +1276,16 @@ impl Registry {
                     // Creating an object takes the lock of the namespaces before these.
                     drop(services.take());
                     drop(quotas);
-                    if resource.kind == "Namespace" {
+                    if resource.is(&NAMESPACES) {
                         self.finish_namespace(name)?;
-                    } else if let (true, Some(namespace)) = (is_done, &scope.namespace) {
-                        self.finish_namespace(namespace)?;
+                    } else if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
+                        self.settle_definitions()?;
+                        self.finish_definition(name)?;
+                    } else if is_done {
+                        self.finish_others(scope)?;
                     }
                     return Ok(Written {
-                        object: to_document(object),
+                        object: rules.present(to_document(object)),
                         warnings,
                         is_new: false,
                     });
@@ -1157,7 +1389,7 @@ impl Registry {
     /// Quotas only work if nothing is created between the check and the creation. `None` if the
     /// namespace has no quotas.
     fn lock_quotas(&self, scope: &Scope) -> Result<Option<MutexGuard<'_, ()>>, ApiError> {
-        if !scope.resource.namespaced || scope.resource.kind == EVENTS.kind {
+        if !scope.resource.namespaced || scope.resource.is(&EVENTS) {
             return Ok(None);
         }
         let guard = self
@@ -1180,7 +1412,7 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        (resource.kind == SERVICES.kind).then(guard)
+        (resource.is(&SERVICES)).then(guard)
     }
 
     /// Give a Service the numbers that no other one may have. Returns what is wrong with requested
@@ -1191,7 +1423,7 @@ impl Registry {
         document: &mut Value,
         old: Option<&Value>,
     ) -> Result<Vec<Cause>, ApiError> {
-        if resource.kind != SERVICES.kind {
+        if !resource.is(&SERVICES) {
             return Ok(Vec::new());
         }
         let scope = Scope {
@@ -1307,7 +1539,7 @@ fn check_fields(
     validation: FieldValidation,
     duplicates: &[String],
 ) -> Result<Vec<String>, ApiError> {
-    let version = Resource::version(resource.group);
+    let version = Resource::version_of(resource.group);
     let decode = |document: &Value| {
         (resource.decode)(document).map_err(|error| {
             ApiError::bad_request(format!(
@@ -1324,9 +1556,23 @@ fn check_fields(
         Some(old) => unknown_fields(old, &decode(old)?).into_iter().collect(),
         None => HashSet::new(),
     };
-    let warnings: Vec<_> = unknown_fields(document, &known)
+    let unknown = unknown_fields(document, &known).into_iter();
+    let unknown = unknown.filter(|field| !existing.contains(field)).collect();
+    report_fields(resource, unknown, validation, duplicates)
+}
+
+/// Warn about fields that are unknown or occur more than once, or refuse them.
+fn report_fields(
+    resource: &Resource,
+    unknown: Vec<String>,
+    validation: FieldValidation,
+    duplicates: &[String],
+) -> Result<Vec<String>, ApiError> {
+    if validation == FieldValidation::Ignore {
+        return Ok(Vec::new());
+    }
+    let warnings: Vec<_> = unknown
         .into_iter()
-        .filter(|field| !existing.contains(field))
         .map(|field| format!("unknown field {field:?}"))
         .chain(
             duplicates
@@ -1336,8 +1582,9 @@ fn check_fields(
         .collect();
     if validation == FieldValidation::Strict && !warnings.is_empty() {
         return Err(ApiError::bad_request(format!(
-            "{} in version {version:?} cannot be handled as a {}: strict decoding error: {}",
+            "{} in version {:?} cannot be handled as a {}: strict decoding error: {}",
             resource.kind,
+            resource.version(),
             resource.kind,
             warnings.join(", ")
         )));
@@ -1346,10 +1593,20 @@ fn check_fields(
 }
 
 /// Build the new object from the parts that the request may change.
-fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> Value {
+fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value {
+    let resource = rules.resource;
     if part == Part::Status {
         let mut new = old.clone();
         new["status"] = changed["status"].take();
+        if resource.custom.is_some() {
+            if new["status"].is_null()
+                && let Some(fields) = new.as_object_mut()
+            {
+                fields.remove("status");
+            }
+            rules.set_defaults(&mut new);
+            return new;
+        }
         // As in upstream, these can change together with the status.
         for key in ["labels", "annotations"] {
             match at(&changed, &["metadata", key]) {
@@ -1372,6 +1629,8 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
         return new;
     }
     match old.get("status") {
+        // Custom types without the subresource have it as an ordinary field.
+        _ if resource.custom.is_some() && !resource.has_status => {}
         Some(status) => changed["status"] = status.clone(),
         None => {
             if let Some(fields) = changed.as_object_mut() {
@@ -1394,13 +1653,13 @@ fn combine(resource: &Resource, part: Part, old: &Value, mut changed: Value) -> 
             value => set_metadata(&mut changed, key, value.clone()),
         }
     }
-    if resource.kind == "Namespace" {
+    if resource.is(&NAMESPACES) {
         // They have their own subresource.
         changed["spec"] = old["spec"].clone();
     }
     remove_metadata(&mut changed, "selfLink");
-    (resource.set_defaults)(&mut changed);
-    if resource.has_generation && changed.get("spec") != old.get("spec") {
+    rules.set_defaults(&mut changed);
+    if rules.is_new_generation(&changed, old) {
         increase_generation(&mut changed);
     }
     changed

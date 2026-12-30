@@ -8,7 +8,7 @@ use time::{Duration, OffsetDateTime};
 use super::document::{at, items, name, parse_timestamp, text};
 use super::error::Cause;
 use super::pod::{qos_class, totals};
-use super::resource::{RESOURCES, Resource};
+use super::resource::Resource;
 use super::storage::requested;
 use super::validation::{quantity, quantity_text};
 use super::{
@@ -126,7 +126,7 @@ fn applies(quota: &Value, resource: &Resource, object: &Value) -> bool {
     let spec = at(quota, &["spec"]);
     let scopes = items(&spec["scopes"]).iter().filter_map(Value::as_str);
     let expressions = items(at(spec, &["scopeSelector", "matchExpressions"]));
-    let is_claim = resource.kind == PERSISTENT_VOLUME_CLAIMS.kind;
+    let is_claim = resource.is(&PERSISTENT_VOLUME_CLAIMS);
     let mut scopes = scopes.map(|scope| (scope, &Value::Null)).chain(
         expressions
             .iter()
@@ -137,7 +137,7 @@ fn applies(quota: &Value, resource: &Resource, object: &Value) -> bool {
             let class = text(object, &["spec", "volumeAttributesClassName"]);
             is_claim && selects(expression, class)
         } else {
-            resource.kind == PODS.kind && is_in_scope(scope, expression, object)
+            resource.is(&PODS) && is_in_scope(scope, expression, object)
         }
     })
 }
@@ -185,7 +185,7 @@ fn usage(resource: &Resource, object: &Value, now: OffsetDateTime) -> Usage {
         group => format!("count/{}.{group}", resource.plural),
     };
     usage.insert(count, 1.0);
-    if resource.kind == PODS.kind {
+    if resource.is(&PODS) {
         if !is_gone(object, now) {
             usage.insert("pods".to_owned(), 1.0);
             for (name, amount) in totals(object, "requests") {
@@ -203,7 +203,7 @@ fn usage(resource: &Resource, object: &Value, now: OffsetDateTime) -> Usage {
     if resource.group.is_empty() && OBJECTS.contains(&resource.plural) {
         usage.insert(resource.plural.to_owned(), 1.0);
     }
-    if resource.kind == PERSISTENT_VOLUME_CLAIMS.kind {
+    if resource.is(&PERSISTENT_VOLUME_CLAIMS) {
         let class = text(object, &["spec", "storageClassName"]);
         let size = requested(object);
         usage.insert("requests.storage".to_owned(), size);
@@ -213,7 +213,7 @@ fn usage(resource: &Resource, object: &Value, now: OffsetDateTime) -> Usage {
             usage.insert(resource("persistentvolumeclaims"), 1.0);
         }
     }
-    if resource.kind == SERVICES.kind {
+    if resource.is(&SERVICES) {
         let spec = at(object, &["spec"]);
         let is_balanced = spec["type"] == "LoadBalancer";
         let ports = items(&spec["ports"]);
@@ -252,11 +252,10 @@ impl Registry {
             .flatten()
             .map(|(name, _)| (name.clone(), 0.0))
             .collect();
-        let counted: Vec<_> = RESOURCES
-            .iter()
-            .filter(|resource| resource.namespaced)
-            .filter(|resource| total.keys().any(|name| concerns(name, resource)))
-            .collect();
+        let mut counted = self.types().stored();
+        counted.retain(|resource| {
+            resource.namespaced && total.keys().any(|name| concerns(name, resource))
+        });
         for resource in counted {
             let scope = Scope {
                 resource,
@@ -312,7 +311,7 @@ impl Registry {
                 prefix => prefix,
             };
             let refuse = |message: &str| Err(ApiError::forbidden(resource, object, message));
-            if resource.kind == PODS.kind && old.is_none() {
+            if resource.is(&PODS) && old.is_none() {
                 let missing = unspecified(new, &hard);
                 if !missing.is_empty() {
                     let message = format!("failed quota: {quota_name}: must specify {missing}");
@@ -363,12 +362,12 @@ fn concerns(quota: &str, resource: &Resource) -> bool {
         return plural == resource.plural && group == resource.group;
     }
     if quota == "requests.storage" || quota.contains(CLASS_SUFFIX) {
-        return resource.kind == PERSISTENT_VOLUME_CLAIMS.kind;
+        return resource.is(&PERSISTENT_VOLUME_CLAIMS);
     }
     match quota.split_once('.').map_or(quota, |(start, _)| start) {
         start if OBJECTS.contains(&start) => resource.group.is_empty() && start == resource.plural,
         // Everything else is about what containers need.
-        _ => resource.kind == PODS.kind,
+        _ => resource.is(&PODS),
     }
 }
 

@@ -128,7 +128,7 @@ fn message_name(api_version: &str, kind: &str) -> Result<String, String> {
         return Ok("meta.DeleteOptions".to_owned());
     }
     let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
-    let is_known = version == Resource::version(group);
+    let is_known = version == Resource::version_of(group);
     let name = match (api_version, kind) {
         // The only type of the older version that is still in use.
         ("autoscaling/v1", "Scale") => "autoscaling.Scale".to_owned(),
@@ -239,6 +239,40 @@ fn value(kind: &str, wire: Wire, depth: usize) -> Result<Value, String> {
             }
             serde_json::from_slice(raw).map_err(|error| error.to_string())?
         }
+        "float" => {
+            let bytes = wire.bytes()?.try_into();
+            let number = f64::from_le_bytes(bytes.map_err(|_| "a number is missing")?);
+            // Whole numbers have no fraction in JSON.
+            #[allow(clippy::cast_possible_truncation)]
+            if number.fract() == 0.0 && number.abs() < 1e15 {
+                (number as i64).into()
+            } else {
+                number.into()
+            }
+        }
+        // A schema, or something simpler.
+        "schemaorbool" | "schemaorarray" | "schemaorstrings" => {
+            let message = wire.bytes()?;
+            let schema = "apiextensions.JSONSchemaProps";
+            let schema = |wire| value(schema, wire, depth + 1);
+            let first = if kind == "schemaorbool" { 2 } else { 1 };
+            if let Some(wire) = get(message, first)? {
+                return schema(wire);
+            }
+            if kind == "schemaorbool" {
+                return Ok((get(message, 1)?.map_or(Ok(0), Wire::number)? != 0).into());
+            }
+            let mut list = Vec::new();
+            let mut reader = Reader(message);
+            while let Some((_, wire)) = reader.next()? {
+                list.push(if kind == "schemaorarray" {
+                    schema(wire)?
+                } else {
+                    wire.text()?.into()
+                });
+            }
+            list.into()
+        }
         "duration" => {
             let nanoseconds = get(wire.bytes()?, 1)?.map_or(Ok(0), Wire::number)?;
             format!("{nanoseconds}ns").into()
@@ -321,6 +355,32 @@ mod tests {
                     "allocateLoadBalancerNodePorts": false,
                 },
             })
+        );
+    }
+
+    #[test]
+    fn schemas_become_json() {
+        let text = [bytes(5, "string")].concat();
+        let limits = [&[9 << 3 | 1][..], &2.5_f64.to_le_bytes()].concat();
+        let map = [bytes(5, "object"), vec![0xf2, 0x01, 2, 8, 1]].concat();
+        let entry = |name, schema: Vec<u8>| {
+            let entry = [bytes(1, name), bytes(2, schema)].concat();
+            [
+                vec![0xea, 0x01, u8::try_from(entry.len()).expect("short")],
+                entry,
+            ]
+            .concat()
+        };
+        let schema = [entry("a", text), entry("b", limits), entry("c", map)].concat();
+        let mut object = Map::new();
+        read("apiextensions.JSONSchemaProps", &schema, &mut object, 0).expect("read");
+        assert_eq!(
+            Value::from(object),
+            json!({"properties": {
+                "a": {"type": "string"},
+                "b": {"maximum": 2.5},
+                "c": {"type": "object", "additionalProperties": true},
+            }})
         );
     }
 

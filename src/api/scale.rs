@@ -14,16 +14,46 @@ pub(crate) enum Change<'a> {
     Patch(PatchType, &'a Value),
 }
 
+/// Get the size of a workload: what is wanted, and what exists.
+pub(crate) fn replicas(resource: &Resource, object: &Value) -> [i64; 2] {
+    let scale = resource
+        .custom
+        .as_ref()
+        .and_then(|custom| custom.scale.as_ref());
+    let get = |path: &[&str]| at(object, path).as_i64().unwrap_or(0);
+    match scale {
+        Some(scale) => [&scale.wanted, &scale.present].map(|path| get(&borrow(path))),
+        None => [get(&["spec", "replicas"]), get(&["status", "replicas"])],
+    }
+}
+
+fn borrow(path: &[String]) -> Vec<&str> {
+    path.iter().map(String::as_str).collect()
+}
+
+/// The selector for the Pods of a workload in the form of a text.
+pub(crate) fn selector(resource: &Resource, object: &Value) -> String {
+    let Some(custom) = &resource.custom else {
+        return format_selector(&selector_of(object));
+    };
+    let path = custom
+        .scale
+        .as_ref()
+        .and_then(|scale| scale.selector.as_ref());
+    path.map_or(String::new(), |path| text(object, &borrow(path)).to_owned())
+}
+
 /// Describe the size of a workload.
-fn describe(object: &Value) -> Value {
+fn describe(resource: &Resource, object: &Value) -> Value {
+    let [wanted, present] = replicas(resource, object);
     let mut scale = json!({
         "kind": "Scale",
         "apiVersion": "autoscaling/v1",
         "metadata": {},
-        "spec": {"replicas": at(object, &["spec", "replicas"]).as_i64().unwrap_or(0)},
+        "spec": {"replicas": wanted},
         "status": {
-            "replicas": at(object, &["status", "replicas"]).as_i64().unwrap_or(0),
-            "selector": format_selector(&selector_of(object)),
+            "replicas": present,
+            "selector": selector(resource, object),
         },
     });
     for key in [
@@ -54,13 +84,27 @@ fn apply(resource: &Resource, object: &Value, scale: &Value) -> Result<Value, Ap
         }
     }
     let mut new = object.clone();
-    new["spec"]["replicas"] = replicas.into();
+    let custom = resource.custom.as_ref();
+    let Some(scale) = custom.and_then(|custom| custom.scale.as_ref()) else {
+        new["spec"]["replicas"] = replicas.into();
+        return Ok(new);
+    };
+    let mut place = &mut new;
+    for key in &scale.wanted {
+        if place.is_null() {
+            *place = json!({});
+        }
+        let fields = place.as_object_mut();
+        let fields = fields.ok_or_else(|| ApiError::bad_request("the object has no size"))?;
+        place = fields.entry(key.as_str()).or_insert(Value::Null);
+    }
+    *place = replicas.into();
     Ok(new)
 }
 
 impl Registry {
     pub fn scale(&self, scope: &Scope, name: &str) -> Result<Value, ApiError> {
-        Ok(describe(&self.get(scope, name)?))
+        Ok(describe(scope.resource, &self.get(scope, name)?))
     }
 
     pub(crate) fn change_scale(
@@ -72,14 +116,14 @@ impl Registry {
     ) -> Result<Value, ApiError> {
         let validation = FieldValidation::Ignore;
         let written = self.modify(scope, name, Part::Scale, validation, guard, |old| {
-            let mut scale = describe(old);
+            let mut scale = describe(scope.resource, old);
             match change {
                 Change::Replace(new) => scale = (*new).clone(),
                 Change::Patch(kind, change) => patch::apply(&mut scale, *kind, change)?,
             }
             apply(scope.resource, old, &scale).map(Edit::Other)
         })?;
-        Ok(describe(&written.object))
+        Ok(describe(scope.resource, &written.object))
     }
 }
 
@@ -95,7 +139,7 @@ mod tests {
             "spec": {"replicas": 2, "paused": true, "selector": {"matchLabels": {"app": "web"}}},
             "status": {"replicas": 1},
         });
-        let mut scale = describe(&object);
+        let mut scale = describe(&DEPLOYMENTS, &object);
         assert_eq!(
             scale["status"],
             json!({"replicas": 1, "selector": "app=web"})

@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use super::{ADDONS, find, is_own, objects, scope};
 use crate::api::document::{at, is_deleting, items, name, text};
-use crate::api::{ApiError, Registry, complete};
+use crate::api::{ApiError, DEPLOYMENTS, Registry, complete};
 use crate::config::AddonsConfig;
 
 /// Whether a part of the cluster works.
@@ -89,7 +89,7 @@ fn check(registry: &Registry, object: &Value, status: &mut AddonStatus) -> Resul
         set(State::Failed, format!("{label} is not from Konex"));
         return Ok(());
     }
-    if scope.resource.kind == "Deployment" {
+    if scope.resource.is(&DEPLOYMENTS) {
         let number = |path: &[&str]| at(&found, path).as_i64().unwrap_or(0);
         let wanted = number(&["spec", "replicas"]);
         let available = number(&["status", "availableReplicas"]);
@@ -211,7 +211,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::api::{CONFIG_MAPS, DEPLOYMENTS, FieldValidation, Part, PatchType, Scope};
+    use crate::api::{CONFIG_MAPS, FieldValidation, Part, PatchType, Scope};
     use crate::datastore::Store;
 
     #[test]

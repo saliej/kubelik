@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use super::http::{AppState, blocking};
 use super::{json, protobuf, proxy, reviews, streams, usage, watch};
 use crate::api::{
-    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, Page, Part, PatchType,
-    Propagation, Registry, Resource, RowObject, ScaleChange, Scope, Written, event, table,
+    ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, NAMESPACES, PODS, Page,
+    Part, PatchType, Propagation, Registry, Resource, RowObject, SERVICE_ACCOUNTS, ScaleChange,
+    Scope, Types, Written, event, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -55,6 +56,7 @@ pub(super) async fn handle(
     if let Some(question) = usage::find(request.uri().path()) {
         return usage::respond(state, question, request).await;
     }
+    let types = state.registry.types();
     // These need the connection itself.
     if let Some(Target {
         scope,
@@ -62,7 +64,7 @@ pub(super) async fn handle(
         subresource: Some(subresource),
         rest,
         shown: _,
-    }) = parse_path(request.uri().path())
+    }) = parse_path(&types, request.uri().path())
         && scope.resource.has_connections(&subresource)
     {
         if subresource == "proxy" {
@@ -70,11 +72,17 @@ pub(super) async fn handle(
         }
         return streams::respond(state, scope, name, &subresource, request).await;
     }
-    Ok(Handler::call(handle_objects, request, state).await)
+    let target = parse_path(&types, request.uri().path());
+    let warning = target.and_then(|target| target.shown.warning());
+    let mut response = Handler::call(handle_objects, request, state).await;
+    if let Some(warning) = warning {
+        warn(&mut response, warning);
+    }
+    Ok(response)
 }
 
 /// What a request does, as far as permissions are concerned.
-pub(super) fn action(method: &Method, uri: &Uri) -> Action {
+pub(super) fn action(types: &Types, method: &Method, uri: &Uri) -> Action {
     let path = uri.path();
     let lower = method.as_str().to_ascii_lowercase();
     if let Some((review, namespace)) = reviews::find(path) {
@@ -95,7 +103,7 @@ pub(super) fn action(method: &Method, uri: &Uri) -> Action {
     if let Some(question) = usage::find(path) {
         return question.action(method);
     }
-    let Some(target) = parse_path(path) else {
+    let Some(target) = parse_path(types, path) else {
         let target = auth::Target::Path(path.to_owned());
         return Action {
             verb: lower,
@@ -107,7 +115,7 @@ pub(super) fn action(method: &Method, uri: &Uri) -> Action {
     let parameters = Query::<Parameters>::try_from_uri(uri).map(|Query(all)| all);
     let parameters = parameters.unwrap_or_default();
     let subresource = target.subresource.as_deref();
-    let is_session = resource.kind == "Pod"
+    let is_session = resource.is(&PODS)
         && subresource.is_some_and(|name| ["attach", "exec", "portforward"].contains(&name));
     let is_read = [Method::GET, Method::HEAD].contains(method);
     let mut name = target.name.unwrap_or_default();
@@ -130,7 +138,7 @@ pub(super) fn action(method: &Method, uri: &Uri) -> Action {
         "delete" if name.is_empty() => "deletecollection",
         other => other,
     };
-    let namespace = if resource.kind == "Namespace" {
+    let namespace = if resource.is(&NAMESPACES) {
         // Roles in a namespace can allow to use the namespace itself.
         name.clone()
     } else {
@@ -157,7 +165,8 @@ async fn handle_objects(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
-    let target = parse_path(uri.path()).ok_or_else(ApiError::unknown_path)?;
+    let types = state.registry.types();
+    let target = parse_path(&types, uri.path()).ok_or_else(ApiError::unknown_path)?;
     let format = format(&headers, &parameters)?;
     let body = body.map_err(|error| {
         let code = error.status().as_u16();
@@ -183,14 +192,14 @@ async fn handle_objects(
     let part = match subresource.as_deref() {
         None => Part::Main,
         Some("status") if scope.resource.has_status => Part::Status,
-        Some("finalize") if scope.resource.kind == "Namespace" => {
+        Some("finalize") if scope.resource.is(&NAMESPACES) => {
             if method != Method::PUT {
                 return Err(ApiError::method_not_allowed());
             }
             Part::Finalizers
         }
-        Some("ephemeralcontainers") if scope.resource.kind == "Pod" => Part::EphemeralContainers,
-        Some("binding") if scope.resource.kind == "Pod" => {
+        Some("ephemeralcontainers") if scope.resource.is(&PODS) => Part::EphemeralContainers,
+        Some("binding") if scope.resource.is(&PODS) => {
             let name = name.unwrap_or_default();
             if method != Method::POST {
                 return Err(ApiError::method_not_allowed());
@@ -199,7 +208,7 @@ async fn handle_objects(
             blocking(move || state.registry.bind(&scope, &name, &binding)).await?;
             return Ok((StatusCode::CREATED, Json(success(None))).into_response());
         }
-        Some("eviction") if scope.resource.kind == "Pod" => {
+        Some("eviction") if scope.resource.is(&PODS) => {
             if method != Method::POST {
                 return Err(ApiError::method_not_allowed());
             }
@@ -211,7 +220,7 @@ async fn handle_objects(
             blocking(move || registry.evict(&scope, &name, &options)).await?;
             return Ok((StatusCode::CREATED, Json(success(None))).into_response());
         }
-        Some("token") if scope.resource.kind == "ServiceAccount" => {
+        Some("token") if scope.resource.is(&SERVICE_ACCOUNTS) => {
             if method != Method::POST {
                 return Err(ApiError::method_not_allowed());
             }
@@ -233,7 +242,7 @@ async fn handle_objects(
         // An apply also creates objects, which is another permission.
         let creation = (method == Method::PATCH).then(|| Action {
             verb: "create".to_owned(),
-            ..action(&method, &uri)
+            ..action(&types, &method, &uri)
         });
         move |new: &Value, old: Option<&Value>| {
             if let (Some(creation), None) = (&creation, old) {
@@ -337,6 +346,13 @@ async fn handle_objects(
         }
         Method::PATCH => {
             let patch_type = patch_type(&headers, &parameters)?;
+            if shown.is_custom() && patch_type == PatchType::Strategic {
+                return Err(unsupported_media_type(
+                    media_type(&headers),
+                    "application/json-patch+json, application/merge-patch+json, \
+                     application/apply-patch+yaml",
+                ));
+            }
             let patch = parse_patch(patch_type, &body)?;
             let validation = field_validation(&parameters)?;
             let registry = with_duplicates(registry, &headers, &body, validation);
@@ -444,7 +460,7 @@ fn list_response(resource: &Resource, format: Format, list: Listed) -> Response 
 
 /// Split a path like `/api/v1/namespaces/default/pods/web`. `None` if it does not refer to a known
 /// resource.
-fn parse_path(path: &str) -> Option<Target> {
+fn parse_path(types: &Types, path: &str) -> Option<Target> {
     // Only the server that gets the request knows what the rest means.
     let parts: Vec<_> = path.splitn(9, '/').collect();
     let (path, rest) = match parts.as_slice() {
@@ -465,14 +481,10 @@ fn parse_path(path: &str) -> Option<Target> {
         _ => (path, None),
     };
     let segments: Vec<_> = path.strip_prefix('/')?.split('/').collect();
-    let (group, segments) = match segments.as_slice() {
-        ["api", "v1", rest @ ..] => ("", rest),
+    let (group, version, segments) = match segments.as_slice() {
+        ["api", "v1", rest @ ..] => ("", "v1", rest),
         // The core group has no path of this form.
-        ["apis", group, version, rest @ ..]
-            if !group.is_empty() && *version == Resource::version(group) =>
-        {
-            (*group, rest)
-        }
+        ["apis", group, version, rest @ ..] if !group.is_empty() => (*group, *version, rest),
         _ => return None,
     };
     if segments.iter().any(|segment| segment.is_empty()) {
@@ -482,7 +494,7 @@ fn parse_path(path: &str) -> Option<Target> {
         ["namespaces", namespace, rest @ ..]
             if rest
                 .first()
-                .and_then(|plural| Resource::find(group, plural))
+                .and_then(|plural| types.find(group, version, plural))
                 // Otherwise the third part is a subresource of the namespace itself.
                 .is_some_and(|resource| resource.namespaced) =>
         {
@@ -496,7 +508,7 @@ fn parse_path(path: &str) -> Option<Target> {
         [plural, name, subresource] => (plural, Some(*name), Some(*subresource)),
         _ => return None,
     };
-    let resource = Resource::find(group, plural)?;
+    let resource = types.find(group, version, plural)?;
     if resource.namespaced && namespace.is_none() && name.is_some() {
         return None;
     }
@@ -510,6 +522,11 @@ fn parse_path(path: &str) -> Option<Target> {
         subresource: subresource.map(str::to_owned),
         rest,
     })
+}
+
+/// The type that a path refers to.
+pub(super) fn shown(types: &Types, path: &str) -> Option<&'static Resource> {
+    parse_path(types, path).map(|target| target.shown)
 }
 
 /// Choose the first representation in the `Accept` header that the server supports.
@@ -595,14 +612,18 @@ fn written_response(
     written: Written,
 ) -> Response {
     let mut response = (code, Json(represent(resource, format, written.object))).into_response();
-    for warning in written.warnings {
-        // 299 is the code for miscellaneous warnings.
-        let text = warning.replace('\\', "\\\\").replace('"', "\\\"");
-        if let Ok(value) = HeaderValue::from_str(&format!("299 - \"{text}\"")) {
-            response.headers_mut().append(WARNING, value);
-        }
+    for warning in &written.warnings {
+        warn(&mut response, warning);
     }
     response
+}
+
+fn warn(response: &mut Response, warning: &str) {
+    // 299 is the code for miscellaneous warnings.
+    let text = warning.replace('\\', "\\\\").replace('"', "\\\"");
+    if let Ok(value) = HeaderValue::from_str(&format!("299 - \"{text}\"")) {
+        response.headers_mut().append(WARNING, value);
+    }
 }
 
 fn success(details: Option<Value>) -> Value {

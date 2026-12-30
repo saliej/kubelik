@@ -8,14 +8,14 @@ use super::{Pass, namespace, scope_of, uid};
 use crate::api::document::{at, is_deleting, items, name, text};
 use crate::api::{
     ApiError, DeleteOptions, EVENTS, FOREGROUND_FINALIZER, ORPHAN_FINALIZER, Part, Propagation,
-    RESOURCES, Resource, Scope,
+    Resource, Scope,
 };
 
 pub(super) fn collect(pass: &mut Pass) -> Result<(), ApiError> {
     let mut objects = Vec::new();
-    for resource in RESOURCES {
+    for resource in pass.registry.types().stored() {
         // There can be many events, and they have no owners.
-        if resource.kind != EVENTS.kind {
+        if !resource.is(&EVENTS) {
             let list = pass.list(resource)?;
             objects.extend(list.into_iter().map(|object| (resource, object)));
         }
@@ -118,10 +118,8 @@ fn collect_dependent(
 
 /// Look up an owner. This has to use the latest state: an owner can be newer than a list.
 fn exists(pass: &Pass, object: &Value, owner: &Value) -> Result<bool, ApiError> {
-    let resource = RESOURCES.into_iter().find(|resource| {
-        resource.kind == text(owner, &["kind"])
-            && resource.api_version() == text(owner, &["apiVersion"])
-    });
+    let types = pass.registry.types();
+    let resource = types.find_kind(text(owner, &["apiVersion"]), text(owner, &["kind"]));
     let Some(resource) = resource else {
         // Nothing is known about this type. Deleting the object could be wrong.
         return Ok(true);

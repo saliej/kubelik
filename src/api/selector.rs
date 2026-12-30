@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::ApiError;
 use super::document::{at, items, text};
-use super::resource::Resource;
+use super::resource::{PODS, Resource};
 use super::validation::{is_label_value, is_qualified_name};
 
 /// Conditions on labels and fields. All of them must hold.
@@ -105,6 +105,26 @@ pub(crate) fn selector_of(workload: &Value) -> Cow<'_, Value> {
     } else {
         Cow::Borrowed(selector)
     }
+}
+
+/// Convert a label selector in the form of a text to a `LabelSelector` object. Nothing matches an
+/// empty one.
+pub(crate) fn parse_selector(text: &str) -> Result<Value, ApiError> {
+    let filter = Filter::parse(&PODS, text, "")?;
+    let expressions = filter.labels.into_iter().map(|requirement| {
+        let (operator, values) = match requirement.operator {
+            Operator::Exists => ("Exists", Vec::new()),
+            Operator::Missing => ("DoesNotExist", Vec::new()),
+            Operator::In(values) => ("In", values),
+            Operator::NotIn(values) => ("NotIn", values),
+        };
+        json!({"key": requirement.key, "operator": operator, "values": values})
+    });
+    let expressions: Vec<_> = expressions.collect();
+    if expressions.is_empty() {
+        return Err(ApiError::bad_request("the selector is empty"));
+    }
+    Ok(json!({"matchExpressions": expressions}))
 }
 
 /// Evaluate a `LabelSelector` object, as used by workloads.

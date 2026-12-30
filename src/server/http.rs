@@ -18,7 +18,7 @@ use tracing::debug;
 
 use super::{Certificates, metrics, openapi, resources, status};
 use crate::agent::Access;
-use crate::api::{ApiError, RESOURCES, REVIEWS, Registry, Resource, Review, USAGE_GROUP};
+use crate::api::{ApiError, REVIEWS, Registry, Resource, Review, Types, USAGE_GROUP};
 use crate::auth::access::{Action, Authorizer, Target, impersonate};
 use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
@@ -98,7 +98,8 @@ async fn authorize(
 ) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let (kind, start) = (kind_of(&method, request.uri()), Instant::now());
+    let types = state.registry.types();
+    let (kind, start) = (kind_of(&types, &method, request.uri()), Instant::now());
     let telemetry = state.telemetry.clone();
     let count = |response: &Response| {
         // These last as long as the client wants.
@@ -169,8 +170,8 @@ const SUBRESOURCES: [&str; 6] = [
 ];
 
 /// Sort a request into one of a limited number of kinds, whatever clients send.
-fn kind_of(method: &Method, uri: &Uri) -> RequestKind {
-    let action = resources::action(method, uri);
+fn kind_of(types: &Types, method: &Method, uri: &Uri) -> RequestKind {
+    let action = resources::action(types, method, uri);
     let verb = match action.verb.as_str() {
         "create" | "post" => "POST",
         "delete" => "DELETE",
@@ -184,23 +185,24 @@ fn kind_of(method: &Method, uri: &Uri) -> RequestKind {
     };
     let mut kind = RequestKind {
         verb,
-        group: "",
-        resource: "",
-        subresource: "",
+        ..RequestKind::default()
     };
     if let Target::Resource {
         group, resource, ..
     } = &action.target
     {
         let (plural, subresource) = resource.split_once('/').unwrap_or((resource, ""));
-        let mut groups = Resource::groups().into_iter();
+        let mut groups = types.groups().into_iter();
         kind.group = groups.find(|name| name == group).unwrap_or_default();
-        kind.resource = RESOURCES
-            .iter()
-            .map(|resource| resource.plural)
-            .chain(REVIEWS.iter().map(|review| review.plural))
-            .find(|name| *name == plural)
-            .unwrap_or_default();
+        // For reviews and usage as well, which are not in the list of types.
+        kind.version = Resource::version_of(kind.group);
+        if let Some(found) = resources::shown(types, uri.path()) {
+            (kind.resource, kind.version) = (found.plural, found.version());
+        } else {
+            let reviews = REVIEWS.iter().map(|review| review.plural);
+            let mut names = reviews.chain(["nodes", "pods"]);
+            kind.resource = names.find(|name| *name == plural).unwrap_or_default();
+        }
         if !subresource.is_empty() {
             let mut known = LONG.into_iter().chain(SUBRESOURCES);
             kind.subresource = known.find(|name| *name == subresource).unwrap_or("other");
@@ -242,7 +244,7 @@ async fn check(
     if impersonated.is_none() && PUBLIC_PATHS.contains(&uri.path()) {
         return Ok(identity);
     }
-    let action = resources::action(method, &uri);
+    let action = resources::action(&state.registry.types(), method, &uri);
     let (registry, authorizer) = (state.registry.clone(), state.authorizer.clone());
     blocking(move || {
         let is_anonymous = identity.is_anonymous();
@@ -344,25 +346,33 @@ async fn core_versions() -> Json<Value> {
     }))
 }
 
-async fn core_resources() -> Json<Value> {
-    Json(resource_list(""))
+async fn core_resources(State(state): State<AppState>) -> Json<Value> {
+    Json(resource_list(&state.registry.types(), "", "v1"))
 }
 
-async fn group_resources(Path(path): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
-    let (group, version) = path;
-    check_version(&group, &version)?;
-    Ok(Json(resource_list(&group)))
+async fn group_resources(
+    State(state): State<AppState>,
+    Path((group, version)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let types = state.registry.types();
+    check_version(&types, &group, &version)?;
+    Ok(Json(resource_list(&types, &group, &version)))
 }
 
-fn resource_list(group: &str) -> Value {
-    let resources: Vec<_> = Resource::in_group(group)
+fn resource_list(types: &Types, group: &str, version: &str) -> Value {
+    let resources: Vec<_> = types
+        .in_version(group, version)
         .flat_map(Resource::discovery)
         .chain(Review::in_group(group).map(Review::discovery))
         .chain(measured(group))
         .collect();
     json!({
         "kind": "APIResourceList",
-        "groupVersion": Resource::group_version(group),
+        "groupVersion": if group.is_empty() {
+            version.to_owned()
+        } else {
+            format!("{group}/{version}")
+        },
         "resources": resources,
     })
 }
@@ -387,26 +397,18 @@ fn measured(group: &str) -> impl Iterator<Item = Value> {
 }
 
 /// Fail if the group does not exist in this version.
-pub(super) fn check_version(group: &str, version: &str) -> Result<(), ApiError> {
-    check_group(group)?;
-    if version == Resource::version(group) {
+pub(super) fn check_version(types: &Types, group: &str, version: &str) -> Result<(), ApiError> {
+    if types.versions(group).contains(&version) {
         Ok(())
     } else {
         Err(ApiError::unknown_path())
     }
 }
 
-/// Fail if the group does not exist. The core group is not found by its empty name.
-fn check_group(group: &str) -> Result<(), ApiError> {
-    if Resource::groups().contains(&group) {
-        Ok(())
-    } else {
-        Err(ApiError::unknown_path())
-    }
-}
-
-async fn groups() -> Json<Value> {
-    let groups: Vec<_> = Resource::groups().into_iter().map(describe_group).collect();
+async fn groups(State(state): State<AppState>) -> Json<Value> {
+    let types = state.registry.types();
+    let groups = types.groups().into_iter();
+    let groups: Vec<_> = groups.map(|group| describe_group(&types, group)).collect();
     Json(json!({
         "kind": "APIGroupList",
         "apiVersion": "v1",
@@ -414,23 +416,32 @@ async fn groups() -> Json<Value> {
     }))
 }
 
-async fn one_group(Path(group): Path<String>) -> Result<Json<Value>, ApiError> {
-    check_group(&group)?;
-    let mut description = describe_group(&group);
+async fn one_group(
+    State(state): State<AppState>,
+    Path(group): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let types = state.registry.types();
+    if types.versions(&group).is_empty() {
+        return Err(ApiError::unknown_path());
+    }
+    let mut description = describe_group(&types, &group);
     description["kind"] = "APIGroup".into();
     description["apiVersion"] = "v1".into();
     Ok(Json(description))
 }
 
-fn describe_group(group: &str) -> Value {
-    let version = json!({
-        "groupVersion": Resource::group_version(group),
-        "version": Resource::version(group),
+fn describe_group(types: &Types, group: &str) -> Value {
+    let versions = types.versions(group).into_iter().map(|version| {
+        json!({
+            "groupVersion": format!("{group}/{version}"),
+            "version": version,
+        })
     });
+    let versions: Vec<_> = versions.collect();
     json!({
         "name": group,
-        "versions": [version],
-        "preferredVersion": version,
+        "versions": versions,
+        "preferredVersion": versions.first(),
     })
 }
 

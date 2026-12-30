@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::document::{at, items, text};
 use super::error::Cause;
 use super::rbac;
-use super::resource::Resource;
+use super::resource::{IP_ADDRESSES, NAMESPACES, Resource};
 
 const LABEL_RULE: &str = "must consist of at most 63 lower case alphanumeric characters or '-', \
                           and must start and end with an alphanumeric character";
@@ -72,11 +72,11 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
             "metadata.name",
             "name or generateName is required",
         )),
-        text if resource.kind == "Namespace" && !is_dns_label(text) => {
+        text if resource.is(&NAMESPACES) && !is_dns_label(text) => {
             causes.push(Cause::invalid("metadata.name", name, LABEL_RULE));
         }
         // The type checks its names itself.
-        _ if resource.kind == "IPAddress" => {}
+        _ if resource.is(&IP_ADDRESSES) => {}
         text if resource.group == rbac::GROUP => {
             if !rbac::is_name(text) {
                 let detail = "must be at most 253 characters without '/' and '%'";

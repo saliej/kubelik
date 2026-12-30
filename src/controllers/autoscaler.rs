@@ -10,8 +10,9 @@ use super::recorder::{EventKind, record, record_once};
 use super::{Pass, condition, namespace, number, uid};
 use crate::api::document::{at, format_time, is_deleting, items, name, parse_timestamp, text};
 use crate::api::{
-    ApiError, HORIZONTAL_POD_AUTOSCALERS, PODS, Part, PatchType, RESOURCES, ScaleChange, Scope,
-    matches_labels, quantity, quantity_text, scaling_rules, selector_of,
+    ApiError, HORIZONTAL_POD_AUTOSCALERS, PODS, Part, PatchType, Resource, ScaleChange, Scope,
+    matches_labels, parse_selector, quantity, quantity_text, replicas, scaling_rules, selector,
+    selector_of,
 };
 use crate::usage::{Measurement, Meter};
 
@@ -109,8 +110,8 @@ pub(super) fn reconcile(pass: &mut Pass, state: &Autoscaling) -> Result<(), ApiE
     let selectors: Vec<_> = autoscalers
         .iter()
         .map(|autoscaler| {
-            let target = find_target(pass, autoscaler).ok()?.1;
-            Some(selector_of(&target).into_owned())
+            let (scope, target) = find_target(pass, autoscaler).ok()?;
+            scale_selector(scope.resource, &target)
         })
         .collect();
     for autoscaler in due {
@@ -143,15 +144,30 @@ pub(super) fn reconcile(pass: &mut Pass, state: &Autoscaling) -> Result<(), ApiE
     Ok(())
 }
 
+/// The selector for the Pods of a workload. Custom types have it as a text.
+fn scale_selector(resource: &Resource, target: &Value) -> Option<Value> {
+    if resource.is_custom() {
+        parse_selector(&selector(resource, target)).ok()
+    } else {
+        Some(selector_of(target).into_owned())
+    }
+}
+
 /// The workload that an autoscaler changes.
 fn find_target(pass: &Pass, autoscaler: &Value) -> Result<(Scope, Value), String> {
     let reference = at(autoscaler, &["spec", "scaleTargetRef"]);
     let version = text(reference, &["apiVersion"]);
     let group = version.split_once('/').map_or("", |(group, _)| group);
+    let types = pass.registry.types();
     let kind = text(reference, &["kind"]);
-    let resource = RESOURCES
-        .into_iter()
-        .find(|resource| resource.kind == kind && resource.group == group && resource.is_scalable())
+    // Clients also refer to versions that no longer exist.
+    let resource = types
+        .find_kind(version, kind)
+        .or_else(|| {
+            let mut all = types.stored().into_iter();
+            all.find(|resource| resource.kind == kind && resource.group == group)
+        })
+        .filter(|resource| resource.is_scalable())
         .ok_or_else(|| format!("no scalable type {kind:?} exists in group {group:?}"))?;
     let scope = Scope {
         resource,
@@ -189,7 +205,7 @@ fn reconcile_one(
             return write(pass, autoscaler, status);
         }
     };
-    let current = number(&target, &["spec", "replicas"]);
+    let [current, _] = replicas(scope.resource, &target);
     if history.recommendations.is_empty() {
         // After a start, the size should not shrink before there are enough measurements.
         history.recommendations.push((pass.now, current));
@@ -220,7 +236,7 @@ fn reconcile_one(
             conditions: Vec::new(),
         }
     } else {
-        let selector = selector_of(&target);
+        let selector = scale_selector(scope.resource, &target).unwrap_or_default();
         let own: Vec<_> = pods
             .iter()
             .filter(|pod| namespace(pod) == namespace(autoscaler))

@@ -899,6 +899,7 @@ dependencies = [
  "prost",
  "protox",
  "rcgen",
+ "regex",
  "rusqlite",
  "rustix",
  "rustls-native-certs",

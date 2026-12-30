@@ -224,7 +224,7 @@ pub(super) fn issue(
                 return Err(ApiError::conflict(resource, bound_name, detail));
             }
             let account = text(&object, &["spec", "serviceAccountName"]);
-            if resource.kind == "Pod" && account != name {
+            if resource.is(&PODS) && account != name {
                 let detail = format!("the pod uses the service account {account:?}");
                 return Err(ApiError::bad_request(detail));
             }

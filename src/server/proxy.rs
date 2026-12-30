@@ -182,7 +182,7 @@ pub(super) async fn respond(
         let kind = scope.resource.singular;
         let target = Target::parse(&name)
             .ok_or_else(|| ApiError::bad_request(format!("invalid {kind} request {name:?}")))?;
-        let address = if scope.resource.kind == SERVICES.kind {
+        let address = if scope.resource.is(&SERVICES) {
             choose(&registry, &scope, &target)?
         } else {
             target.address(&registry.get(&scope, target.name)?)?

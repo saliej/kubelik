@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::document::{at, now_timestamp, remove_metadata, text};
 use super::fields::{self, Fields, Shape};
+use super::structural::Schema;
 use super::{ApiError, EVENTS, Part, Resource, schema, validation};
 
 /// How many users who do not apply have their own entry. Upstream has the same limit.
@@ -41,6 +42,8 @@ pub(super) struct Writer<'a> {
     pub resource: &'a Resource,
     pub manager: &'a str,
     pub part: Part,
+    /// Only for types that users define.
+    pub schema: Option<&'a Schema>,
 }
 
 /// One entry of `managedFields`.
@@ -91,7 +94,12 @@ fn read(resource: &Resource, object: &Value) -> Result<Vec<Entry>, String> {
             Value::Null => Fields::default(),
             fields => Fields::from_json(fields)?,
         };
-        if get("apiVersion") != api_version || fields.is_empty() {
+        // Fields have the same names in all versions of a custom type.
+        let is_known = match &resource.custom {
+            Some(_) => text(entry, &["apiVersion"]).split('/').next() == Some(resource.group),
+            None => get("apiVersion") == api_version,
+        };
+        if !is_known || fields.is_empty() {
             continue;
         }
         if !seen.insert((get("manager"), get("subresource"), is_apply)) {
@@ -156,10 +164,13 @@ fn subresource(part: Part) -> &'static str {
     }
 }
 
-impl Writer<'_> {
-    fn shape(&self) -> Option<Shape> {
+impl<'a> Writer<'a> {
+    fn shape(&self) -> Option<Shape<'a>> {
+        if let Some(schema) = self.schema {
+            return Some(Shape::Custom(schema, true));
+        }
         let group = self.resource.group;
-        let version = Resource::version(group);
+        let version = Resource::version_of(group);
         Shape::root(&schema::message_name(group, version, self.resource.kind))
     }
 
@@ -206,7 +217,7 @@ impl Writer<'_> {
     /// Get the fields and their owners after a new object was created.
     pub(super) fn after_creation(&self, new: &Value) -> Value {
         // Would need more space than the events themselves, and nobody applies events.
-        if self.resource.kind == EVENTS.kind {
+        if self.resource.is(&EVENTS) {
             return Value::Null;
         }
         let entries = self.track(&json!({}), new, Vec::new());

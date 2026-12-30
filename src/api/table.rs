@@ -5,9 +5,10 @@ use time::OffsetDateTime;
 
 use super::autoscaling::describe_metrics;
 use super::configuration::count;
+use super::custom::Column;
 use super::document::{at, is_deleting, items, name, parse_timestamp, text};
 use super::networking::is_default_class;
-use super::resource::Resource;
+use super::resource::{DEPLOYMENTS, Resource};
 use super::selector::{format_selector, selector_of};
 use super::storage::{self, USED_ANNOTATION, access_modes};
 use super::workload::containers;
@@ -28,6 +29,7 @@ pub fn table(
     row_object: RowObject,
 ) -> Value {
     let columns: &[(&str, &str, u8)] = match resource.kind {
+        _ if resource.custom.is_some() => &[("Name", "string", 0), ("Age", "string", 0)],
         "Pod" => &[
             ("Name", "string", 0),
             ("Ready", "string", 0),
@@ -325,12 +327,41 @@ pub fn table(
         ],
         _ => &[("Name", "string", 0), ("Age", "string", 0)],
     };
+    let custom = resource.custom.as_ref().map(|custom| &custom.columns);
+    let columns = columns.iter().map(|(title, kind, priority)| {
+        json!({
+            "name": title,
+            "type": kind,
+            "format": if *title == "Name" { "name" } else { "" },
+            "description": "",
+            "priority": priority,
+        })
+    });
+    let mut columns: Vec<_> = columns.collect();
+    if let Some(custom) = custom.filter(|custom| !custom.is_empty()) {
+        columns.truncate(1);
+        columns.extend(custom.iter().map(|column| {
+            json!({
+                "name": column.name,
+                "type": column.kind,
+                "format": column.format,
+                "description": column.description,
+                "priority": column.priority,
+            })
+        }));
+    }
     let now = OffsetDateTime::now_utc();
     let rows: Vec<_> = objects
         .iter()
         .map(|object| {
             let age = age(text(object, &["metadata", "creationTimestamp"]), now);
             let cells = match resource.kind {
+                _ if custom.is_some_and(|columns| !columns.is_empty()) => {
+                    let columns = custom.into_iter().flatten();
+                    let cells = columns.map(|column| custom_cell(column, object, now));
+                    std::iter::once(name(object).into()).chain(cells).collect()
+                }
+                _ if custom.is_some() => json!([name(object), age]),
                 "Event" => event_cells(object, now),
                 "Deployment" | "ReplicaSet" | "ReplicationController" => {
                     workload_cells(resource, object, age)
@@ -473,16 +504,7 @@ pub fn table(
         "kind": "Table",
         "apiVersion": "meta.k8s.io/v1",
         "metadata": metadata,
-        "columnDefinitions": columns
-            .iter()
-            .map(|(title, kind, priority)| json!({
-                "name": title,
-                "type": kind,
-                "format": if *title == "Name" { "name" } else { "" },
-                "description": "",
-                "priority": priority,
-            }))
-            .collect::<Vec<_>>(),
+        "columnDefinitions": columns,
         "rows": rows,
     })
 }
@@ -697,6 +719,31 @@ fn event_cells(event: &Value, now: OffsetDateTime) -> Value {
     ])
 }
 
+/// The value in a column that a definition has. Null if the object has none.
+fn custom_cell(column: &Column, object: &Value, now: OffsetDateTime) -> Value {
+    let found = column.path.find(object);
+    let Some(first) = found.first() else {
+        return Value::Null;
+    };
+    match column.kind.as_str() {
+        "integer" => first.as_i64().map_or(Value::Null, Value::from),
+        "number" if first.is_number() => (*first).clone(),
+        "boolean" if first.is_boolean() => (*first).clone(),
+        "date" => first
+            .as_str()
+            .map_or(Value::Null, |time| age(time, now).into()),
+        "string" => {
+            let texts = found.iter().map(|value| match value {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            });
+            texts.collect::<Vec<_>>().join(" ").into()
+        }
+        _ => Value::Null,
+    }
+}
+
 fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
     let status = |key: &str| at(workload, &["status", key]).as_i64().unwrap_or(0);
     let desired = at(workload, &["spec", "replicas"]).as_i64().unwrap_or(0);
@@ -704,7 +751,7 @@ fn workload_cells(resource: &Resource, workload: &Value, age: String) -> Value {
     let selector = format_selector(&selector_of(workload));
     let name = name(workload);
     let ready = status("readyReplicas");
-    if resource.kind == "Deployment" {
+    if resource.is(&DEPLOYMENTS) {
         let ready = format!("{ready}/{desired}");
         let (updated, available) = (status("updatedReplicas"), status("availableReplicas"));
         json!([
