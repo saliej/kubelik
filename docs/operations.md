@@ -78,8 +78,9 @@ knx upgrade                                 # the latest version from updates.so
 ```
 
 The files `SHA256SUMS` and `SHA256SUMS.minisig` of the release must be next to the archive. The signature must
-come from the key in the program, or from `updates.publicKey`. With `--allow-unsigned`, they can be missing, but
-a wrong signature or checksum is always an error.
+come from the key in the program, or from `updates.publicKey`. With `--allow-unsigned`, the signature can be
+missing, and for an archive also the checksums. A wrong checksum is always an error, and so is a wrong signature
+if there is a key.
 
 Konex checks that the new version can follow the present one, saves all API objects, replaces the program, and
 restarts the service. Containers continue. The new version then has ten minutes until everything works that
@@ -87,7 +88,8 @@ worked before. `--health-timeout SECONDS` changes this, for example if it has to
 does not succeed, or ends three times, the previous version returns by itself, also if `knx upgrade` was
 interrupted or the machine restarted.
 
-`knx status` shows a running trial and why the last upgrade failed. Upgrades cannot skip a minor version of
+`knx status` shows a running trial and why the last one failed. An automatic upgrade that ends before the trial, for
+example because of a wrong signature, only appears in `journalctl -u konex-upgrade`. Upgrades cannot skip a minor version of
 Kubernetes. If the server does not run as the service, the new version starts with the next
 `knx server`, and only `knx rollback` returns to the previous one.
 

@@ -456,10 +456,16 @@ fn prepare(
     files::remove_tree(&staging).map_err(io_error(&staging))?;
     let result = source::obtain(config, request, &staging, new, report);
     files::remove_tree(&staging).map_err(io_error(&staging))?;
-    if !result? {
+    let Some(obtained) = result? else {
         return Ok(None);
-    }
+    };
     let to = Release::of(new)?;
+    if let Some(expected) = obtained.version.map(|version| version.to_string())
+        && expected != to.version
+    {
+        let message = format!("the release {expected} contains the version {}", to.version);
+        return Err(UpgradeError::Archive(message));
+    }
     check_step(from, &to)?;
     // An option can be gone, for example.
     check_configuration(config, new, &to)?;

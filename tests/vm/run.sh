@@ -96,7 +96,8 @@ mkdir "$seed/images"
 cp "${archives[@]}" "$seed/images/"
 cp "$work/images/$uidmap" "$work/images/$libsubid" "$seed/"
 cp tests/vm/guest.sh tests/vm/registry.py tests/vm/publish.py "$seed/"
-echo "$version" >"$seed/version"
+# The archive can be from an earlier release.
+basename "$archive" | sed 's/^knx-\(.*\)-linux-.*/\1/' >"$seed/version"
 printf 'instance-id: konex-test\nlocal-hostname: konex-test\n' >"$seed/meta-data"
 cat >"$seed/user-data" <<'USERDATA'
 #cloud-config

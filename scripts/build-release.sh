@@ -16,7 +16,12 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 version=${KONEX_VERSION:-$version}
 export KONEX_VERSION=$version
 if [ -f packaging/konex.pub ]; then
-    KONEX_PUBLIC_KEY=$(sed -n 2p packaging/konex.pub)
+    KONEX_PUBLIC_KEY=$(sed -n 2p packaging/konex.pub | tr -d '\r')
+    # Otherwise the mistake only shows when somebody upgrades from this release.
+    if ! [[ $KONEX_PUBLIC_KEY =~ ^RW[A-Za-z0-9+/]{54}$ ]]; then
+        echo "error: the second line of packaging/konex.pub is not a public key of minisign" >&2
+        exit 1
+    fi
     export KONEX_PUBLIC_KEY
 fi
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
@@ -105,7 +110,7 @@ cd "$dist"
 sha256sum knx-*.tar.gz knx-*-sources.tar >SHA256SUMS
 
 if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
-    minisign -S -s "$MINISIGN_SECRET_KEY" -m SHA256SUMS -t "konex $version"
+    minisign -S -H -s "$MINISIGN_SECRET_KEY" -m SHA256SUMS -t "konex $version"
 fi
 
 cat SHA256SUMS

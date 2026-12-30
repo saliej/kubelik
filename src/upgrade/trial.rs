@@ -41,6 +41,14 @@ pub(crate) struct Trial {
 /// Save the state of the previous server before this version changes it for the first time. The
 /// service already did this if it runs the previous program before each start.
 pub(crate) fn save_state(data_dir: &Path) {
+    // An interrupted download can have left it.
+    let staging = data_dir.join("upgrade");
+    if staging.exists()
+        && let Ok(_lock) = lock(data_dir)
+        && let Err(error) = crate::files::remove_tree(&staging)
+    {
+        warn!("cannot remove {}: {error}", staging.display());
+    }
     let Ok(Some(mut state)) = Upgrade::read(data_dir) else {
         return;
     };
@@ -313,8 +321,13 @@ async fn install(config: &ResolvedConfig, version: &str) {
         .args(is_user.then_some("--user"))
         .args(["--quiet", "--collect", "--unit", UNIT]);
     // The settings of this service can come from its environment.
+    let is_setting = |name: &str| {
+        ["SSL_CERT_FILE", "SSL_CERT_DIR"].contains(&name)
+            || name.starts_with("KNX_")
+            || name.starts_with("XDG_")
+    };
     for (name, value) in std::env::vars() {
-        if name.starts_with("KNX_") || name.starts_with("XDG_") {
+        if is_setting(&name) {
             command.arg(format!("--setenv={name}={value}"));
         }
     }

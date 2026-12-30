@@ -795,6 +795,18 @@ fn updates_need_a_safe_source() {
         ),
         (r#"{"source": "konex"}"#.to_owned(), Some("updates.source")),
         (
+            r#"{"source": "https://"}"#.to_owned(),
+            Some("updates.source"),
+        ),
+        (
+            r#"{"source": "https://user:secret@example.org"}"#.to_owned(),
+            Some("updates.source"),
+        ),
+        (
+            r#"{"source": "https://example.org/a?token=1"}"#.to_owned(),
+            Some("updates.source"),
+        ),
+        (
             r#"{"automatic": true}"#.to_owned(),
             Some("updates.automatic"),
         ),

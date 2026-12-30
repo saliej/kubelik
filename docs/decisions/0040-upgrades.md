@@ -21,6 +21,9 @@ the program, as with every start.
 covers exactly the bytes that were unpacked. Then the new program describes itself (`knx version --json`) and
 validates the present configuration.
 
+Channels are not signed. Whoever controls the update source can hide new versions, or offer any newer release with
+a valid signature. Only the channel `edge` accepts previews, and nobody can offer an older version.
+
 **Order of versions.** A version can only follow an older one, and cannot skip a minor version of Kubernetes, as in
 its version skew policy. The way back is `knx rollback`, not an upgrade to an older version.
 

@@ -497,8 +497,9 @@ fn validate(
         issues.push("datastore.snapshotRetention: must be at least 1".to_owned());
     }
     match &updates.source {
-        Some(source) if !source.starts_with("https://") && !source.starts_with('/') => {
-            let expected = "must be a URL that starts with https://, or an absolute path";
+        Some(source) if !source.starts_with('/') && !is_website(source) => {
+            let expected = "must be a URL that starts with https://, without a user and a query, \
+                            or an absolute path";
             issues.push(format!("updates.source: {expected} (got {source:?})"));
         }
         None if updates.automatic => {
@@ -551,4 +552,17 @@ fn validate_data_dir(path: &Path, issues: &mut Vec<String>) {
             path.display()
         ));
     }
+}
+
+/// Whether files can be downloaded from below a URL.
+fn is_website(url: &str) -> bool {
+    let is_secure = url.starts_with("https://") && !url.contains(['?', '#']);
+    is_secure
+        && url.parse::<hyper::Uri>().is_ok_and(|url| {
+            let is_plain = |authority: &str| !authority.contains('@');
+            url.host().is_some_and(|host| !host.is_empty())
+                && url
+                    .authority()
+                    .is_some_and(|authority| is_plain(authority.as_str()))
+        })
 }

@@ -1318,14 +1318,17 @@ unhealthy_upgrade_ends() {
 
 # interrupt_upgrade ARCHIVE: kill knx upgrade as soon as the new program is in its place.
 interrupt_upgrade() {
-    local process
-    installed upgrade "$1" >/dev/null 2>&1 &
+    local process is_started=0
+    installed upgrade "$1" >/tmp/upgrade.log 2>&1 &
     process=$!
-    for _ in $(seq 600); do
-        grep -q '"phase": "trial"' "$data_dir/upgrade.json" && [ ! -e /usr/local/bin/knx.next ] && break
+    for _ in $(seq 1200); do
+        grep -q '"phase": "trial"' "$data_dir/upgrade.json" && [ ! -e /usr/local/bin/knx.next ] &&
+            is_started=1 && break
         sleep 0.05
     done
     kill -9 "$process"
+    # Otherwise the state is from an earlier upgrade.
+    [ "$is_started" = 1 ] || { cat /tmp/upgrade.log; return 1; }
     # The service restarts later, for example because the machine was turned off.
     systemctl reset-failed konex.service
     systemctl restart --no-block konex.service
@@ -1339,13 +1342,22 @@ interrupted_upgrades_end() {
         runs 9.0.0 && installed rollback && status_is_ok env KNX_MODE=rootful
 }
 
+# refuses TEXT ARGUMENT...: an upgrade fails for this reason.
+refuses() {
+    local text=$1 output
+    shift
+    output=$(installed upgrade "$@" 2>&1) && return 1
+    grep -F "$text" <<<"$output" || { echo "$output"; return 1; }
+}
+
 # unsigned_files_are_refused: a changed archive or signature never becomes a program.
 unsigned_files_are_refused() {
     local copy=/tmp/changed name=knx-9.0.0-linux-amd64.tar.gz
     cp -R "$updates/9.0.0" "$copy" && echo x >>"$copy/$name" &&
-        ! installed upgrade "$copy/$name" && ! installed upgrade --allow-unsigned "$copy/$name" &&
-        (cd "$copy" && sha256sum "$name" >SHA256SUMS) && ! installed upgrade "$copy/$name" &&
-        rm "$copy/SHA256SUMS.minisig" && ! installed upgrade "$copy/$name" &&
+        refuses 'differs from its checksum' "$copy/$name" &&
+        refuses 'differs from its checksum' --allow-unsigned "$copy/$name" &&
+        (cd "$copy" && sha256sum "$name" >SHA256SUMS) && refuses 'cannot verify' "$copy/$name" &&
+        rm "$copy/SHA256SUMS.minisig" && refuses 'must be next to' "$copy/$name" &&
         test ! -e /usr/local/bin/knx.next && rm -r "$copy"
 }
 

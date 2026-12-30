@@ -4,7 +4,7 @@
 //! version, and `VERSION/` with the files of each release (see `docs/releasing.md`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -16,12 +16,12 @@ use tar::{Archive, EntryType};
 
 use super::{Request, UpgradeError, fetch, io_error};
 use crate::VERSION;
-use crate::config::{ResolvedConfig, UpdatesConfig};
+use crate::config::{Channel, ResolvedConfig, UpdatesConfig};
 
 const CHECKSUMS: &str = "SHA256SUMS";
 const SIGNATURE: &str = "SHA256SUMS.minisig";
-/// The program and the archives are much smaller.
-const MAX_PROGRAM: u64 = 1024 * 1024 * 1024;
+/// Archives and their contents are much smaller.
+const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 /// Checksums, signatures, and channels are much smaller.
 const MAX_TEXT: u64 = 1024 * 1024;
 /// The key of the maintainers, which `scripts/build-release.sh` adds.
@@ -46,17 +46,26 @@ pub(crate) fn public_key(config: &UpdatesConfig) -> Result<Option<PublicKey>, Up
         .map_err(|error| UpgradeError::Signature(format!("the public key: {error}")))
 }
 
-/// Read a file of the update source.
-fn read(source: &str, name: &str) -> Result<Vec<u8>, UpgradeError> {
+/// Read a file of the update source. `None` if it does not exist.
+fn find(source: &str, name: &str) -> Result<Option<Vec<u8>>, UpgradeError> {
     if source.starts_with("https://") {
         return fetch::small(&url(source, name), MAX_TEXT);
     }
-    let path = Path::new(source).join(name);
+    read_if_exists(&Path::new(source).join(name))
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, UpgradeError> {
     let mut contents = Vec::new();
-    File::open(&path)
-        .and_then(|file| file.take(MAX_TEXT).read_to_end(&mut contents))
-        .map_err(io_error(&path))?;
-    Ok(contents)
+    let result = File::open(path).and_then(|file| file.take(MAX_TEXT).read_to_end(&mut contents));
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(|_| Some(contents)).map_err(io_error(path)),
+    }
+}
+
+fn read(source: &str, name: &str) -> Result<Vec<u8>, UpgradeError> {
+    find(source, name)?
+        .ok_or_else(|| UpgradeError::Archive(format!("{} does not exist", url(source, name))))
 }
 
 fn url(source: &str, name: &str) -> String {
@@ -73,20 +82,31 @@ pub(crate) fn latest(config: &UpdatesConfig) -> Result<Version, UpgradeError> {
     let contents = read(source, &name)?;
     let text = String::from_utf8_lossy(&contents);
     let text = text.trim();
-    Version::parse(text).map_err(|error| {
+    let refuse = |reason: &str| {
         let text: String = text.chars().take(80).collect();
-        UpgradeError::Archive(format!("{}: {text:?}: {error}", url(source, &name)))
-    })
+        UpgradeError::Archive(format!("{}: {text:?}: {reason}", url(source, &name)))
+    };
+    let version = Version::parse(text).map_err(|error| refuse(&error.to_string()))?;
+    if config.channel != Channel::Edge && !version.pre.is_empty() {
+        return Err(refuse("only the channel edge can contain previews"));
+    }
+    Ok(version)
 }
 
-/// Write the program of a verified release to `new`. Returns false if there is no newer version.
+/// A new program that was verified.
+pub(super) struct Obtained {
+    /// What the channel says about it.
+    pub version: Option<Version>,
+}
+
+/// Write the program of a verified release to `new`. Returns `None` if there is no newer version.
 pub(super) fn obtain(
     config: &ResolvedConfig,
     request: &Request,
     staging: &Path,
     new: &Path,
     report: &mut dyn FnMut(&str),
-) -> Result<bool, UpgradeError> {
+) -> Result<Option<Obtained>, UpgradeError> {
     let updates = &config.effective.updates;
     let key = public_key(updates)?;
     if key.is_none() && !request.allow_unsigned {
@@ -96,30 +116,20 @@ pub(super) fn obtain(
                 .to_owned(),
         ));
     }
-    let (archive, checksums, signature) = match &request.source {
+    let (archive, checksums, signature, version) = match &request.source {
         Source::Archive(path) => {
-            let read = |name: &str| match fs::read(path.with_file_name(name)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                result => result
-                    .map(Some)
-                    .map_err(io_error(&path.with_file_name(name))),
-            };
-            (path.clone(), read(CHECKSUMS)?, read(SIGNATURE)?)
+            let read = |name: &str| read_if_exists(&path.with_file_name(name));
+            (path.clone(), read(CHECKSUMS)?, read(SIGNATURE)?, None)
         }
         Source::Channel => {
             let version = latest(updates)?;
             if !is_newer(&version) {
-                return Ok(false);
+                return Ok(None);
             }
             let source = updates.source.as_deref().unwrap_or_default();
             let directory = url(source, &version.to_string());
             let checksums = read(&directory, CHECKSUMS)?;
-            let signature = read(&directory, SIGNATURE);
-            let signature = if request.allow_unsigned {
-                signature.ok()
-            } else {
-                Some(signature?)
-            };
+            let signature = find(&directory, SIGNATURE)?;
             let name = format!("knx-{version}-linux-{}.tar.gz", crate::architecture());
             let archive = if source.starts_with("https://") {
                 report(&format!("downloading Konex {version}"));
@@ -135,12 +145,12 @@ pub(super) fn obtain(
                     .create(staging)
                     .map_err(io_error(staging))?;
                 let path = staging.join(&name);
-                fetch::file(&url(&directory, &name), &path, MAX_PROGRAM)?;
+                fetch::file(&url(&directory, &name), &path, MAX_ARCHIVE)?;
                 path
             } else {
                 Path::new(&directory).join(name)
             };
-            (archive, Some(checksums), signature)
+            (archive, Some(checksums), signature, Some(version))
         }
     };
     verify(
@@ -156,19 +166,13 @@ pub(super) fn obtain(
     });
     let expected = expected.transpose()?;
     report(&format!("unpacking {}", archive.display()));
-    let found = unpack(&archive, new)?;
     // Until here, nobody has run the program.
-    if expected.is_some_and(|expected| !expected.eq_ignore_ascii_case(&found)) {
-        return Err(UpgradeError::Signature(format!(
-            "{} differs from its checksum",
-            archive.display()
-        )));
-    }
+    unpack(&archive, expected.as_deref(), new)?;
     let executable = fs::Permissions::from_mode(0o755);
     fs::set_permissions(new, executable)
         .and_then(|()| crate::files::sync(new))
         .map_err(io_error(new))?;
-    Ok(true)
+    Ok(Some(Obtained { version }))
 }
 
 pub(super) fn is_newer(version: &Version) -> bool {
@@ -214,6 +218,21 @@ struct Checked<R> {
     context: Context,
 }
 
+impl<R: Read> Checked<R> {
+    fn new(input: R) -> Self {
+        let context = Context::new(&SHA256);
+        Self { input, context }
+    }
+
+    /// Read the rest, and return the checksum of everything.
+    fn finish(mut self) -> io::Result<String> {
+        io::copy(&mut self, &mut io::sink())?;
+        let sum = self.context.finish();
+        let digits = sum.as_ref().iter().map(|byte| format!("{byte:02x}"));
+        Ok(digits.collect())
+    }
+}
+
 impl<R: Read> Read for Checked<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.input.read(buffer)?;
@@ -222,57 +241,79 @@ impl<R: Read> Read for Checked<R> {
     }
 }
 
-/// Write the program from an archive to `destination`, which nobody can run yet. Returns the
-/// checksum of exactly the bytes that were used.
-fn unpack(path: &Path, destination: &Path) -> Result<String, UpgradeError> {
-    let mut input = Checked {
-        input: File::open(path).map_err(io_error(path))?,
-        context: Context::new(&SHA256),
-    };
+/// Fails instead of reading more than a limit, because a small archive can have huge contents.
+struct Limited<R> {
+    input: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(buffer)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(count as u64)
+            .ok_or_else(|| io::Error::other("it is too large"))?;
+        Ok(count)
+    }
+}
+
+/// Write the program from an archive to `destination`, which nobody can run yet. Nothing looks into
+/// an archive with another checksum than the expected one.
+fn unpack(path: &Path, expected: Option<&str>, destination: &Path) -> Result<(), UpgradeError> {
+    let differs =
+        || UpgradeError::Signature(format!("{} differs from its checksum", path.display()));
+    let mut file = File::open(path).map_err(io_error(path))?;
+    let sum = Checked::new(&file).finish().map_err(io_error(path))?;
+    if expected.is_some_and(|expected| !expected.eq_ignore_ascii_case(&sum)) {
+        return Err(differs());
+    }
+    file.rewind().map_err(io_error(path))?;
+    let mut input = Checked::new(&file);
     let broken = |error: io::Error| {
         UpgradeError::Archive(format!("{} is not a release: {error}", path.display()))
     };
+    let contents = Limited {
+        input: GzDecoder::new(&mut input),
+        remaining: MAX_ARCHIVE,
+    };
     let mut is_found = false;
-    {
-        let mut archive = Archive::new(GzDecoder::new(&mut input));
-        for entry in archive.entries().map_err(broken)? {
-            let entry = entry.map_err(broken)?;
-            let name = entry.path().map_err(broken)?.into_owned();
-            let is_program = name.file_name().is_some_and(|name| name == "knx")
-                && name.components().count() == 2
-                && entry.header().entry_type() == EntryType::Regular;
-            if !is_program || is_found {
-                continue;
+    let mut archive = Archive::new(contents);
+    for entry in archive.entries().map_err(broken)? {
+        let mut entry = entry.map_err(broken)?;
+        let name = entry.path().map_err(broken)?.into_owned();
+        let is_program = name.file_name().is_some_and(|name| name == "knx")
+            && name.components().count() == 2
+            && entry.header().entry_type() == EntryType::Regular;
+        if !is_program || is_found {
+            continue;
+        }
+        is_found = true;
+        crate::datastore::remove_if_exists(destination)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
+            .map_err(io_error(destination))?;
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            let count = entry.read(&mut buffer).map_err(broken)?;
+            if count == 0 {
+                break;
             }
-            is_found = true;
-            crate::datastore::remove_if_exists(destination)?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(destination)
-                .map_err(io_error(destination))?;
-            let mut contents = entry.take(MAX_PROGRAM);
-            let mut buffer = vec![0; 1024 * 1024];
-            loop {
-                let count = contents.read(&mut buffer).map_err(broken)?;
-                if count == 0 {
-                    break;
-                }
-                io::Write::write_all(&mut file, &buffer[..count]).map_err(io_error(destination))?;
-            }
+            io::Write::write_all(&mut file, &buffer[..count]).map_err(io_error(destination))?;
         }
     }
+    drop(archive);
     if !is_found {
         return Err(broken(io::Error::other("it does not contain knx")));
     }
-    io::copy(&mut input, &mut io::sink()).map_err(io_error(path))?;
-    let sum = input.context.finish();
-    Ok(sum
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    // Somebody could have changed the file in the meantime.
+    if input.finish().map_err(io_error(path))? != sum {
+        return Err(differs());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -310,20 +351,33 @@ mod tests {
             .expect("finish");
         fs::write(&path, &bytes).expect("write");
         let program = directory.path().join("knx");
-        let sum = unpack(&path, &program).expect("unpack");
-        assert_eq!(fs::read_to_string(&program).expect("read"), "program");
         let digest = aws_lc_rs::digest::digest(&SHA256, &bytes);
         let expected: String = digest
             .as_ref()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_eq!(sum, expected);
+        unpack(&path, Some(&expected), &program).expect("unpack");
+        assert_eq!(fs::read_to_string(&program).expect("read"), "program");
 
         // Anything after the archive counts as well.
+        fs::remove_file(&program).expect("remove");
         let mut file = OpenOptions::new().append(true).open(&path).expect("open");
         file.write_all(b"more").expect("write");
-        assert_ne!(unpack(&path, &program).ok(), Some(sum));
+        let error = unpack(&path, Some(&expected), &program).expect_err("differs");
+        assert!(error.to_string().contains("differs"), "{error}");
+        assert!(!program.exists());
+    }
+
+    #[test]
+    fn huge_contents_are_refused() {
+        let contents = io::repeat(0).take(10_000);
+        let mut limited = Limited {
+            input: contents,
+            remaining: 9_999,
+        };
+        let error = limited.read_to_end(&mut Vec::new()).expect_err("error");
+        assert_eq!(error.to_string(), "it is too large");
     }
 
     /// Both were created with minisign.
