@@ -6,7 +6,7 @@ use super::cron::{Schedule, time_zone};
 use super::document::{at, items, name, object_mut, set_default, text};
 use super::error::Cause;
 use super::selector::matches_labels;
-use super::validation::{is_dns_label, labels, not_negative, one_of};
+use super::validation::{is_dns_label, labels, not_negative, one_of, selector_labels};
 use super::{pod, workload};
 
 const CONTROLLER_UID: &str = "batch.kubernetes.io/controller-uid";
@@ -108,6 +108,7 @@ pub(super) fn validate_job(job: &Value, causes: &mut Vec<Cause>) {
     let selector = at(spec, &["selector"]);
     let template_labels = at(spec, &["template", "metadata", "labels"]);
     if at(spec, &["manualSelector"]) == true {
+        selector_labels(selector, "spec.selector", causes);
         match matches_labels(selector, template_labels) {
             Ok(true) if !selector.is_null() => {}
             Ok(_) => causes.push(Cause::invalid(

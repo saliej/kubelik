@@ -15,7 +15,8 @@ A single machine is full sooner than a cluster. Important Pods must be able to r
   equals.
 - **Preemption.** If a Pod fits nowhere, the scheduler looks for a node where it would fit without
   Pods of a lower priority. It keeps as many of them as possible, the most important ones first,
-  and deletes the others with their normal time to stop.
+  and deletes the others with their normal time to stop. If it is enough to wait for Pods that already stop, it
+  deletes none. They use no resources once their containers ended, even if a finalizer keeps the object.
 - **Reservation.** Each pass of the scheduler treats a Pod that waits for others to stop as if it
   already ran on its node. Pods with a lower priority therefore do not take the room, and nothing has
   to be remembered between passes.

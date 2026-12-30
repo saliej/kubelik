@@ -127,6 +127,9 @@ pub(super) fn metadata(resource: &Resource, document: &Value, causes: &mut Vec<C
     }
 }
 
+const LABEL_VALUE_RULE: &str = "must be empty or at most 63 alphanumeric characters, '-', '_' or \
+                                '.', and must start and end with an alphanumeric character";
+
 pub(super) fn labels(labels: &Value, field: &str, causes: &mut Vec<Cause>) {
     for (key, value) in labels.as_object().into_iter().flatten() {
         if !is_qualified_name(key) {
@@ -134,20 +137,38 @@ pub(super) fn labels(labels: &Value, field: &str, causes: &mut Vec<Cause>) {
             causes.push(Cause::invalid(field, &key, QUALIFIED_RULE));
         }
         if !value.as_str().is_some_and(is_label_value) {
+            causes.push(Cause::invalid(field, value, LABEL_VALUE_RULE));
+        }
+    }
+}
+
+/// Check the keys and values that a selector looks for.
+pub(super) fn selector_labels(selector: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let expected = at(selector, &["matchLabels"]);
+    labels(expected, &format!("{field}.matchLabels"), causes);
+    let expressions = items(at(selector, &["matchExpressions"])).iter();
+    for (index, expression) in expressions.enumerate() {
+        let field = format!("{field}.matchExpressions[{index}]");
+        if !is_qualified_name(text(expression, &["key"])) {
+            let detail = QUALIFIED_RULE;
             causes.push(Cause::invalid(
-                field,
-                value,
-                "must be empty or at most 63 alphanumeric characters, '-', '_' or '.', and must \
-                 start and end with an alphanumeric character",
+                format!("{field}.key"),
+                &expression["key"],
+                detail,
             ));
+        }
+        for (index, value) in items(&expression["values"]).iter().enumerate() {
+            if !value.as_str().is_some_and(is_label_value) {
+                let field = format!("{field}.values[{index}]");
+                causes.push(Cause::invalid(field, value, LABEL_VALUE_RULE));
+            }
         }
     }
 }
 
 /// Check a selector with `matchLabels` and `matchExpressions`. It can be missing.
 pub(super) fn validate_selector(selector: &Value, field: &str, causes: &mut Vec<Cause>) {
-    let expected = at(selector, &["matchLabels"]);
-    labels(expected, &format!("{field}.matchLabels"), causes);
+    selector_labels(selector, field, causes);
     if let Err(error) = matches_labels(selector, &Value::Null) {
         causes.push(Cause::invalid(field, selector, &error));
     }

@@ -7,7 +7,7 @@ use super::error::Cause;
 use super::pod;
 use super::selector::{matches_labels, selector_of};
 use super::storage::validate_claim_spec;
-use super::validation::{is_dns_label, labels, not_negative, one_of};
+use super::validation::{is_dns_label, labels, not_negative, one_of, selector_labels};
 
 const TEMPLATE: &str = "spec.template";
 
@@ -130,8 +130,7 @@ fn validate_spec(spec: &Value, selector: &Value, pod_spec: &Value, causes: &mut 
     if is_empty {
         causes.push(Cause::required("spec.selector", ""));
     } else {
-        let field = "spec.selector.matchLabels";
-        labels(&selector["matchLabels"], field, causes);
+        selector_labels(selector, "spec.selector", causes);
         match matches_labels(selector, template_labels) {
             Ok(true) => {}
             Ok(false) => causes.push(Cause::invalid(

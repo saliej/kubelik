@@ -212,7 +212,7 @@ fn allocate_ports(spec: &mut Value, old: &Value, others: &[&Value], causes: &mut
             }
             continue;
         }
-        if port["nodePort"].as_u64().unwrap_or(0) == 0 {
+        if is_unset(&port["nodePort"]) {
             if previous.is_null() {
                 remove(port, "nodePort");
                 missing.push(index);
@@ -266,7 +266,7 @@ fn allocate_ports(spec: &mut Value, old: &Value, others: &[&Value], causes: &mut
     let key = "healthCheckNodePort";
     if !needs_health_port(spec) {
         remove(spec, key);
-    } else if spec[key].as_u64().unwrap_or(0) == 0 {
+    } else if is_unset(&spec[key]) {
         let previous = old[key].clone();
         spec[key] = if previous.is_null() {
             allocate(format!("spec.{key}")).into()
@@ -291,6 +291,11 @@ fn allocate_ports(spec: &mut Value, old: &Value, others: &[&Value], causes: &mut
         };
         causes.push(Cause::invalid(format!("spec.{key}"), &spec[key], detail));
     }
+}
+
+/// Whether the server has to choose a port.
+fn is_unset(port: &Value) -> bool {
+    port.is_null() || *port == 0
 }
 
 fn remove(document: &mut Value, key: &str) {

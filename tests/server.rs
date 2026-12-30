@@ -732,6 +732,36 @@ fn pages_of_other_sites_cannot_use_the_certificate() {
         ),
         201
     );
+
+    // Chromium does not send this header for WebSockets.
+    let connect = |headers: &str| {
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
+        let path = format!("{PODS}/missing/exec?command=id");
+        send("GET", &path, &format!("{upgrade}{headers}"), "")
+    };
+    let browser = "User-Agent: Mozilla/5.0\r\n";
+    for origin in [
+        "https://example.com",
+        "http://test",
+        "https://test:8443",
+        "null",
+    ] {
+        let headers = format!("{browser}Origin: {origin}\r\n");
+        assert_eq!(connect(&headers), 403, "{origin}");
+        assert_eq!(send("DELETE", PODS, &headers, ""), 403, "{origin}");
+        assert_eq!(send("GET", PODS, &headers, ""), 200, "{origin}");
+    }
+    for allowed in [
+        String::new(),
+        format!("{browser}Origin: https://test\r\n"),
+        format!("{browser}Origin: https://TEST:443\r\n"),
+        // The library that the tests of Kubernetes use.
+        "Origin: http://localhost\r\n".to_owned(),
+        // A page that `kubectl proxy` serves.
+        format!("{browser}Origin: http://localhost:8001\r\nX-Forwarded-For: 127.0.0.1\r\n"),
+    ] {
+        assert_eq!(connect(&allowed), 404, "{allowed}");
+    }
 }
 
 #[test]

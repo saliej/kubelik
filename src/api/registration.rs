@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 use super::conditions::{self, Conditions};
 use super::document::{at, items, set_default, text};
 use super::error::Cause;
-use super::selector::matches_labels;
-use super::validation::{is_dns_label, is_dns_subdomain, one_of};
+use super::validation::{is_dns_label, is_dns_subdomain, one_of, validate_selector};
 
 pub(super) const GROUP: &str = "admissionregistration.k8s.io";
 
@@ -122,13 +121,7 @@ fn validate(configuration: &Value, is_mutating: bool, causes: &mut Vec<Cause>) {
 
 pub(super) fn validate_selectors(target: &Value, path: &str, causes: &mut Vec<Cause>) {
     for key in ["namespaceSelector", "objectSelector"] {
-        if let Err(error) = matches_labels(&target[key], &Value::Null) {
-            causes.push(Cause::invalid(
-                format!("{path}.{key}"),
-                &target[key],
-                &error,
-            ));
-        }
+        validate_selector(&target[key], &format!("{path}.{key}"), causes);
     }
 }
 

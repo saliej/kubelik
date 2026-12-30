@@ -1037,6 +1037,33 @@ fn labels_of_selectors_are_checked() {
         fields(&error.expect_err("invalid")),
         ["spec.selector.matchLabels"]
     );
+
+    let expression = |key: &str, value: &str| {
+        let expression = json!({"key": key, "operator": "NotIn", "values": ["a", value]});
+        json!({"matchExpressions": [expression]})
+    };
+    for (selector, field) in [
+        (
+            expression("a b", "c"),
+            "spec.selector.matchExpressions[0].key",
+        ),
+        (
+            expression("a", "b c"),
+            "spec.selector.matchExpressions[0].values[1]",
+        ),
+    ] {
+        let mut workload = deployment("web");
+        workload["spec"]["selector"] = selector.clone();
+        let error = fixture.try_create(&scope("deployments", Some("default")), workload);
+        assert_eq!(fields(&error.expect_err("invalid")), [field]);
+        let budget = json!({"metadata": {"name": "web"}, "spec": {"selector": selector}});
+        let error = fixture.try_create(&scope("poddisruptionbudgets", Some("default")), budget);
+        assert_eq!(fields(&error.expect_err("invalid")), [field]);
+    }
+    // As in Kubernetes, a budget without a selector is allowed. It protects nothing.
+    let budget = json!({"metadata": {"name": "web"}, "spec": {"minAvailable": 1}});
+    let created = fixture.try_create(&scope("poddisruptionbudgets", Some("default")), budget);
+    created.expect("no selector");
 }
 
 #[test]
@@ -1695,6 +1722,7 @@ fn services_get_addresses_and_ports() {
     assert!(changed["spec"]["healthCheckNodePort"].is_i64());
     for port in [
         json!(80),
+        json!(-1),
         json!(node_port),
         changed["spec"]["healthCheckNodePort"].clone(),
     ] {
@@ -1705,6 +1733,12 @@ fn services_get_addresses_and_ports() {
         let error = error.expect_err("invalid port");
         assert_eq!(fields(&error), ["spec.healthCheckNodePort"], "{port}");
     }
+    let spec = json!({"type": "NodePort", "ports": [{"port": 80, "nodePort": -1}]});
+    let error = fixture.try_create(&services, service("other", spec));
+    assert_eq!(
+        fields(&error.expect_err("invalid port")),
+        ["spec.ports[0].nodePort"]
+    );
     let patch = json!({"spec": {"type": "ClusterIP"}});
     let changed = fixture.merge(&services, "first", &patch).expect("change");
     assert_eq!(changed["spec"]["clusterIP"], address);

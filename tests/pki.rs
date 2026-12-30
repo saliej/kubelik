@@ -128,6 +128,55 @@ fn later_starts_keep_valid_certificates() {
 }
 
 #[test]
+fn certificates_for_another_purpose_are_replaced() {
+    use rcgen::{
+        CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
+    };
+    let dir = tempdir();
+    ensure_at(dir.path(), start());
+    let read = |name: &str| fs::read_to_string(dir.path().join(name)).expect("read");
+    let ca_key = KeyPair::from_pem(&read("ca.key")).expect("key");
+    let issuer = Issuer::from_ca_cert_pem(&read("ca.crt"), ca_key).expect("issuer");
+    let key = KeyPair::from_pem(&read("admin.key")).expect("key");
+    let client = ExtendedKeyUsagePurpose::ClientAuth;
+    let server = ExtendedKeyUsagePurpose::ServerAuth;
+    for (key_usage, usages, is_kept) in [
+        (
+            KeyUsagePurpose::DigitalSignature,
+            vec![client.clone()],
+            true,
+        ),
+        (
+            KeyUsagePurpose::DigitalSignature,
+            vec![server.clone()],
+            false,
+        ),
+        (
+            KeyUsagePurpose::DigitalSignature,
+            vec![client.clone(), server],
+            false,
+        ),
+        (KeyUsagePurpose::DigitalSignature, vec![], false),
+        (KeyUsagePurpose::KeyEncipherment, vec![client], false),
+    ] {
+        let mut params = CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let names = &mut params.distinguished_name;
+        names.push(DnType::CommonName, "konex-admin");
+        names.push(DnType::OrganizationName, "system:masters");
+        params.not_before = start() - Duration::days(1);
+        params.not_after = start() + Duration::days(300);
+        params.key_usages = vec![key_usage];
+        params.extended_key_usages = usages;
+        let certificate = params.signed_by(&key, &issuer).expect("sign").pem();
+        fs::write(dir.path().join("admin.crt"), certificate).expect("write");
+        fs::write(dir.path().join("admin.key"), key.serialize_pem()).expect("write");
+        let expected: &[&str] = if is_kept { &[] } else { &["admin"] };
+        assert_eq!(ensure_at(dir.path(), start()).issued, expected);
+    }
+}
+
+#[test]
 fn certificates_are_renewed_before_they_expire() {
     let dir = tempdir();
     let first = ensure_at(dir.path(), start());

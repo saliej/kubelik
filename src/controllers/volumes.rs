@@ -76,7 +76,8 @@ impl Storage {
     }
 
     /// The volume that suits a claim best. `node` restricts the choice to volumes that this node can
-    /// use.
+    /// use. This does not apply to a volume that somebody reserved for the claim: Pods that wait for
+    /// the claim then go to a node that can use the volume.
     pub(super) fn matching(&self, claim: &Value, node: Option<&Value>) -> Option<&Value> {
         let reserved = self.reserved(claim);
         if reserved.is_some() {
@@ -464,6 +465,12 @@ fn find_volume(
         pass.list(&crate::api::NODES)?
     };
     let node = nodes.iter().find(|node| name(node) == node_name);
+    if node.is_none() && storage.is_delayed(claim) && storage.reserved(claim).is_none() {
+        // Any volume could be out of reach for the Pod. The scheduler chooses another node.
+        let message = format!("waiting for another node, because {node_name:?} does not exist");
+        inform(pass, claim, "WaitForFirstConsumer", &message);
+        return Ok(());
+    }
     if let Some(volume) = storage.matching(claim, node).cloned() {
         return bind(pass, claim, &volume, storage);
     }

@@ -2235,6 +2235,33 @@ fn pods_that_have_to_go_are_counted_once() {
 }
 
 #[test]
+fn pods_wait_for_others_that_already_stop() {
+    let cluster = Cluster::new();
+    let class = json!({"metadata": {"name": "high"}, "value": 1000});
+    cluster.create(&PRIORITY_CLASSES, class);
+    for name in ["stopping", "running"] {
+        let mut document = pod(name, &container(&json!({"cpu": "1"})));
+        document["metadata"]["finalizers"] = json!(["example.com/wait"]);
+        cluster.create(&PODS, document);
+    }
+    cluster.run(|_| {});
+    cluster.delete(&PODS, "stopping", Propagation::Background);
+    let mut spec = container(&json!({"cpu": "1"}));
+    spec["priorityClassName"] = "high".into();
+    cluster.create(&PODS, pod("important", &spec));
+    cluster.settle();
+    let important = || cluster.get(&PODS, "important");
+    let is_deleting = || cluster.get(&PODS, "running")["metadata"]["deletionTimestamp"].is_string();
+    assert!(important()["spec"]["nodeName"].is_null() && !is_deleting());
+    // The finalizer keeps the object, but no resources once the containers ended.
+    let status = json!({"status": {"phase": "Succeeded"}});
+    cluster.patch(&PODS, "stopping", Part::Status, status);
+    cluster.settle();
+    assert_eq!(important()["spec"]["nodeName"], "node-1");
+    assert!(!is_deleting());
+}
+
+#[test]
 fn some_pods_never_replace_others() {
     let cluster = Cluster::new();
     let class = json!({
@@ -2535,6 +2562,72 @@ fn pods_follow_their_volumes() {
     cluster.delete(&PODS, "user", Propagation::Background);
     cluster.run(|_| {});
     assert_eq!(cluster.get(&PODS, "other")["spec"]["nodeName"], "node-2");
+}
+
+/// A volume that only the node with this host name can use.
+fn local_volume(name: &str, host: &str) -> Value {
+    let mut volume = volume(name, "1Gi");
+    let fields = volume["spec"].as_object_mut().expect("spec");
+    fields.remove("hostPath");
+    fields.insert("local".into(), json!({"path": "/data"}));
+    fields.insert("storageClassName".into(), "disk".into());
+    let host = json!({"key": "kubernetes.io/hostname", "operator": "In", "values": [host]});
+    let term = json!({"matchExpressions": [host]});
+    let affinity = json!({"required": {"nodeSelectorTerms": [term]}});
+    fields.insert("nodeAffinity".into(), affinity);
+    volume
+}
+
+#[test]
+fn claims_wait_for_a_node_that_exists() {
+    let cluster = Cluster::empty();
+    for host in ["a", "b"] {
+        let labels = json!({"metadata": {"labels": {"kubernetes.io/hostname": host}}});
+        cluster.add_node(&format!("node-{host}"), labels);
+    }
+    let mut class = storage_class("WaitForFirstConsumer");
+    class["provisioner"] = "kubernetes.io/no-provisioner".into();
+    cluster.create(&STORAGE_CLASSES, class);
+    cluster.create(&PERSISTENT_VOLUMES, local_volume("disk-a", "a"));
+    let mut document = claim("data", "1Gi");
+    let selected = json!({"volume.kubernetes.io/selected-node": "gone"});
+    document["metadata"]["annotations"] = selected;
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, document);
+    cluster.settle();
+    // The Pod may not be able to use the only volume.
+    assert_eq!(cluster.volume_of("data"), Value::Null);
+
+    let mut spec = uses_claim("data");
+    spec["nodeSelector"] = json!({"kubernetes.io/hostname": "b"});
+    cluster.create(&PODS, pod("user", &spec));
+    cluster.settle();
+    assert_eq!(cluster.volume_of("data"), Value::Null);
+    cluster.create(&PERSISTENT_VOLUMES, local_volume("disk-b", "b"));
+    cluster.run(|_| {});
+    assert_eq!(cluster.volume_of("data"), "disk-b");
+    assert_eq!(cluster.get(&PODS, "user")["spec"]["nodeName"], "node-b");
+}
+
+#[test]
+fn pods_go_where_their_reserved_volume_is() {
+    let cluster = Cluster::empty();
+    for host in ["a", "b"] {
+        let labels = json!({"metadata": {"labels": {"kubernetes.io/hostname": host}}});
+        cluster.add_node(&format!("node-{host}"), labels);
+    }
+    cluster.create(&STORAGE_CLASSES, storage_class("WaitForFirstConsumer"));
+    let mut volume = local_volume("disk-b", "b");
+    volume["spec"]["claimRef"] = json!({"namespace": "default", "name": "data"});
+    cluster.create(&PERSISTENT_VOLUMES, volume);
+    // The node was chosen before somebody reserved the volume.
+    let mut document = claim("data", "1Gi");
+    let selected = json!({"volume.kubernetes.io/selected-node": "node-a"});
+    document["metadata"]["annotations"] = selected;
+    cluster.create(&PERSISTENT_VOLUME_CLAIMS, document);
+    cluster.create(&PODS, pod("user", &uses_claim("data")));
+    cluster.run(|_| {});
+    assert_eq!(cluster.volume_of("data"), "disk-b");
+    assert_eq!(cluster.get(&PODS, "user")["spec"]["nodeName"], "node-b");
 }
 
 #[test]

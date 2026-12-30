@@ -6,8 +6,10 @@ use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER, UPGRADE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, ORIGIN, RETRY_AFTER, UPGRADE,
+    USER_AGENT,
 };
+
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -212,13 +214,40 @@ async fn handle(
 }
 
 /// Whether a browser sends this for a page of another site, and it does more than read. Browsers add
-/// client certificates to such requests without asking. Other programs do not send this header.
+/// client certificates to such requests without asking.
 fn is_foreign(request: &Request) -> bool {
     let headers = request.headers();
     let site = headers.get("sec-fetch-site").map(HeaderValue::as_bytes);
     let reads = [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method())
         && !headers.contains_key(UPGRADE);
-    !reads && matches!(site, Some(b"cross-site" | b"same-site"))
+    !reads
+        && match site {
+            Some(site) => [&b"cross-site"[..], b"same-site"].contains(&site),
+            // Some browsers leave it out for WebSockets.
+            None => has_foreign_origin(request),
+        }
+}
+
+/// Whether the header `Origin` names another server. Other programs can also send it: some without
+/// `User-Agent`, which no browser leaves out, and `kubectl proxy` for the pages that it serves. It
+/// adds `X-Forwarded-For`, which pages cannot add to a WebSocket.
+fn has_foreign_origin(request: &Request) -> bool {
+    let headers = request.headers();
+    let Some(origin) = headers.get(ORIGIN) else {
+        return false;
+    };
+    if !headers.contains_key(USER_AGENT) || headers.contains_key("x-forwarded-for") {
+        return false;
+    }
+    let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+    let host = host.or_else(|| request.uri().authority().map(|name| name.as_str()));
+    let origin = origin.to_str().ok();
+    let origin = origin.and_then(|origin| origin.strip_prefix("https://"));
+    let short = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        name.strip_suffix(":443").map(str::to_owned).unwrap_or(name)
+    };
+    origin.is_none() || origin.map(short) != host.map(short)
 }
 
 /// Subresources whose requests can take any time.

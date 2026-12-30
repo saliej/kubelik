@@ -14,8 +14,7 @@ use super::registration::{
     set_match_defaults, set_rule_defaults, validate_rules, validate_selectors,
 };
 use super::schema_types::object_type;
-use super::selector::matches_labels;
-use super::validation::{is_dns_subdomain, is_qualified_name, one_of};
+use super::validation::{is_dns_subdomain, is_qualified_name, one_of, validate_selector};
 use super::validations::RESERVED;
 use crate::cel::{self, Environment, Failure, Field, Object, Program, Type, UNKNOWN};
 
@@ -590,9 +589,7 @@ fn validate_binding(binding: &Value, operations: &[&str], causes: &mut Vec<Cause
         }
         _ => {}
     }
-    if let Err(error) = matches_labels(selector, &Value::Null) {
-        causes.push(Cause::invalid("spec.paramRef.selector", selector, &error));
-    }
+    validate_selector(selector, "spec.paramRef.selector", causes);
     let key = "parameterNotFoundAction";
     let path = "spec.paramRef.parameterNotFoundAction";
     if text(params, &[key]).is_empty() {

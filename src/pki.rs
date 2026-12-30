@@ -461,6 +461,7 @@ impl Ca {
                 && common_name(certificate) == Some(&profile.common_name)
                 && organization(certificate) == profile.organization
                 && hosts(certificate) == profile.hosts
+                && is_for(certificate, &profile.usage)
         })
         .unwrap_or(false)
     }
@@ -509,6 +510,23 @@ fn common_name<'a>(certificate: &'a X509Certificate<'_>) -> Option<&'a str> {
 fn organization<'a>(certificate: &'a X509Certificate<'_>) -> Option<&'a str> {
     let mut names = certificate.subject().iter_organization();
     names.next()?.as_str().ok()
+}
+
+/// Whether a certificate can be used for this, and nothing else.
+fn is_for(certificate: &X509Certificate<'_>, usage: &ExtendedKeyUsagePurpose) -> bool {
+    let key = certificate.key_usage().ok().flatten();
+    let extended = certificate.extended_key_usage().ok().flatten();
+    let (Some(key), Some(extended)) = (key, extended) else {
+        return false;
+    };
+    let expected = match usage {
+        ExtendedKeyUsagePurpose::ServerAuth => (true, false),
+        ExtendedKeyUsagePurpose::ClientAuth => (false, true),
+        _ => return false,
+    };
+    key.value.digital_signature()
+        && !extended.value.any
+        && (extended.value.server_auth, extended.value.client_auth) == expected
 }
 
 fn hosts(certificate: &X509Certificate<'_>) -> BTreeSet<String> {
