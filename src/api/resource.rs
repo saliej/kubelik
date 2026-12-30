@@ -67,6 +67,8 @@ pub struct Resource {
     pub(super) validate: fn(&Value, &mut Vec<Cause>),
     /// Checks a change: the new object, then the old one.
     pub(super) validate_update: fn(&Value, &Value, &mut Vec<Cause>),
+    /// Checks a change of the status: the new object, then the old one.
+    pub(super) validate_status_update: fn(&Value, &Value, &mut Vec<Cause>),
     /// Paths that field selectors support, besides the name and the namespace.
     pub(super) selectable_fields: &'static [&'static str],
     /// Whether `metadata.generation` counts changes of `spec`.
@@ -90,6 +92,7 @@ const BASE: Resource = Resource {
     set_defaults: |_| {},
     validate: |_, _| {},
     validate_update: |_, _, _| {},
+    validate_status_update: |_, _, _| {},
     selectable_fields: &[],
     has_generation: false,
     custom: None,
@@ -748,6 +751,7 @@ pub static STORAGE_VERSION_MIGRATIONS: Resource = Resource {
     decode: decode::<StorageVersionMigration>,
     validate: migration::validate,
     validate_update: migration::validate_update,
+    validate_status_update: migration::validate_status_update,
     ..BASE
 };
 

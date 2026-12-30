@@ -1474,7 +1474,8 @@ impl Registry {
             self.check_param_access(resource, &new, Some(&old), &mut causes)?;
             match part {
                 Part::Main | Part::Scale => (resource.validate_update)(&new, &old, &mut causes),
-                Part::Status | Part::Finalizers => {}
+                Part::Status => (resource.validate_status_update)(&new, &old, &mut causes),
+                Part::Finalizers => {}
                 Part::EphemeralContainers => {
                     pod::validate_ephemeral_update(&new, &old, &mut causes);
                 }

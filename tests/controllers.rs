@@ -9,7 +9,8 @@ use kubelik::api::{
     NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS,
     PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
     RESOURCE_QUOTAS, Registry, Resource, SECRETS, SERVICE_ACCOUNTS, SERVICES, STATEFUL_SETS,
-    STORAGE_CLASSES, STORAGE_VERSION_MIGRATIONS, Scope,
+    STORAGE_CLASSES, STORAGE_VERSION_MIGRATIONS, Scope, VALIDATING_POLICIES,
+    VALIDATING_POLICY_BINDINGS,
 };
 use kubelik::auth::{Authority, Issuer};
 use kubelik::config::AddonsConfig;
@@ -3486,80 +3487,133 @@ fn deletions_do_not_need_a_conversion() {
 
 #[test]
 fn migrations_store_objects_in_the_current_version() {
-    let cluster = Cluster::new();
-    let schema = json!({"openAPIV3Schema": {"type": "object",
-        "x-kubernetes-preserve-unknown-fields": true}});
-    let version = |name: &str, storage: bool| json!({"name": name, "served": true, "storage": storage, "schema": schema});
+    let mut cluster = Cluster::new();
+    let schema = |maximum: i64| {
+        json!({"openAPIV3Schema": {"type": "object", "properties": {
+            "size": {"type": "integer", "maximum": maximum},
+        }}})
+    };
+    let version = |name: &str, storage: bool, maximum: i64| json!({"name": name, "served": true, "storage": storage, "schema": schema(maximum)});
     let names = json!({"plural": "widgets", "kind": "Widget"});
     let definition = |versions: Value| {
         json!({"metadata": {"name": "widgets.example.org"}, "spec": {
             "group": "example.org", "scope": "Namespaced", "names": names, "versions": versions,
         }})
     };
-    cluster.create(
-        &CUSTOM_RESOURCE_DEFINITIONS,
-        definition(json!([version("v1", true)])),
-    );
+    let versions = json!([version("v1", true, 10)]);
+    cluster.create(&CUSTOM_RESOURCE_DEFINITIONS, definition(versions));
     let old = cluster
         .registry
         .types()
         .find("example.org", "v1", "widgets");
     let old = old.expect("the type");
-    for name in ["a", "b"] {
-        cluster.create(old, json!({"metadata": {"name": name}}));
+    // More than one pass writes.
+    for index in 0..150 {
+        cluster.create(
+            old,
+            json!({"metadata": {"name": format!("w{index}")}, "size": 5}),
+        );
     }
-    let versions = json!({"spec": {"versions": [version("v1", false), version("v2", true)]}});
+    let versions = json!([version("v1", false, 10), version("v2", true, 10)]);
+    let patch = json!({"spec": {"versions": versions}});
     cluster.patch(
         &CUSTOM_RESOURCE_DEFINITIONS,
         "widgets.example.org",
         Part::Main,
-        versions,
+        patch,
     );
     let stored = |name: &str| {
         let key = kubelik::datastore::ResourceKey::new("example.org", "widgets", "default", name);
         let object = cluster.registry.store().get(&key).expect("get");
         object.expect("object").value["apiVersion"].clone()
     };
-    assert_eq!(stored("a"), "example.org/v1");
+    assert_eq!(stored("w0"), "example.org/v1");
 
-    let migration = |name: &str, resource: &str| {
+    let migration = |name: &str, group: &str, resource: &str| {
         json!({"metadata": {"name": name},
-            "spec": {"resource": {"group": "example.org", "resource": resource}}})
+            "spec": {"resource": {"group": group, "resource": resource}}})
     };
-    cluster.create(&STORAGE_VERSION_MIGRATIONS, migration("widgets", "widgets"));
-    cluster.create(&STORAGE_VERSION_MIGRATIONS, migration("missing", "gadgets"));
+    let migrations = [
+        ("widgets", "example.org", "widgets"),
+        ("missing", "example.org", "gadgets"),
+        ("pods", "", "pods"),
+    ];
+    for (name, group, resource) in migrations {
+        cluster.create(
+            &STORAGE_VERSION_MIGRATIONS,
+            migration(name, group, resource),
+        );
+    }
     cluster.run(|_| {});
-    assert_eq!(stored("a"), "example.org/v2");
-    assert_eq!(stored("b"), "example.org/v2");
-    let status = |name: &str| {
+    assert_eq!(stored("w0"), "example.org/v2");
+    assert_eq!(stored("w149"), "example.org/v2");
+    let status = |cluster: &Cluster, name: &str| {
         let migration = cluster.get(&STORAGE_VERSION_MIGRATIONS, name);
         let conditions = migration["status"]["conditions"].as_array().cloned();
-        let conditions = conditions.unwrap_or_default();
         let states: Vec<String> = conditions
+            .unwrap_or_default()
             .iter()
             .map(|condition| {
-                format!(
-                    "{}={}",
-                    condition["type"].as_str().unwrap_or(""),
-                    condition["status"].as_str().unwrap_or("")
-                )
+                let kind = condition["type"].as_str().unwrap_or("");
+                format!("{kind}={}", condition["status"].as_str().unwrap_or(""))
             })
             .collect();
         (states, migration["status"]["resourceVersion"].clone())
     };
-    let (states, revision) = status("widgets");
+    let (states, revision) = status(&cluster, "widgets");
     assert_eq!(states, ["Running=False", "Succeeded=True"]);
     assert!(
         revision
             .as_str()
             .is_some_and(|revision| !revision.is_empty())
     );
-    let (states, revision) = status("missing");
-    assert_eq!(states, ["Running=False", "Failed=True"]);
-    assert!(revision.is_null());
+    let (states, revision) = status(&cluster, "pods");
+    assert_eq!(states, ["Succeeded=True"]);
+    assert!(revision.is_string());
+    // The definition of a type can come a little later.
+    assert_eq!(status(&cluster, "missing"), (vec![], Value::Null));
+    cluster.now += Duration::minutes(2);
+    cluster.settle();
+    assert_eq!(status(&cluster, "missing").0, ["Failed=True"]);
 
     // A migration that ended stays as it is.
     let before = cluster.get(&STORAGE_VERSION_MIGRATIONS, "widgets");
     cluster.run(|_| {});
     assert_eq!(cluster.get(&STORAGE_VERSION_MIGRATIONS, "widgets"), before);
+
+    // An object that admission refuses ends the migration.
+    let versions = json!([
+        version("v1", false, 10),
+        version("v2", false, 10),
+        version("v3", true, 10),
+    ]);
+    let patch = json!({"spec": {"versions": versions}});
+    cluster.patch(
+        &CUSTOM_RESOURCE_DEFINITIONS,
+        "widgets.example.org",
+        Part::Main,
+        patch,
+    );
+    let rule = json!({"apiGroups": ["example.org"], "apiVersions": ["*"],
+        "resources": ["widgets"], "operations": ["UPDATE"]});
+    let policy = json!({"metadata": {"name": "frozen"}, "spec": {
+        "matchConstraints": {"resourceRules": [rule]},
+        "validations": [{"expression": "false", "message": "widgets stay"}],
+    }});
+    cluster.create(&VALIDATING_POLICIES, policy);
+    let binding = json!({"metadata": {"name": "frozen"},
+        "spec": {"policyName": "frozen", "validationActions": ["Deny"]}});
+    cluster.create(&VALIDATING_POLICY_BINDINGS, binding);
+    cluster.create(
+        &STORAGE_VERSION_MIGRATIONS,
+        migration("v3", "example.org", "widgets"),
+    );
+    cluster.run(|_| {});
+    let migration = cluster.get(&STORAGE_VERSION_MIGRATIONS, "v3");
+    assert_eq!(status(&cluster, "v3").0, ["Running=False", "Failed=True"]);
+    let message = migration["status"]["conditions"][1]["message"].as_str();
+    assert!(
+        message.is_some_and(|message| message.contains("widgets stay")),
+        "{migration}"
+    );
 }
