@@ -56,8 +56,8 @@ fn set_claim_spec_defaults(spec: &mut Value) {
 
 fn set_request_defaults(request: &mut Value) {
     set_default(request, "allocationMode", json!("ExactCount"));
-    if request["allocationMode"] == "ExactCount" {
-        set_default(request, "count", json!(1));
+    if request["allocationMode"] == "ExactCount" && request["count"].as_i64().unwrap_or(0) == 0 {
+        request["count"] = json!(1);
     }
     if let Some(Value::Array(tolerations)) = request.get_mut("tolerations") {
         for toleration in tolerations {
@@ -115,6 +115,28 @@ pub(super) fn validate_claim_update(new: &Value, old: &Value, causes: &mut Vec<C
     }
 }
 
+/// Devices stay allocated while consumers have them, as in upstream.
+pub(super) fn validate_claim_status_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
+    let allocation = at(new, &["status", "allocation"]);
+    let old_allocation = at(old, &["status", "allocation"]);
+    let reserved = !items(at(new, &["status", "reservedFor"])).is_empty();
+    if reserved && allocation.is_null() {
+        let detail = "may not be specified when `allocated` is not set";
+        causes.push(Cause::forbidden("status.reservedFor", detail));
+    }
+    if !old_allocation.is_null() && !allocation.is_null() && allocation != old_allocation {
+        causes.push(Cause::invalid(
+            "status.allocation",
+            allocation,
+            "field is immutable",
+        ));
+    }
+    if !old_allocation.is_null() && allocation.is_null() && reserved {
+        let detail = "deallocation of a reserved resource is not allowed";
+        causes.push(Cause::forbidden("status.allocation", detail));
+    }
+}
+
 pub(super) fn validate_template(template: &Value, causes: &mut Vec<Cause>) {
     claim_spec(&template["spec"]["spec"], "spec.spec", causes);
 }
@@ -135,8 +157,12 @@ pub(super) fn validate_slice(slice: &Value, causes: &mut Vec<Cause>) {
         causes.push(Cause::invalid("spec.driver", &driver.into(), detail));
     }
     let pool = &spec["pool"];
-    if text(pool, &["name"]).is_empty() {
+    let pool_name = text(pool, &["name"]);
+    if pool_name.is_empty() {
         causes.push(Cause::required("spec.pool.name", ""));
+    } else if !is_pool_name(pool_name) {
+        let detail = "must be DNS subdomains separated by slashes";
+        causes.push(Cause::invalid("spec.pool.name", &pool_name.into(), detail));
     }
     if pool["generation"]
         .as_i64()
@@ -198,11 +224,40 @@ pub(super) fn validate_slice_update(new: &Value, old: &Value, causes: &mut Vec<C
     }
 }
 
-pub(super) fn prepare_taint_rule(rule: &mut Value) {
-    let Some(taint) = rule.pointer_mut("/spec/taint") else {
+/// Status comes from controllers, so new claims and rules start with an empty one, as in upstream.
+pub(super) fn drop_status(object: &mut Value) {
+    if let Some(fields) = object.as_object_mut() {
+        fields.insert("status".to_owned(), json!({}));
+    }
+}
+
+/// Taints have the time when they were added, on every write, as in upstream.
+pub(super) fn set_taint_rule_defaults(rule: &mut Value) {
+    if let Some(taint) = rule.pointer_mut("/spec/taint") {
+        set_taint_defaults(taint);
+    }
+}
+
+pub(super) fn set_slice_defaults(slice: &mut Value) {
+    let Some(Value::Array(devices)) = slice.pointer_mut("/spec/devices") else {
         return;
     };
-    set_default(taint, "timeAdded", super::document::now_timestamp());
+    for device in devices {
+        if let Some(Value::Array(taints)) = device.get_mut("taints") {
+            taints.iter_mut().for_each(set_taint_defaults);
+        }
+    }
+}
+
+fn set_taint_defaults(taint: &mut Value) {
+    if taint.is_object() {
+        set_default(taint, "timeAdded", super::document::now_timestamp());
+    }
+}
+
+/// Pool names are DNS subdomains, separated by slashes.
+fn is_pool_name(name: &str) -> bool {
+    name.split('/').all(is_dns_subdomain)
 }
 
 pub(super) fn validate_taint_rule(rule: &Value, causes: &mut Vec<Cause>) {
@@ -212,7 +267,8 @@ pub(super) fn validate_taint_rule(rule: &Value, causes: &mut Vec<Cause>) {
         let value = text(selector, &[field]);
         let is_valid = match field {
             "driver" => is_dns_subdomain(value),
-            _ => !value.contains('/') || value.split('/').all(is_dns_label),
+            "pool" => is_pool_name(value),
+            _ => is_dns_label(value),
         };
         if !value.is_empty() && !is_valid {
             let path = format!("spec.deviceSelector.{field}");
@@ -568,10 +624,67 @@ mod tests {
     #[test]
     fn taint_rules_have_a_known_effect() {
         let mut rule = json!({"spec": {"taint": {"key": "testing", "effect": "None"}}});
-        prepare_taint_rule(&mut rule);
+        set_taint_rule_defaults(&mut rule);
         assert!(rule["spec"]["taint"]["timeAdded"].is_string());
         assert!(fields(validate_taint_rule, &rule).is_empty());
         let wrong = json!({"spec": {"taint": {"key": "testing", "effect": "Sometimes"}}});
         assert_eq!(fields(validate_taint_rule, &wrong), ["spec.taint.effect"]);
+        let selector = |pool: &str, device: &str| {
+            json!({"spec": {"taint": {"key": "testing", "effect": "None"},
+                "deviceSelector": {"pool": pool, "device": device}}})
+        };
+        let valid = selector("gpu.example.com/node-1", "gpu-0");
+        assert!(fields(validate_taint_rule, &valid).is_empty());
+        let wrong = selector("a//b", "Bad_Name");
+        assert_eq!(
+            fields(validate_taint_rule, &wrong),
+            ["spec.deviceSelector.pool", "spec.deviceSelector.device"]
+        );
+    }
+
+    #[test]
+    fn taints_of_slices_get_a_time() {
+        let mut slice = json!({"spec": {"devices": [{"name": "a", "taints": [{"key": "k"}]}]}});
+        set_slice_defaults(&mut slice);
+        assert!(slice["spec"]["devices"][0]["taints"][0]["timeAdded"].is_string());
+    }
+
+    #[test]
+    fn a_count_of_zero_means_one() {
+        let mut claim = json!({"spec": {"devices": {"requests": [
+            {"name": "a", "exactly": {"deviceClassName": "gpu", "count": 0}},
+        ]}}});
+        set_claim_defaults(&mut claim);
+        assert_eq!(
+            claim["spec"]["devices"]["requests"][0]["exactly"]["count"],
+            1
+        );
+    }
+
+    #[test]
+    fn reserved_claims_keep_their_devices() {
+        let check = |new: &Value, old: &Value| {
+            let mut causes = Vec::new();
+            validate_claim_status_update(new, old, &mut causes);
+            causes
+                .iter()
+                .map(|cause| cause.field.clone())
+                .collect::<Vec<_>>()
+        };
+        let none = json!({});
+        let reserved =
+            json!({"status": {"reservedFor": [{"resource": "pods", "name": "p", "uid": "1"}]}});
+        assert_eq!(check(&reserved, &none), ["status.reservedFor"]);
+        let allocated = json!({"status": {"allocation": {"devices": {"results": []}},
+            "reservedFor": [{"resource": "pods", "name": "p", "uid": "1"}]}});
+        assert!(check(&allocated, &none).is_empty());
+        let other = json!({"status": {"allocation": {"nodeSelector": {}},
+            "reservedFor": [{"resource": "pods", "name": "p", "uid": "1"}]}});
+        assert_eq!(check(&other, &allocated), ["status.allocation"]);
+        assert_eq!(
+            check(&reserved, &allocated),
+            ["status.reservedFor", "status.allocation"]
+        );
+        assert!(check(&none, &allocated).is_empty());
     }
 }

@@ -321,6 +321,15 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             &["poddisruptionbudgets", "poddisruptionbudgets/status"],
             &READ
         ),
+        rule(
+            "resource.k8s.io",
+            &[
+                "resourceclaims",
+                "resourceclaims/status",
+                "resourceclaimtemplates",
+            ],
+            &READ
+        ),
         rule(USAGE_GROUP, &["nodes", "pods"], &READ),
     ]);
     // Like upstream, without endpoints: they could lead an Ingress around NetworkPolicies of others.
@@ -368,6 +377,11 @@ pub(super) fn cluster_roles() -> Vec<Value> {
             &WRITE
         ),
         rule("policy", &["poddisruptionbudgets"], &WRITE),
+        rule(
+            "resource.k8s.io",
+            &["resourceclaims", "resourceclaimtemplates"],
+            &WRITE
+        ),
     ]);
     let admin = json!([
         rule(access, &["localsubjectaccessreviews"], &["create"]),

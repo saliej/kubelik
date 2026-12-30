@@ -289,6 +289,43 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
         }
     }
     validate_ephemeral(spec, field, &mut names, &volumes, causes);
+    validate_claims(spec, field, causes);
+}
+
+/// Devices that the Pod claims, and the containers that use them, as upstream checks them.
+fn validate_claims(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let mut claims = HashSet::new();
+    let list = format!("{field}.resourceClaims");
+    unique_names(&spec["resourceClaims"], &list, &mut claims, causes);
+    for (index, claim) in items(&spec["resourceClaims"]).iter().enumerate() {
+        let sources = ["resourceClaimName", "resourceClaimTemplateName"]
+            .iter()
+            .filter(|source| !text(claim, &[source]).is_empty())
+            .count();
+        if sources != 1 {
+            let detail = "must specify one of: `resourceClaimName`, `resourceClaimTemplateName`";
+            causes.push(Cause::invalid(format!("{list}[{index}]"), claim, detail));
+        }
+    }
+    for kind in CONTAINER_LISTS {
+        for (index, container) in items(&spec[kind]).iter().enumerate() {
+            let path = format!("{field}.{kind}[{index}].resources.claims");
+            for (number, used) in items(at(container, &["resources", "claims"]))
+                .iter()
+                .enumerate()
+            {
+                let name = text(used, &["name"]);
+                if !claims.contains(name) {
+                    let detail = "must be the name of an entry in `pod.spec.resourceClaims`";
+                    causes.push(Cause::invalid(
+                        format!("{path}[{number}].name"),
+                        &used["name"],
+                        detail,
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Settings of a Pod for another operating system do nothing there. Pod Security relies on this check,
@@ -988,5 +1025,31 @@ pub(super) fn qos_class(pod: &Value) -> &'static str {
         (false, _) => "BestEffort",
         (true, true) => "Guaranteed",
         (true, false) => "Burstable",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn containers_use_claims_of_the_pod() {
+        let spec = json!({
+            "containers": [{"name": "main", "resources": {"claims": [{"name": "gpu"}, {"name": "tpu"}]}}],
+            "resourceClaims": [
+                {"name": "gpu", "resourceClaimTemplateName": "gpus"},
+                {"name": "both", "resourceClaimName": "a", "resourceClaimTemplateName": "b"},
+            ],
+        });
+        let mut causes = Vec::new();
+        validate_claims(&spec, "spec", &mut causes);
+        let fields: Vec<_> = causes.into_iter().map(|cause| cause.field).collect();
+        assert_eq!(
+            fields,
+            [
+                "spec.resourceClaims[1]",
+                "spec.containers[0].resources.claims[1].name"
+            ]
+        );
     }
 }

@@ -765,9 +765,11 @@ pub static RESOURCE_CLAIMS: Resource = Resource {
     plural: "resourceclaims",
     singular: "resourceclaim",
     decode: decode::<ResourceClaim>,
+    prepare: devices::drop_status,
     set_defaults: devices::set_claim_defaults,
     validate: devices::validate_claim,
     validate_update: devices::validate_claim_update,
+    validate_status_update: devices::validate_claim_status_update,
     ..BASE
 };
 
@@ -792,6 +794,7 @@ pub static RESOURCE_SLICES: Resource = Resource {
     namespaced: false,
     has_status: false,
     decode: decode::<ResourceSlice>,
+    set_defaults: devices::set_slice_defaults,
     validate: devices::validate_slice,
     validate_update: devices::validate_slice_update,
     selectable_fields: &["spec.nodeName", "spec.driver", "spec.pool.name"],
@@ -806,7 +809,8 @@ pub static DEVICE_TAINT_RULES: Resource = Resource {
     singular: "devicetaintrule",
     namespaced: false,
     decode: decode::<DeviceTaintRule>,
-    prepare: devices::prepare_taint_rule,
+    prepare: devices::drop_status,
+    set_defaults: devices::set_taint_rule_defaults,
     validate: devices::validate_taint_rule,
     has_generation: true,
     ..BASE
