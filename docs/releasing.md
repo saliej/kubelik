@@ -6,6 +6,7 @@ Background: [ADR 0005](decisions/0005-release-artifacts-and-signing.md).
 
 - `rustup`, which installs the pinned Rust version and both musl targets
 - `git`, `curl`, `make`, GNU `tar`, `gzip`, `bzip2`, `xz`, `sha256sum`, and `readelf` (binutils)
+- `python3`, which collects the licenses of dependencies
 - Internet access on the first run: the script downloads a pinned Zig, which compiles the C code, to
   `target/tools/`, and the [container runtime](decisions/0011-container-runtime.md) to
   `target/payload/`
@@ -18,9 +19,27 @@ scripts/build-release.sh          # both architectures
 scripts/build-release.sh amd64    # one architecture
 ```
 
-The archives, `SHA256SUMS`, and the source of bundled programs are written to `dist/`. The script
-fails if a binary is dynamically linked or contains paths from the builder's home directory. Commit all changes first: the archive
-timestamps come from the latest commit.
+The archives, [container images](container.md), `SHA256SUMS`, and the source of bundled programs are written to
+`dist/`. The script fails if a binary is dynamically linked or contains paths from the builder's home directory.
+Commit all changes first: the timestamps in the archives come from the latest commit.
+
+The same commit always gives the same files. `scripts/check-reproducible.sh` builds twice, in different directories,
+and compares the results.
+
+## Check
+
+Before a release:
+
+```sh
+cargo deny check                          # known vulnerabilities and licenses of dependencies
+KONEX_FUZZ_ROUNDS=50 KONEX_FUZZ_SEED=$RANDOM cargo test --lib fuzz
+scripts/check-reproducible.sh
+VM_TESTS=chaos tests/vm/run.sh
+VM_TESTS=benchmark tests/vm/run.sh
+```
+
+CI looks for known vulnerabilities every day, and runs `tests/vm/run.sh` for each change. See also the
+[conformance tests](conformance.md) and [ADR 0051](decisions/0051-testing.md).
 
 ## Sign
 
@@ -55,6 +74,8 @@ An upgrade can only follow the version before it if:
 - it can read `upgrade.json` of the previous version, which only gets new fields; and
 - `tests/vm/run.sh` passes, which upgrades the archive to one from `tests/vm/build-next.sh` and back. To test
   the way from an earlier release, pass its archive: `tests/vm/run.sh knx-0.1.0-linux-amd64.tar.gz`.
+
+For the container images, `docker load` and `docker push` publish them at a registry.
 
 ## Verify
 

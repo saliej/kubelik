@@ -57,6 +57,7 @@ use crate::api::{ApiError, NODES, Registry, is_dns_subdomain};
 use crate::auth::tokens::KeyError;
 use crate::auth::{Authority, Issuer};
 use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode, ResolvedConfig};
+use crate::container;
 use crate::datastore::{self, Recovery, Selector, Snapshots, Store, StoreError};
 use crate::pki::{self, Front, Pki, PkiError};
 use crate::telemetry::Telemetry;
@@ -676,6 +677,9 @@ async fn serve(
 /// Whether systemd stops this service because the machine shuts down or the user session ends. In
 /// all other cases, containers continue.
 async fn is_system_stopping() -> bool {
+    if container::is_inside() {
+        return true;
+    }
     if std::env::var_os("NOTIFY_SOCKET").is_none() {
         return false;
     }

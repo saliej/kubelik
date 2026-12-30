@@ -22,7 +22,7 @@ use crate::config::{
 };
 use crate::server::{self, ServerError};
 use crate::upgrade::{self, HEALTH_TIMEOUT, Outcome, Release, Request, UpgradeError};
-use crate::{debug, doctor};
+use crate::{container, debug, doctor};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -330,6 +330,9 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             write_stdout(format!("knx {VERSION}\n").as_bytes())?;
         }
         Command::Version { json: true } => write_json(&Release::own())?,
+        Command::Server if container::is_first() => {
+            return Ok(container::run()?);
+        }
         Command::Server => {
             let resolved = resolve(cli.overrides)?;
             server::run(&resolved)?;

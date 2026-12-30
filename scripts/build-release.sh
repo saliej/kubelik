@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build static release archives and checksums into dist/.
+# Build static release archives, container images, and checksums into dist/.
 #
 # Usage: scripts/build-release.sh [amd64] [arm64]    (default: both)
 #
@@ -55,7 +55,8 @@ export AR_x86_64_unknown_linux_musl=$stage/zig-ar
 export AR_aarch64_unknown_linux_musl=$stage/zig-ar
 
 mkdir -p "$dist"
-rm -f "$dist"/SHA256SUMS "$dist"/SHA256SUMS.minisig "$dist"/knx-*.tar.gz "$dist"/knx-*-sources.tar
+rm -f "$dist"/SHA256SUMS "$dist"/SHA256SUMS.minisig "$dist"/knx-*.tar.gz "$dist"/knx-*-sources.tar \
+    "$dist"/knx-*-image-*.tar
 
 declare -A targets=(
     [amd64]=x86_64-unknown-linux-musl
@@ -98,7 +99,12 @@ for arch in "$@"; do
     install -m 0644 README.md config.example.json "$stage/$name/"
     install -m 0755 packaging/install.sh packaging/uninstall.sh "$stage/$name/"
     cp -R packaging/systemd "$stage/$name/"
-    chmod -R u=rwX,go=rX "$stage/$name/systemd"
+    install -d -m 0755 "$stage/$name/licenses"
+    # The licenses of programs in the container runtime are next to them.
+    python3 -I scripts/licenses.py "$target" >"$stage/$name/licenses/crates.txt"
+    install -m 0644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
+        "$stage/$name/licenses/rust-library.html"
+    chmod -R u=rwX,go=rX "$stage/$name/systemd" "$stage/$name/licenses"
     tar --create --directory "$stage" --sort=name --owner=0 --group=0 --numeric-owner \
         --mtime="@$SOURCE_DATE_EPOCH" "$name" | gzip --no-name --best >"$dist/$name.tar.gz"
 done
@@ -106,8 +112,10 @@ done
 # The licenses of bundled programs require that their source is available with the binaries.
 cp "$KONEX_PAYLOAD_DIR/sources.tar" "$dist/knx-$version-sources.tar"
 
+scripts/build-image.sh "$@"
+
 cd "$dist"
-sha256sum knx-*.tar.gz knx-*-sources.tar >SHA256SUMS
+sha256sum knx-*.tar.gz knx-*.tar >SHA256SUMS
 
 if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
     minisign -S -H -s "$MINISIGN_SECRET_KEY" -m SHA256SUMS -t "konex $version"

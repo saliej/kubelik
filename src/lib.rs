@@ -13,6 +13,7 @@ mod cel;
 pub mod cli;
 mod client;
 pub mod config;
+mod container;
 pub mod controllers;
 pub mod datastore;
 mod debug;
