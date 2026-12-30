@@ -517,6 +517,8 @@ impl Store {
             [revision],
         )?;
         transaction.commit()?;
+        // This happens regularly. After an attempt that failed, the next change makes another one.
+        self.inner.log_limit.store(MAX_LOG, Ordering::Relaxed);
         Ok(())
     }
 

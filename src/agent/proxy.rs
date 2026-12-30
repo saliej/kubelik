@@ -706,10 +706,13 @@ impl Proxy {
             IpAddr::V6(_) => None,
         };
         self.is_applied = false;
-        // The snapshot can be newer, but never older.
-        let revision = self.registry.store().revision();
         let (registry, name) = (self.registry.clone(), self.node_name.clone());
-        let snapshot = blocking(move || Snapshot::load(&registry, &name)).await?;
+        let load = move || {
+            // The snapshot can be newer, but never older.
+            let revision = registry.store().revision();
+            Ok((revision, Snapshot::load(&registry, &name)?))
+        };
+        let (revision, snapshot) = blocking(load).await?;
         self.has_policies = !snapshot.connections.policies.is_empty();
         let mut problems = self.find_conflicts(&snapshot);
         // Rules come first, because the port of the API must not depend on ports of the host.

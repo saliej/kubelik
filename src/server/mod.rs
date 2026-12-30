@@ -828,21 +828,23 @@ async fn clean_regularly(registry: Arc<Registry>) {
     let mut previous = None;
     loop {
         ticks.tick().await;
-        let compact_to = previous.replace(registry.store().revision());
         let registry = registry.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let current = registry.store().revision();
             if let Err(error) = registry.expire_events(OffsetDateTime::now_utc()) {
                 error!("cannot remove old events: {}", error.message);
             }
-            if let Some(revision) = compact_to {
+            if let Some(revision) = previous {
                 match registry.store().compact(revision) {
                     Ok(()) => debug!(revision, "compacted the watch history"),
                     Err(error) => error!("cannot compact the watch history: {error}"),
                 }
             }
+            current
         });
-        if let Err(error) = result.await {
-            error!("cleaning failed: {error}");
+        match result.await {
+            Ok(current) => previous = Some(current),
+            Err(error) => error!("cleaning failed: {error}"),
         }
     }
 }

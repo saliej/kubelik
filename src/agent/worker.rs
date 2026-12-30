@@ -696,7 +696,8 @@ impl Worker {
             if self.address(pod, observed).await? != text(pod, &["status", "podIP"]) {
                 self.report(pod).await?;
             }
-            let revision = self.node.registry.store().revision();
+            let registry = self.node.registry.clone();
+            let revision = blocking(move || Ok(registry.store().revision())).await?;
             let mut protected = self.node.protected.clone();
             let rules = protected.wait_for(|protected| *protected >= revision);
             if !matches!(timeout(RULES_TIMEOUT, rules).await, Ok(Ok(_))) {
