@@ -1760,6 +1760,10 @@ benchmark_tests() {
     check "installation as root" /tmp/knx/install.sh
     wait_until_ready 0
     check "the status is ok" status_is_ok env KNX_MODE=rootful
+    # The first start unpacks the runtime, whose pages then count as memory of the program.
+    systemctl restart konex.service
+    wait_until_ready 0
+    check "the status is ok after a restart" status_is_ok env KNX_MODE=rootful
     sleep 10
     echo "baseline: memory: $(memory)"
     python3 -B "$seed/benchmark.py" "$data_dir" 127.0.0.1:6443 || failures=$((failures + 1))

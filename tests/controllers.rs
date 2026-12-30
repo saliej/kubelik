@@ -1698,6 +1698,64 @@ fn daemon_sets_run_on_every_suitable_node() {
 }
 
 #[test]
+fn taints_can_end_pods() {
+    let mut cluster = Cluster::new();
+    let pod = |name: &str, tolerations: Value| {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "terminationGracePeriodSeconds": 0,
+                "containers": [{"name": "main", "image": "nginx:1"}],
+                "tolerations": tolerations,
+            },
+        })
+    };
+    let all = json!({"operator": "Exists"});
+    let some = |seconds: i64| json!({"key": "a", "value": "x", "effect": "NoExecute", "tolerationSeconds": seconds});
+    cluster.create(&PODS, pod("stays", json!([all])));
+    cluster.create(&PODS, pod("ends", json!([])));
+    cluster.create(&PODS, pod("ends-later", json!([some(60)])));
+    cluster.create(&PODS, pod("ends-last", json!([some(300), all])));
+    cluster.run(|_| {});
+    let taint = |others: Value| {
+        let mut taints = vec![json!({"key": "a", "value": "x", "effect": "NoExecute"})];
+        taints.extend(others.as_array().expect("list").iter().cloned());
+        json!({"spec": {"taints": taints}})
+    };
+    let names = |cluster: &Cluster| {
+        let pods = cluster.list(&PODS);
+        let mut names: Vec<_> = pods.iter().map(|pod| name(pod).to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&cluster).len(), 4);
+    cluster.patch(&NODES, "node-1", Part::Main, taint(json!([])));
+    cluster.run(|_| {});
+    assert_eq!(names(&cluster), ["ends-last", "ends-later", "stays"]);
+
+    // The time does not start again when other taints change.
+    let added =
+        |cluster: &Cluster| cluster.get(&NODES, "node-1")["spec"]["taints"][0]["timeAdded"].clone();
+    let before = added(&cluster);
+    assert!(before.is_string());
+    let other = json!([{"key": "b", "effect": "NoSchedule"}]);
+    cluster.patch(&NODES, "node-1", Part::Main, taint(other));
+    assert_eq!(added(&cluster), before);
+    let wake = reconcile(&cluster.registry, &cluster.settings, cluster.now).expect("reconcile");
+    let wait = wake.expect("a time") - cluster.now;
+    assert!(
+        (Duration::seconds(50)..Duration::seconds(65)).contains(&wait),
+        "{wait}"
+    );
+    cluster.now += Duration::seconds(65);
+    cluster.run(|_| {});
+    assert_eq!(names(&cluster), ["ends-last", "stays"]);
+    cluster.now += Duration::seconds(300);
+    cluster.run(|_| {});
+    assert_eq!(names(&cluster), ["stays"]);
+}
+
+#[test]
 fn daemon_sets_update_within_the_limits() {
     let update = |strategy: Value, minimum: usize, maximum: usize| {
         let cluster = Cluster::new();

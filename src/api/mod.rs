@@ -2045,6 +2045,9 @@ fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value 
         // They have their own subresource.
         changed["spec"] = old["spec"].clone();
     }
+    if resource.is(&NODES) {
+        node::keep_times(&mut changed, old);
+    }
     remove_metadata(&mut changed, "selfLink");
     rules.set_defaults(&mut changed);
     if rules.is_new_generation(&changed, old) {

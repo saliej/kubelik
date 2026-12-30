@@ -794,7 +794,7 @@ async fn serve_connection(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(CLIENT_TIMEOUT);
+        .header_read_timeout(connections::IDLE_TIMEOUT);
     builder
         .http2()
         .timer(TokioTimer::new())

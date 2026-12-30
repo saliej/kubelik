@@ -19,6 +19,9 @@ A single machine is full sooner than a cluster. Important Pods must be able to r
 - **Reservation.** Each pass of the scheduler treats a Pod that waits for others to stop as if it
   already ran on its node. Pods with a lower priority therefore do not take the room, and nothing has
   to be remembered between passes.
+- **Taints.** A taint with the effect `NoExecute` deletes Pods that do not tolerate it, and others after their
+  `tolerationSeconds`. The server sets `timeAdded` when it stores a new one, so that a controller without a memory
+  knows when this time began. Upstream only does this for its own taints.
 - **Preferences.** Among suitable nodes, the order is: fewest taints with `PreferNoSchedule`, highest
   weight of preferred node affinity, fewest Pods.
 
@@ -27,5 +30,6 @@ A single machine is full sooner than a cluster. Important Pods must be able to r
 - Preferences are compared one after the other, not added up to a score.
 - If several PriorityClasses are the global default, the lowest one counts. Upstream refuses the
   second one.
-- PodDisruptionBudgets do not exist, and are therefore not considered.
-- Pod affinity and topology spread constraints are still ignored.
+- Preemption does not consider PodDisruptionBudgets.
+- Pod affinity, pod anti-affinity, and topology spread constraints are ignored. Replicas that refuse to share a node
+  run on the only one, instead of waiting forever.

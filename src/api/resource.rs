@@ -112,6 +112,7 @@ pub static NODES: Resource = Resource {
     short_names: &["no"],
     namespaced: false,
     decode: decode::<Node>,
+    set_defaults: node::set_defaults,
     validate: node::validate,
     selectable_fields: &["spec.unschedulable"],
     ..BASE

@@ -26,6 +26,7 @@ mod revisions;
 mod scheduler;
 mod service_account;
 mod stateful_set;
+mod taints;
 mod timer;
 mod volumes;
 
@@ -44,7 +45,7 @@ pub use autoscaler::Autoscaling;
 pub use custom_metrics::Source as MetricSource;
 pub(crate) use recorder::{EventKind, record, record_once};
 pub(crate) use revisions::short_hash;
-pub(crate) use scheduler::{host_ports, is_everywhere, is_tolerated};
+pub(crate) use scheduler::{host_ports, is_everywhere, is_tolerated, tolerates};
 pub(crate) use volumes::{
     NODE_ANNOTATION, PROVISIONED_ANNOTATION, PROVISIONER_ANNOTATION, claims_of, is_owned_by,
 };
@@ -159,7 +160,7 @@ impl Pass<'_> {
 type Controller = fn(&mut Pass, &Settings) -> Result<(), ApiError>;
 
 /// All controllers, in the order in which they run.
-const CONTROLLERS: [(&str, Controller); 18] = [
+const CONTROLLERS: [(&str, Controller); 19] = [
     ("garbage", |pass, _| garbage::collect(pass)),
     // Before Pods can start, because they need the certificate authority.
     ("service accounts", |pass, settings| {
@@ -190,6 +191,7 @@ const CONTROLLERS: [(&str, Controller); 18] = [
     ("replica sets", |pass, _| replica_set::reconcile(pass)),
     ("stateful sets", |pass, _| stateful_set::reconcile(pass)),
     ("daemon sets", |pass, _| daemon_set::reconcile(pass)),
+    ("taints", |pass, _| taints::reconcile(pass)),
     ("volumes", |pass, _| volumes::reconcile(pass)),
     ("scheduling", |pass, _| scheduler::schedule(pass)),
     ("endpoints", |pass, _| endpoints::reconcile(pass)),

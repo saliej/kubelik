@@ -16,7 +16,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::sleep;
 
 /// How long a connection without requests stays open, as in upstream.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// The number of connections if the system allows enough files.
 const MAX_CONNECTIONS: usize = 1000;
 

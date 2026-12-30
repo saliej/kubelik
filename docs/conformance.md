@@ -17,7 +17,8 @@ failures are listed below.
 | Network (`sig-network`) | 2026-12-30 | 46 of 47 |
 | NetworkPolicy (`sig-network`, not part of conformance) | 2026-12-30 | 51 of 51 |
 
-Tests that must run alone (`Serial`, `Disruptive`) are not included.
+The table does not include tests that must run alone or need long (`Serial`, `Disruptive`, `Slow`). Of these, 33 of 35
+passed on 2026-12-30, see below.
 
 ## Known gaps
 
@@ -35,8 +36,15 @@ All other failures come from features that do not exist:
 - Pods: changing resources in place, images as volumes, and user namespaces. Pods with
   `hostUsers: false` do not start, because they would have more rights than expected.
 - Storage: CSI drivers, block volumes, and snapshots. The tests for them are not part of conformance.
+- Scheduling: affinity between Pods and topology spread constraints have no effect. Replicas that must not share a
+  node still run on the only one.
 - StatefulSets: the update strategy `Recreate`, which is not enabled by default in upstream either.
-- The test of the architecture needs two nodes, which Konex does not support.
+- The test of the architecture, and one for the rollback of a DaemonSet, need two nodes, which Konex does not
+  support.
+
+"should support continue listing from the last key if the original version has been compacted away" passes if other
+objects change meanwhile. If nothing changes in the cluster, the state of the first part stays the present one,
+so that it never becomes too old, but the test expects this.
 
 ## Running the tests
 

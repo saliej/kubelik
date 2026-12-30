@@ -475,17 +475,19 @@ fn obstacle(pod: &Value, node: &Node) -> Option<String> {
 pub(crate) fn is_tolerated(pod: &Value, taint: &Value) -> bool {
     items(at(pod, &["spec", "tolerations"]))
         .iter()
-        .any(|toleration| {
-            let get = |key: &str| text(toleration, &[key]);
-            let same = |key: &str| get(key) == text(taint, &[key]);
-            let effect_matches = get("effect").is_empty() || same("effect");
-            effect_matches
-                && match get("operator") {
-                    "Exists" => get("key").is_empty() || same("key"),
-                    "" | "Equal" => same("key") && same("value"),
-                    _ => false,
-                }
-        })
+        .any(|toleration| tolerates(toleration, taint))
+}
+
+pub(crate) fn tolerates(toleration: &Value, taint: &Value) -> bool {
+    let get = |key: &str| text(toleration, &[key]);
+    let same = |key: &str| get(key) == text(taint, &[key]);
+    let effect_matches = get("effect").is_empty() || same("effect");
+    effect_matches
+        && match get("operator") {
+            "Exists" => get("key").is_empty() || same("key"),
+            "" | "Equal" => same("key") && same("value"),
+            _ => false,
+        }
 }
 
 /// Check the node selector and the required node affinity.
