@@ -16,6 +16,7 @@ pub(super) mod v1 {
 }
 
 use super::access::Streams;
+use crate::tree::Size;
 use crate::usage::{ContainerCounter, Counter};
 use v1::image_service_client::ImageServiceClient;
 use v1::runtime_service_client::RuntimeServiceClient;
@@ -63,6 +64,15 @@ fn image_spec(image: &str) -> Option<v1::ImageSpec> {
         image: image.to_owned(),
         ..Default::default()
     })
+}
+
+/// The changed files of all containers with the same name.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Layers {
+    attempt: u32,
+    pub(super) latest: Size,
+    /// Those of containers that ended before.
+    pub(super) earlier: Size,
 }
 
 impl Client {
@@ -175,19 +185,30 @@ impl Client {
         Ok(counters.collect())
     }
 
-    /// How much the containers changed in the files of their images, in bytes, by the UID of the Pod
-    /// and the name of the container.
-    pub(super) async fn changed_files(&self) -> Result<HashMap<(String, String), u64>, Status> {
+    /// How much the containers changed in the files of their images, by the UID of the Pod and the
+    /// name of the container.
+    pub(super) async fn changed_files(&self) -> Result<HashMap<(String, String), Layers>, Status> {
         let request = with_timeout(v1::ListContainerStatsRequest::default());
         let response = self.runtime.clone().list_container_stats(request).await?;
-        let mut sizes: HashMap<_, u64> = HashMap::new();
+        let mut sizes: HashMap<_, Layers> = HashMap::new();
         for stats in response.into_inner().stats {
-            let mut labels = stats.attributes.unwrap_or_default().labels;
-            let layer = stats.writable_layer.and_then(|layer| layer.used_bytes);
-            if let Some(uid) = labels.remove(POD_UID)
-                && let Some(name) = labels.remove(CONTAINER_NAME)
+            let mut attributes = stats.attributes.unwrap_or_default();
+            let layer = stats.writable_layer.unwrap_or_default();
+            let size = Size {
+                bytes: layer.used_bytes.map_or(0, |size| size.value),
+                files: layer.inodes_used.map_or(0, |files| files.value),
+            };
+            if let Some(uid) = attributes.labels.remove(POD_UID)
+                && let Some(name) = attributes.labels.remove(CONTAINER_NAME)
             {
-                *sizes.entry((uid, name)).or_default() += layer.map_or(0, |size| size.value);
+                let attempt = attributes.metadata.map_or(0, |metadata| metadata.attempt);
+                let layers = sizes.entry((uid, name)).or_default();
+                if attempt >= layers.attempt {
+                    layers.earlier = layers.earlier + layers.latest;
+                    (layers.attempt, layers.latest) = (attempt, size);
+                } else {
+                    layers.earlier = layers.earlier + size;
+                }
             }
         }
         Ok(sizes)

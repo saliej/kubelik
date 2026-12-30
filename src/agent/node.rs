@@ -63,6 +63,13 @@ pub(super) fn register(registry: &Registry, name: &str) -> Result<(), ApiError> 
     set_ready(registry, name, Err(STARTING))
 }
 
+pub(super) fn exists(registry: &Registry, name: &str) -> Result<bool, ApiError> {
+    match registry.get(&scope(), name) {
+        Err(error) if error.code == 404 => Ok(false),
+        result => result.map(|_| true),
+    }
+}
+
 /// Why the node is not ready at first.
 pub(crate) const STARTING: &str = "the container runtime is starting";
 

@@ -184,18 +184,40 @@ fn change(file: &OwnedFd, group: u32, permissions: u32) -> io::Result<()> {
     Ok(chmod(format!("/proc/self/fd/{}", file.as_raw_fd()), mode)?)
 }
 
-/// How many bytes a directory and its contents take on the disk. Other file systems inside do not
-/// count.
-pub(crate) fn disk_usage(directory: &Path) -> io::Result<u64> {
+/// What files take on the disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub(crate) bytes: u64,
+    /// The number of files and directories.
+    pub(crate) files: u64,
+}
+
+impl std::ops::Add for Size {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            files: self.files + other.files,
+        }
+    }
+}
+
+/// How much a directory and its contents take on the disk. Other file systems inside do not count.
+pub(crate) fn disk_usage(directory: &Path) -> io::Result<Size> {
     let root = openat(CWD, directory, DIRECTORY, Mode::empty())?;
     let status = fstat(&root)?;
     let mut usage = Usage {
         device: status.st_dev,
         seen: HashSet::new(),
         blocks: status.st_blocks.cast_unsigned(),
+        files: 1,
     };
     walk(root, &mut usage)?;
-    Ok(usage.blocks * 512)
+    Ok(Size {
+        bytes: usage.blocks * 512,
+        files: usage.files,
+    })
 }
 
 struct Usage {
@@ -203,13 +225,21 @@ struct Usage {
     /// Files with several names, which count once.
     seen: HashSet<u64>,
     blocks: u64,
+    files: u64,
+}
+
+impl Usage {
+    fn add(&mut self, status: &Stat) {
+        self.blocks += status.st_blocks.cast_unsigned();
+        self.files += 1;
+    }
 }
 
 impl Visitor for Usage {
     fn file(&mut self, _parent: BorrowedFd, _name: &CStr, status: &Stat) -> io::Result<()> {
         let is_new = status.st_nlink <= 1 || self.seen.insert(status.st_ino);
         if status.st_dev == self.device && is_new {
-            self.blocks += status.st_blocks.cast_unsigned();
+            self.add(status);
         }
         Ok(())
     }
@@ -217,7 +247,7 @@ impl Visitor for Usage {
     fn enters(&mut self, status: &Stat) -> bool {
         let is_inside = status.st_dev == self.device;
         if is_inside {
-            self.blocks += status.st_blocks.cast_unsigned();
+            self.add(status);
         }
         is_inside
     }
@@ -297,10 +327,13 @@ mod tests {
         let empty = disk_usage(directory.path()).expect("measure");
         fs::write(directory.path().join("a"), vec![1; 100_000]).expect("write");
         let one = disk_usage(directory.path()).expect("measure");
-        assert!(one >= empty + 100_000, "{empty} {one}");
+        assert!(one.bytes >= empty.bytes + 100_000, "{empty:?} {one:?}");
+        assert_eq!((empty.files, one.files), (1, 2));
         fs::hard_link(directory.path().join("a"), directory.path().join("b")).expect("link");
         symlink("/usr", directory.path().join("c")).expect("link");
-        assert!(disk_usage(directory.path()).expect("measure") < one + 50_000);
+        let all = disk_usage(directory.path()).expect("measure");
+        assert!(all.bytes < one.bytes + 50_000);
+        assert_eq!(all.files, 3);
     }
 
     /// More levels than a process can have open files, and longer than any path.

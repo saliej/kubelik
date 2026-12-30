@@ -14,10 +14,18 @@ than that because of other files.
 
 - **Limits are the smaller one of a share and a size,** see [operations](../operations.md#full-disks-and-memory).
   They leave enough space for the datastore and its snapshots on all disks.
-- **Unused images go first,** in the order of their last use. Images that came from an archive stay, because a
-  machine without internet access cannot get them again. Images have no maximum age.
+- **What nobody needs goes first:** `emptyDir` volumes of finished Pods in any case, and their containers when
+  the disk is almost full. Their logs stay.
+- **Unused images are next,** in the order of their last use. Images that came from an archive stay, because a
+  machine without internet access cannot get them again. Images have no maximum age. New ones stay for two
+  minutes, because their Pod can be on its way.
 - **Then one Pod ends at a time,** in the order of upstream. Pods that use little continue, because their end
-  would not help. This is the case when other programs fill the disk.
+  would not help. This is the case when other programs fill the disk. Between two steps, there are 30 seconds,
+  or 10 if the disk is nearly full, because some file systems free space late. A large Pod that the user
+  deletes counts as such a step.
+- **Inodes count as well.** If fewer than 5 percent are left, the Pod with the most files ends.
+- **The node refuses Pods** that are already assigned to it while it has too little of something, like upstream.
+  This includes those of DaemonSets.
 - **The end of a Pod works on a full disk.** Its files are removed even if the datastore cannot store the
   reason yet.
 - **`MemAvailable` counts for the memory,** and not the memory of the control groups, because other programs

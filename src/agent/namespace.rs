@@ -112,7 +112,7 @@ pub enum Internal {
         #[arg(long)]
         only_mismatch: bool,
     },
-    /// Print how many bytes a directory takes in the namespaces of a process
+    /// Print how many bytes and files a directory takes in the namespaces of a process
     DiskUsage { process: i32, directory: PathBuf },
     /// Mount a volume in memory in the namespaces of a process
     Memory {
@@ -211,8 +211,9 @@ pub fn run(step: Internal) -> io::Result<()> {
         }
         Internal::DiskUsage { process, directory } => {
             enter(process)?;
-            let bytes = tree::disk_usage(&directory)?;
-            io::stdout().write_all(bytes.to_string().as_bytes())
+            let size = tree::disk_usage(&directory)?;
+            let output = format!("{} {}", size.bytes, size.files);
+            io::stdout().write_all(output.as_bytes())
         }
         Internal::Memory {
             process,
@@ -493,11 +494,16 @@ impl Namespace {
     }
 
     /// Like [`tree::disk_usage`], but also for files that only containers can read.
-    pub(super) fn disk_usage(&self, directory: &Path) -> io::Result<u64> {
+    pub(super) fn disk_usage(&self, directory: &Path) -> io::Result<tree::Size> {
         let output = self.query(|command, process| {
             command.args(["disk-usage", process]).arg(directory);
         })?;
-        output.trim().parse().map_err(io::Error::other)
+        let parse = |text: &str| text.trim().parse().map_err(io::Error::other);
+        let (bytes, files) = output.split_once(' ').ok_or(io::ErrorKind::InvalidData)?;
+        Ok(tree::Size {
+            bytes: parse(bytes)?,
+            files: parse(files)?,
+        })
     }
 
     /// Forward ports of the host to the same ports in the namespace.

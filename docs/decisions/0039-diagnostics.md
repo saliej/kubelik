@@ -14,10 +14,12 @@ restrictions of the kernel. Users should not need to know where to look.
   the server for its status if it runs, and otherwise checks whether its ports are free.
 - **`knx debug` writes one archive** for others. Objects that usually contain secrets are left out entirely, and
   fields that often do are replaced. The list of objects is fixed, so that new types are not
-  included by accident.
+  included by accident. Annotations are hidden unless Konex or Kubernetes writes them, because many tools put
+  copies of objects there.
 - **`knx reset --verify` looks for leftovers** in the same places that the server uses: files, processes, mounts,
   addresses, network namespaces, firewall rules, control groups, and units. `uninstall.sh` runs it at the end,
-  and `uninstall.sh --verify` repeats it at any time.
+  and `uninstall.sh --verify` repeats it at any time. Things that other distributions can have as well, such as
+  addresses of Pods, do not count.
 
 ## Consequences
 

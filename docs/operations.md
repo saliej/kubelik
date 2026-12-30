@@ -20,9 +20,11 @@ To ask somebody else for help, collect everything that explains a problem in one
 knx debug
 ```
 
-The archive has logs, API objects, the configuration, and facts about the machine. Secrets, ConfigMaps, keys,
-variables of containers, and values of charts are left out. It still contains names, addresses, commands, and
-the output of programs, so look at it before you share it.
+The archive has logs, API objects, the configuration, and facts about the machine. Secrets, ConfigMaps, and
+keys are left out. In other objects, `[hidden]` replaces variables of containers, headers of HTTP requests,
+values of charts, attributes of volumes, users and queries in URLs, and most annotations. The archive still
+contains names, addresses, commands of containers, and the output of the server and the add-ons, so look at
+it before you share it.
 
 ## Snapshots
 
@@ -60,7 +62,8 @@ knx restore konex.tar
 systemctl --user start konex
 ```
 
-The previous state stays in the data directory, and `knx restore` prints where. A file from `snapshots` works
+This needs free space for two copies of the database. The previous state stays in the data directory, and
+`knx restore` prints where. A file from `snapshots` works
 as well, and leaves certificates and keys as they are.
 
 On another machine, the node keeps its earlier name, because Pods and volumes belong to it. Copy the files of
@@ -89,11 +92,15 @@ Every ten seconds, Konex checks the disk with the data directory and the memory 
 
 | Free space on the disk is below | What happens |
 | --- | --- |
-| 10 percent, but at most 10 GiB | Images that no container uses are removed, until 15 percent or 15 GiB are free. |
+| 10 percent, but at most 10 GiB | Containers of finished Pods are removed, but not their logs, and images that no container uses, until 15 percent or 15 GiB are free. |
 | 5 percent, but at most 2 GiB | Also, no new Pods start, and Pods that use much space have to end. |
+
+If less than 5 percent of the inodes are free, the same happens, and the Pod with the most files ends first.
 
 If less than 100 MiB of memory are available for 20 seconds, no new Pods start either, and Pods that use much
 memory have to end.
+
+`emptyDir` volumes of finished Pods are always removed.
 
 One Pod ends at a time: first those that use more than they request, then those with a lower priority, and then
 the largest one. Pods that use less than 64 MiB, and those with a system priority, continue. An ended

@@ -8,15 +8,13 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
-use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, EntryType, Header};
 use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::api::document::format_time;
-use crate::datastore::{self, Revision, StoreError};
+use crate::datastore::{self, Revision, Snapshots, StoreError};
 use crate::files;
 use crate::pki::{self, PkiError};
 use crate::{KUBERNETES_VERSION, VERSION};
@@ -74,6 +72,8 @@ pub struct Restored {
     pub description: Option<Description>,
     /// Where the previous state is now.
     pub previous: Vec<PathBuf>,
+    /// Why there is no snapshot of the new state yet.
+    pub unsaved: Option<StoreError>,
 }
 
 /// Write a backup of the data directory to `destination`, which can be a directory, or to the
@@ -102,8 +102,8 @@ pub fn create(
     create_directory(&directory)?;
     let copy = directory.join("backup");
     let _lock = datastore::lock(&copy)?;
-    for name in ["backup", "backup.partial", "backup.partial-journal"] {
-        datastore::remove_if_exists(&directory.join(name))?;
+    for name in ["backup", "backup.partial"] {
+        datastore::remove_database(&directory.join(name))?;
     }
     let revision = datastore::copy(&database, &copy)?;
     let description = Description {
@@ -203,59 +203,44 @@ pub fn restore(
         StoreError::InUse(_) => BackupError::Running(data_dir.to_path_buf()),
         error => error.into(),
     })?;
-    if start == SQLITE {
-        let previous = datastore::replace(source, &database)?;
-        return Ok(Restored {
-            description: None,
-            previous: previous.into_iter().collect(),
-        });
-    }
-
-    let staging = data_dir.join("restore.partial");
-    files::remove_tree(&staging).map_err(io_error(&staging))?;
-    create_directory(&staging)?;
-    let result = restore_archive(data_dir, source, &staging, now);
-    let cleaned = files::remove_tree(&staging).map_err(io_error(&staging));
-    let restored = result?;
-    cleaned?;
-    Ok(restored)
+    let snapshots = Snapshots::new(data_dir.join("snapshots"));
+    let highest = snapshots.highest()?;
+    let (description, previous) = if start == SQLITE {
+        let previous = datastore::replace(source, &database, None, highest)?;
+        (None, previous)
+    } else {
+        let staging = data_dir.join("restore.partial");
+        files::remove_tree(&staging).map_err(io_error(&staging))?;
+        create_directory(&staging)?;
+        let result = restore_archive(source, &staging, &database, highest, now);
+        let cleaned = files::remove_tree(&staging).map_err(io_error(&staging));
+        let (description, previous) = result?;
+        cleaned?;
+        (Some(description), previous)
+    };
+    // Otherwise, damage in the next hour would bring back the state before the restore.
+    let unsaved = snapshots.save(&database, now).err();
+    Ok(Restored {
+        description,
+        previous,
+        unsaved,
+    })
 }
 
 fn restore_archive(
-    data_dir: &Path,
     source: &Path,
     staging: &Path,
+    database: &Path,
+    highest: Revision,
     now: OffsetDateTime,
-) -> Result<Restored, BackupError> {
+) -> Result<(Description, Vec<PathBuf>), BackupError> {
     // Everything is checked before something changes.
     let description = unpack(source, staging)?;
-    let new_database = staging.join(DATABASE);
-    datastore::verify_file(&new_database)?;
     let new_pki = staging.join(PKI);
     pki::check(&new_pki, now)?;
-
-    let mut previous = Vec::new();
-    let pki = data_dir.join(PKI);
-    // The directory must not be missing at any time, because a server would then create a new
-    // certificate authority.
-    match renameat_with(CWD, &new_pki, CWD, &pki, RenameFlags::EXCHANGE) {
-        Ok(()) => {
-            previous.push(datastore::set_aside(&new_pki, &pki)?);
-        }
-        Err(Errno::NOENT) => files::rename(&new_pki, &pki).map_err(io_error(&pki))?,
-        // Not every file system can exchange names.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-            previous.push(datastore::set_aside(&pki, &pki)?);
-            files::rename(&new_pki, &pki).map_err(io_error(&pki))?;
-        }
-        Err(error) => return Err(io_error(&pki)(error.into())),
-    }
-    files::sync(data_dir).map_err(io_error(data_dir))?;
-    previous.extend(datastore::replace(&new_database, &data_dir.join(DATABASE))?);
-    Ok(Restored {
-        description: Some(description),
-        previous,
-    })
+    let new_database = staging.join(DATABASE);
+    let previous = datastore::replace(&new_database, database, Some(&new_pki), highest)?;
+    Ok((description, previous))
 }
 
 /// Unpack the parts of a backup, and nothing else.

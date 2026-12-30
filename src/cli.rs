@@ -331,6 +331,12 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             for path in restored.previous {
                 let _ = writeln!(text, "the previous state is in {}", path.display());
             }
+            if let Some(error) = restored.unsaved {
+                let _ = writeln!(
+                    text,
+                    "warning: there is no snapshot of this state yet: {error}"
+                );
+            }
             write_stdout(text.as_bytes())?;
         }
         Command::Cert {
@@ -357,7 +363,9 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             if verify {
                 let found = server::residue(&config)?;
                 if found.is_empty() {
-                    write_stdout(b"nothing of Konex is left\n")?;
+                    let path = config.data_dir.display();
+                    let text = format!("nothing of Konex is left, also not in {path}\n");
+                    write_stdout(text.as_bytes())?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 for item in found {

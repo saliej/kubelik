@@ -18,8 +18,9 @@ use crate::config::{EffectiveConfig, Mode};
 use crate::datastore::Snapshots;
 use crate::pki;
 
-/// The oldest kernel that is known to work.
+/// The oldest kernels that work. Older ones cannot mount an overlay without root.
 const MIN_KERNEL: (u32, u32) = (5, 10);
+const MIN_KERNEL_ROOTLESS: (u32, u32) = (5, 11);
 /// Each container needs a few. The default of the kernel is 128.
 const MIN_INOTIFY: u64 = 256;
 /// The number of events that are shown.
@@ -70,7 +71,10 @@ pub fn examine(config: &EffectiveConfig) -> Vec<Check> {
     let is_rootless = config.mode == Mode::Rootless;
     let mut checks = vec![
         check("user", check_user(is_rootless)),
-        check("kernel", check_kernel(&read("/proc/sys/kernel/osrelease"))),
+        check(
+            "kernel",
+            check_kernel(&read("/proc/sys/kernel/osrelease"), is_rootless),
+        ),
         check("control groups", check_cgroups(is_rootless)),
         check(
             "file watches",
@@ -93,17 +97,14 @@ pub fn examine(config: &EffectiveConfig) -> Vec<Check> {
     checks.push(check("snapshots", check_snapshots(&config.data_dir, now)));
 
     let status = client::status(config);
-    let is_running = status.is_ok();
-    checks.push(check(
-        "server",
-        match &status {
-            Ok(status) => describe_status(status),
-            Err(
-                error @ (client::ClientError::NoServer(_) | client::ClientError::NotRunning(_)),
-            ) => warning(error.to_string()),
-            Err(error) => failed(error.to_string()),
-        },
-    ));
+    let (is_running, is_stopped, finding) = match &status {
+        Ok(status) => (true, false, describe_status(status)),
+        Err(error @ (client::ClientError::NoServer(_) | client::ClientError::NotRunning(_))) => {
+            (false, true, warning(error.to_string()))
+        }
+        Err(error) => (false, false, failed(error.to_string())),
+    };
+    checks.push(check("server", finding));
     if is_running {
         let events = client::get(config, "/api/v1/events?fieldSelector=type%3DWarning");
         checks.push(check(
@@ -113,7 +114,7 @@ pub fn examine(config: &EffectiveConfig) -> Vec<Check> {
                 Err(error) => warning(error.to_string()),
             },
         ));
-    } else {
+    } else if is_stopped {
         checks.push(check("ports", check_ports(config)));
     }
     checks
@@ -160,13 +161,18 @@ fn check_user(is_rootless: bool) -> Finding {
     }
 }
 
-fn check_kernel(release: &str) -> Finding {
+fn check_kernel(release: &str, is_rootless: bool) -> Finding {
     let mut numbers = release.split(['.', '-']).map(str::parse::<u32>);
     let (Some(Ok(major)), Some(Ok(minor))) = (numbers.next(), numbers.next()) else {
         return warning(format!("cannot understand the version {release:?}"));
     };
-    if (major, minor) < MIN_KERNEL {
-        let (major, minor) = MIN_KERNEL;
+    let oldest = if is_rootless {
+        MIN_KERNEL_ROOTLESS
+    } else {
+        MIN_KERNEL
+    };
+    if (major, minor) < oldest {
+        let (major, minor) = oldest;
         return failed(format!("Linux {release} is older than {major}.{minor}"));
     }
     if !read("/proc/filesystems").contains("overlay") && !Path::new("/sys/module/overlay").exists()
@@ -179,36 +185,48 @@ fn check_kernel(release: &str) -> Finding {
 }
 
 fn check_cgroups(is_rootless: bool) -> Finding {
-    let mut path = "/sys/fs/cgroup/cgroup.controllers".to_owned();
-    if !Path::new(&path).exists() {
+    let root = "/sys/fs/cgroup/cgroup.controllers";
+    if !Path::new(root).exists() {
         return failed(
             "version 2 is required; start the machine with systemd.unified_cgroup_hierarchy=1",
         );
     }
-    if is_rootless {
-        let user = fs::metadata("/proc/self").map_or(0, |process| process.uid());
-        path = format!(
-            "/sys/fs/cgroup/user.slice/user-{user}.slice/user@{user}.service/cgroup.controllers"
-        );
-    }
-    let controllers = read(&path);
-    let missing: Vec<_> = ["cpu", "memory", "pids"]
-        .into_iter()
-        .filter(|name| !controllers.split(' ').any(|present| present == *name))
-        .collect();
-    if missing.is_empty() {
-        Ok(format!("version 2 with {controllers}"))
-    } else {
-        warning(format!(
-            "limits for {} do not work, because the controllers are missing{}",
+    let all = read(root);
+    let missing = missing_controllers(&all);
+    if !missing.is_empty() {
+        let enable: Vec<_> = missing
+            .iter()
+            .map(|name| format!("cgroup_enable={name}"))
+            .collect();
+        return warning(format!(
+            "limits for {} do not work, because the kernel has turned the controllers off; add {} \
+             to its command line",
             missing.join(" and "),
-            if is_rootless {
-                "; an administrator can add Delegate=cpu cpuset io memory pids to user@.service"
-            } else {
-                ""
-            }
-        ))
+            enable.join(" ")
+        ));
     }
+    if !is_rootless {
+        return Ok(format!("version 2 with {all}"));
+    }
+    let user = fs::metadata("/proc/self").map_or(0, |process| process.uid());
+    let delegated = read(&format!(
+        "/sys/fs/cgroup/user.slice/user-{user}.slice/user@{user}.service/cgroup.controllers"
+    ));
+    let missing = missing_controllers(&delegated);
+    if missing.is_empty() {
+        return Ok(format!("version 2 with {delegated}"));
+    }
+    warning(format!(
+        "limits for {} do not work, because the user session has no such controllers; an \
+         administrator can add Delegate=cpu cpuset io memory pids to user@.service",
+        missing.join(" and ")
+    ))
+}
+
+fn missing_controllers(present: &str) -> Vec<&'static str> {
+    let is_missing = |name: &&str| !present.split(' ').any(|present| present == *name);
+    let needed = ["cpu", "memory", "pids"].into_iter();
+    needed.filter(is_missing).collect()
 }
 
 fn check_watches(limit: &str) -> Finding {
@@ -264,17 +282,18 @@ fn check_rootless() -> Finding {
             return failed(format!("user namespaces are turned off by {file}"));
         }
     }
+    if let Err(error) = agent::namespace::check_requirements() {
+        return failed(error.to_string());
+    }
     let restriction = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
-    if read(restriction) == "1" {
-        return warning(format!(
-            "AppArmor can block user namespaces; if Pods do not start, set \
-             kernel.apparmor_restrict_unprivileged_userns=0 ({restriction})"
-        ));
+    // Programs with a profile show its name here.
+    if read(restriction) == "1" && read("/proc/self/attr/current") == "unconfined" {
+        return warning(
+            "AppArmor blocks user namespaces for programs without a profile, so that Pods do not \
+             start; docs/installation.md contains a profile for knx",
+        );
     }
-    match agent::namespace::check_requirements() {
-        Ok(()) => Ok("user namespaces are available".to_owned()),
-        Err(error) => failed(error.to_string()),
-    }
+    Ok("user namespaces are available".to_owned())
 }
 
 fn check_lingering() -> Finding {
@@ -355,8 +374,11 @@ fn check_snapshots(data_dir: &Path, now: OffsetDateTime) -> Finding {
 
 fn check_ports(config: &EffectiveConfig) -> Finding {
     let mut ports = vec![config.api.port];
-    if config.mode == Mode::Rootful && config.addons.ingress {
-        ports.extend([80, 443]);
+    if config.addons.ingress {
+        ports.extend(match config.mode {
+            Mode::Rootful => [80, 443],
+            Mode::Rootless => [10080, 10443],
+        });
     }
     for port in &ports {
         let address = if *port == config.api.port {
@@ -364,12 +386,19 @@ fn check_ports(config: &EffectiveConfig) -> Finding {
         } else {
             SocketAddr::from(([0, 0, 0, 0], *port))
         };
-        if let Err(error) = TcpListener::bind(address)
-            && error.kind() == ErrorKind::AddrInUse
-        {
-            return failed(format!(
-                "another program uses {address}; ss -ltnp shows which one"
-            ));
+        if let Err(error) = TcpListener::bind(address) {
+            return failed(match error.kind() {
+                ErrorKind::AddrInUse => {
+                    format!("another program uses {address}; ss -ltnp shows which one")
+                }
+                ErrorKind::AddrNotAvailable => {
+                    format!("this machine does not have the address {}", address.ip())
+                }
+                ErrorKind::PermissionDenied => {
+                    format!("only root can use the port {port}; choose another one")
+                }
+                _ => format!("{address}: {error}"),
+            });
         }
     }
     let ports: Vec<_> = ports.iter().map(u16::to_string).collect();
@@ -450,17 +479,25 @@ mod tests {
 
     #[test]
     fn old_kernels_are_recognized() {
-        for (release, is_ok) in [
-            ("6.12.1-arch1", true),
-            ("5.10.0", true),
-            ("5.4.0-150-generic", false),
-            ("4.19", false),
+        for (release, rootless, is_ok) in [
+            ("6.12.1-arch1", true, true),
+            ("5.10.0", false, true),
+            ("5.10.0", true, false),
+            ("5.4.0-150-generic", false, false),
+            ("4.19", false, false),
         ] {
-            let failed = matches!(check_kernel(release), Err((Outcome::Failed, _)));
+            let failed = matches!(check_kernel(release, rootless), Err((Outcome::Failed, _)));
             assert_eq!(!failed, is_ok, "{release}");
         }
         assert!(check_watches("128").is_err());
         assert!(check_watches("1024").is_ok());
+    }
+
+    #[test]
+    fn missing_controllers_are_found() {
+        assert_eq!(missing_controllers("cpuset cpu io pids"), ["memory"]);
+        assert!(missing_controllers("cpu memory pids").is_empty());
+        assert_eq!(missing_controllers("").len(), 3);
     }
 
     #[test]

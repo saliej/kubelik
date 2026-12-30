@@ -1308,11 +1308,13 @@ bundle_is_safe() {
     local directory
     directory=$(mktemp -d)
     admin create secret generic password --from-literal a=hunter2 &&
+        admin create service clusterip password --clusterip None &&
+        admin annotate service password example.com/copy=hunter2 &&
         knx debug --mode rootful "$directory" && tar -xzf "$directory"/*.tar.gz -C "$directory" &&
         rm "$directory"/*.tar.gz && find "$directory" -type f -size +1k >/tmp/files &&
         grep objects/pods.json /tmp/files && grep logs/konex.log /tmp/files &&
         ! grep -rlE "hunter2|$(printf hunter2 | base64)|PRIVATE KEY" "$directory" &&
-        rm -r "$directory" && admin delete secret password
+        rm -r "$directory" && admin delete service/password secret/password
 }
 
 leftovers_are_found() {

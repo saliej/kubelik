@@ -28,6 +28,23 @@ when you log out unless you run `loginctl enable-linger`.
 
 Use one of them, not both: they use the same port by default.
 
+### Ubuntu
+
+Ubuntu 24.04 and later only let programs with an AppArmor profile create user namespaces, which Pods need
+without root. Create `/etc/apparmor.d/knx` with the path of your program:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile knx /home/*/.local/bin/knx flags=(unconfined) {
+  userns,
+}
+```
+
+Then run `sudo apparmor_parser --replace /etc/apparmor.d/knx`, and restart the service. This has not been
+tested on Ubuntu yet. `knx doctor` shows whether the profile is missing.
+
 ## Use
 
 ```sh

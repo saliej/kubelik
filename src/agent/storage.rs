@@ -458,7 +458,7 @@ impl Node {
             };
             *entry = (Instant::now() + entry.1, (entry.1 * 2).min(MEASURE_LAST));
             let used = match result {
-                Ok(used) => used,
+                Ok(used) => used.bytes,
                 Err(error) => {
                     warn!("cannot measure volume {}: {error}", name(volume));
                     continue;

@@ -1,7 +1,7 @@
 //! The containerd process.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::net::IpAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use flate2::read::GzDecoder;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
@@ -19,6 +20,7 @@ use tracing::{error, info, warn};
 
 use super::cri::Client;
 use super::namespace::Namespace;
+use super::pressure::full_name;
 use super::{Error, Settings, node, stopped};
 use crate::api::document::items;
 use crate::datastore::Revision;
@@ -291,7 +293,12 @@ disable = true
                     continue;
                 }
                 match image_names(&path) {
-                    Ok(found) => names.extend(found),
+                    Ok(found) if found.is_empty() => warn!(
+                        "{} names no images, so that unused ones can be removed when the disk is \
+                         almost full",
+                        path.display()
+                    ),
+                    Ok(found) => names.extend(found.iter().map(|name| full_name(name))),
                     Err(error) => warn!("cannot read {}: {error}", path.display()),
                 }
                 let output = self
@@ -316,11 +323,23 @@ disable = true
 
 /// Read the names of the images in an archive, which has the format of OCI or Docker.
 fn image_names(path: &Path) -> io::Result<Vec<String>> {
-    let mut archive = tar::Archive::new(fs::File::open(path)?);
+    let mut file = fs::File::open(path)?;
+    let mut start = [0; 2];
+    let is_compressed = file.read_exact(&mut start).is_ok() && start == [0x1f, 0x8b];
+    file.rewind()?;
+    if is_compressed {
+        read_names(tar::Archive::new(GzDecoder::new(file)).entries()?)
+    } else {
+        read_names(tar::Archive::new(file).entries_with_seek()?)
+    }
+}
+
+fn read_names<R: Read>(entries: tar::Entries<'_, R>) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in archive.entries_with_seek()? {
+    for entry in entries {
         let entry = entry?;
         let file = entry.path()?.into_owned();
+        let file = file.strip_prefix(".").unwrap_or(&file);
         if entry.size() > MAX_INDEX {
             continue;
         }

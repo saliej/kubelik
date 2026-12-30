@@ -100,16 +100,28 @@ impl Access {
             let message = "too many clients read logs, try again later";
             return Err(ApiError::new(429, "TooManyRequests", message));
         };
-        let found = self.find(pod, container, options.previous).await?;
-        let path = logs::file(
-            &self.pods.join(spec::uid(pod)),
-            container,
-            state::attempt(&found.status),
-        );
-        let has_ended = Arc::new(AtomicBool::new(!is_running(&found.status)));
+        let directory = self.pods.join(spec::uid(pod));
+        let (attempt, running) = match self.find(pod, container, options.previous).await {
+            Ok(Container { status, .. }) => {
+                let attempt = state::attempt(&status);
+                (attempt, is_running(&status).then_some(status.id))
+            }
+            // The container of a finished Pod can be gone to free space, but its output stays.
+            Err(error) => {
+                let attempt = last_attempt(pod, container, options.previous);
+                let attempt = attempt
+                    .filter(|attempt| logs::file(&directory, container, *attempt).exists())
+                    .ok_or(error)?;
+                (attempt, None)
+            }
+        };
+        let path = logs::file(&directory, container, attempt);
+        let has_ended = Arc::new(AtomicBool::new(running.is_none()));
         let (sender, receiver) = mpsc::channel(4);
-        if options.follow && !has_ended.load(Ordering::Relaxed) {
-            let (client, id, has_ended) = (self.client.clone(), found.status.id, has_ended.clone());
+        if options.follow
+            && let Some(id) = running
+        {
+            let (client, has_ended) = (self.client.clone(), has_ended.clone());
             // This task must not keep the channel open.
             let sender = sender.downgrade();
             tokio::spawn(async move {
@@ -246,6 +258,19 @@ impl Access {
     }
 }
 
+/// The attempt of a container that ended, according to the status of its Pod.
+fn last_attempt(pod: &Value, container: &str, previous: bool) -> Option<u32> {
+    if !["Succeeded", "Failed"].contains(&text(pod, &["status", "phase"])) {
+        return None;
+    }
+    let status = ["containerStatuses", "initContainerStatuses"]
+        .iter()
+        .flat_map(|list| items(at(pod, &["status", list])))
+        .find(|status| status["name"] == container)?;
+    let restarts: u32 = status["restartCount"].as_u64()?.try_into().ok()?;
+    restarts.checked_sub(previous.into())
+}
+
 fn is_running(status: &v1::ContainerStatus) -> bool {
     status.state() == ContainerState::ContainerRunning
 }
@@ -343,6 +368,19 @@ mod tests {
         pod["spec"]["containers"] = json!([{"name": "a"}, {"name": "b"}]);
         let error = choose(&pod, "").expect_err("ambiguous");
         assert!(error.message.ends_with("choose one of: [a b]"), "{error:?}");
+    }
+
+    #[test]
+    fn finished_pods_know_their_last_containers() {
+        let mut pod = json!({"status": {
+            "phase": "Running",
+            "containerStatuses": [{"name": "a", "restartCount": 2}, {"name": "b", "restartCount": 0}],
+        }});
+        assert_eq!(last_attempt(&pod, "a", false), None);
+        pod["status"]["phase"] = "Failed".into();
+        assert_eq!(last_attempt(&pod, "a", false), Some(2));
+        assert_eq!(last_attempt(&pod, "a", true), Some(1));
+        assert_eq!(last_attempt(&pod, "b", true), None);
     }
 
     #[test]

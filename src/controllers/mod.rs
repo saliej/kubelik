@@ -38,7 +38,7 @@ use tracing::{error, warn};
 pub use autoscaler::Autoscaling;
 pub(crate) use recorder::{EventKind, record, record_once};
 pub(crate) use revisions::short_hash;
-pub(crate) use scheduler::{host_ports, is_everywhere};
+pub(crate) use scheduler::{host_ports, is_everywhere, is_tolerated};
 pub(crate) use volumes::{
     NODE_ANNOTATION, PROVISIONED_ANNOTATION, PROVISIONER_ANNOTATION, claims_of, is_owned_by,
 };

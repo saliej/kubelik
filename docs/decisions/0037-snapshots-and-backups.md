@@ -14,14 +14,20 @@ an automatic return to them, and commands for backups. The primitives exist sinc
   the revision. The revision decides which one is the latest, because a clock can be wrong. A failure is
   shown in the status, and earlier snapshots stay.
 - **Recovery is automatic.** At the start, a datastore that is damaged, empty, or missing is replaced with the
-  latest snapshot that passes the integrity check. Without a snapshot, the server refuses to start.
+  latest snapshot that passes the check. Without a snapshot, the server refuses to start. A full disk is not
+  the fault of a snapshot, so that the server does not try older ones then.
+- **The check includes the documents,** because SQLite does not notice a changed byte inside of a text.
 - **Damage at run time ends the server.** SQLite reports it when it reads a damaged page. The service manager
   starts the server again, which then recovers.
+- **Revisions never go back.** After a restore, they continue far after those of the replaced datastore and of
+  all snapshots. This also keeps the order of the snapshots.
+- **Copies leave 64 MiB free,** and incomplete ones are removed at once, so that they cannot fill the disk.
 - **Nothing is deleted at once.** Replaced files stay as `.replaced-N`, for the last three times.
 - **A backup is a tar archive** with a snapshot, the directory `pki`, and a description with a version of
   the format. The authority is included, because all kubeconfigs and tokens depend on it.
-- **A restore checks everything first.** Then it exchanges the directory with the keys in one step, so that a
-  crash cannot leave the server without an authority, and replaces the datastore.
+- **A restore checks and copies everything first.** Then the keys and the datastore change together: from one
+  rename on, the next start completes an interrupted restore, and before it nothing has changed. Afterwards,
+  the restore makes a snapshot, because otherwise later damage would bring back the state before it.
 - **The name of the node is part of the state.** The server uses the name in the datastore, and the host name
   only for a new one. Otherwise, a restore on another machine, or a new host name, would
   separate all Pods and volumes from their node.

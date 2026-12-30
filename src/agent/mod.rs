@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -122,8 +123,14 @@ struct Node {
     kept_images: Vec<String>,
     /// Why Pods have to end, by their UID.
     evictions: Mutex<HashMap<String, Eviction>>,
-    /// Tells that there are new ones.
+    /// Tells that there are new ones, or that one of the values below changed.
     evicting: Notify,
+    /// Whether finished Pods should leave nothing but their logs.
+    needs_space: AtomicBool,
+    /// Whether the node has too little free space on the disk, or too little memory. Then it does
+    /// not start more Pods.
+    low_disk: AtomicBool,
+    low_memory: AtomicBool,
 }
 
 impl Node {
@@ -150,6 +157,9 @@ impl Node {
             kept_images,
             evictions: Mutex::default(),
             evicting: Notify::new(),
+            needs_space: AtomicBool::new(false),
+            low_disk: AtomicBool::new(false),
+            low_memory: AtomicBool::new(false),
         }
     }
 
@@ -316,6 +326,18 @@ async fn work(
     // Dropping the set ends the tasks.
     let mut tasks = JoinSet::new();
     tasks.spawn(node::keep_alive(registry, client.clone(), name.clone()));
+    {
+        // Somebody can delete the node, and then nothing would run any more.
+        let (node, name, version) = (node.clone(), name.clone(), version.clone());
+        tasks.spawn(async move {
+            loop {
+                sleep(RETRY).await;
+                if let Err(error) = return_node(&node, &name, &version).await {
+                    warn!("cannot register the node again: {error}");
+                }
+            }
+        });
+    }
     tasks.spawn(forward_events(client.clone(), events));
     {
         let (meter, telemetry) = (settings.meter.clone(), settings.telemetry.clone());
@@ -349,9 +371,21 @@ async fn work(
     }
 }
 
+/// Register the node again if it is missing.
+async fn return_node(node: &Arc<Node>, name: &str, version: &str) -> Result<(), Error> {
+    let (registry, own_name) = (node.registry.clone(), name.to_owned());
+    if blocking(move || node::exists(&registry, &own_name)).await? {
+        return Ok(());
+    }
+    describe(node, name, version).await
+}
+
 async fn describe(node: &Arc<Node>, name: &str, version: &str) -> Result<(), Error> {
     let (node, name, version) = (node.clone(), name.to_owned(), version.to_owned());
     blocking(move || {
+        if !node::exists(&node.registry, &name)? {
+            node::register(&node.registry, &name)?;
+        }
         node::describe(
             &node.registry,
             &name,

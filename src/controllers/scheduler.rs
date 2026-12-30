@@ -472,7 +472,7 @@ fn obstacle(pod: &Value, node: &Node) -> Option<String> {
     })
 }
 
-pub(super) fn is_tolerated(pod: &Value, taint: &Value) -> bool {
+pub(crate) fn is_tolerated(pod: &Value, taint: &Value) -> bool {
     items(at(pod, &["spec", "tolerations"]))
         .iter()
         .any(|toleration| {

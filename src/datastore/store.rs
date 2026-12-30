@@ -5,7 +5,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, ffi, params,
+};
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -216,9 +219,13 @@ impl Store {
     }
 
     fn observe<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
-        if let Err(StoreError::Sqlite(error)) = &result
-            && is_damage(error)
-        {
+        let is_damaged = match &result {
+            Err(StoreError::Sqlite(error)) => is_damage(error),
+            // Only documents that can be read are ever written.
+            Err(StoreError::Json(_)) => true,
+            _ => false,
+        };
+        if is_damaged {
             self.inner.damage.send_replace(true);
         }
         result
@@ -792,21 +799,54 @@ fn check(connection: &Connection, path: &Path) -> Result<(), StoreError> {
     let detail: String = connection
         .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
         .map_err(|error| corruption(error.into(), path))?;
-    if detail == "ok" {
-        Ok(())
-    } else {
-        Err(StoreError::Corrupt {
-            path: path.to_path_buf(),
-            detail,
-        })
+    let corrupt = |detail| StoreError::Corrupt {
+        path: path.to_path_buf(),
+        detail,
+    };
+    if detail != "ok" {
+        return Err(corrupt(detail));
     }
+    // SQLite does not know what the text should be.
+    check_documents(connection)
+        .map_err(|error| corruption(error, path))?
+        .map_or(Ok(()), |name| {
+            Err(corrupt(format!("the document of {name} is damaged")))
+        })
+}
+
+/// Returns the name of an object that cannot be read.
+fn check_documents(connection: &Connection) -> Result<Option<String>, StoreError> {
+    let tables = "SELECT count(*) FROM sqlite_schema WHERE name = 'objects'";
+    let tables: i64 = connection.query_row(tables, [], |row| row.get(0))?;
+    if tables == 0 {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare("SELECT resource, name, value FROM objects")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = row.get_ref(2)?.as_str().ok();
+        if !text.is_some_and(|text| serde_json::from_str::<IgnoredAny>(text).is_ok()) {
+            let part = |index| row.get_ref(index).ok()?.as_str().ok().map(str::to_owned);
+            let name = [part(0), part(1)].map(Option::unwrap_or_default);
+            return Ok(Some(name.join(" ")));
+        }
+    }
+    Ok(None)
 }
 
 fn is_damage(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-    )
+    match error {
+        // File systems with checksums report damage as an error of the disk.
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            matches!(
+                failure.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ) || [ffi::SQLITE_IOERR_CORRUPTFS, ffi::SQLITE_IOERR_DATA]
+                .contains(&failure.extended_code.get())
+        }
+        rusqlite::Error::Utf8Error(..) | rusqlite::Error::FromSqlConversionFailure(..) => true,
+        _ => false,
+    }
 }
 
 /// Report SQLite's corruption errors as [`StoreError::Corrupt`].

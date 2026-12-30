@@ -9,7 +9,8 @@ use time::OffsetDateTime;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
 
-use super::snapshot::{is_lost, remove_if_exists, restore};
+use super::snapshot::{create, is_lost, remove_database, remove_if_exists, replace, verify_file};
+use super::store::lock;
 use super::{Revision, Store, StoreError};
 
 /// Sorts by time as text, and has no characters that need quotes in a shell.
@@ -77,21 +78,9 @@ impl Snapshots {
         now: OffsetDateTime,
         keep: usize,
     ) -> Result<(), StoreError> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)
-            .map_err(StoreError::io(&self.directory))?;
-        self.remove_leftovers()?;
         let latest = self.list()?.first().map(|snapshot| snapshot.revision);
         if latest != Some(store.revision()) {
-            // The name contains the revision, which is only known afterwards.
-            let unnamed = self.directory.join("new");
-            remove_if_exists(&unnamed)?;
-            let revision = store.snapshot(&unnamed)?;
-            let name = format!("{}-{revision}.db", file_time(now));
-            let path = self.directory.join(name);
-            crate::files::rename(&unnamed, &path).map_err(StoreError::io(&path))?;
+            self.add(now, |path| store.snapshot(path))?;
         }
         for old in self.list()?.iter().skip(keep.max(1)) {
             remove_if_exists(&old.path)?;
@@ -99,12 +88,34 @@ impl Snapshots {
         Ok(())
     }
 
-    /// Remove what an interrupted attempt left.
-    fn remove_leftovers(&self) -> Result<(), StoreError> {
-        for name in ["new", "new.partial", "new.partial-journal"] {
-            remove_if_exists(&self.directory.join(name))?;
-        }
-        Ok(())
+    /// Write a snapshot of a datastore that is not open, so that it becomes the latest one.
+    pub(crate) fn save(&self, database: &Path, now: OffsetDateTime) -> Result<(), StoreError> {
+        self.add(now, |path| create(database, path))
+    }
+
+    fn add(
+        &self,
+        now: OffsetDateTime,
+        write: impl FnOnce(&Path) -> Result<Revision, StoreError>,
+    ) -> Result<(), StoreError> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)
+            .map_err(StoreError::io(&self.directory))?;
+        // The name contains the revision, which is only known afterwards.
+        let unnamed = self.directory.join("new");
+        remove_if_exists(&unnamed)?;
+        remove_database(&self.directory.join("new.partial"))?;
+        let revision = write(&unnamed)?;
+        let name = format!("{}-{revision}.db", file_time(now));
+        let path = self.directory.join(name);
+        crate::files::rename(&unnamed, &path).map_err(StoreError::io(&path))
+    }
+
+    /// The highest revision of all snapshots, or zero.
+    pub(crate) fn highest(&self) -> Result<Revision, StoreError> {
+        Ok(self.list()?.first().map_or(0, |latest| latest.revision))
     }
 }
 
@@ -134,28 +145,27 @@ pub(crate) fn open(
         Store::open(path)
     };
     let error = match result {
-        Err(error @ StoreError::Corrupt { .. }) => error,
+        Err(error @ (StoreError::Corrupt { .. } | StoreError::NotADatastore(_))) => error,
         result => return Ok((result?, None)),
     };
+    let highest = snapshots.highest()?;
     let mut unusable = Vec::new();
     for snapshot in snapshots.list()? {
-        match restore(&snapshot.path, path) {
-            Ok(previous) => {
-                let recovery = Recovery {
-                    damage: error.to_string(),
-                    snapshot,
-                    previous,
-                    unusable,
-                };
-                return Ok((Store::open(path)?, Some(recovery)));
-            }
-            Err(
-                error @ (StoreError::Corrupt { .. }
-                | StoreError::NotADatastore(_)
-                | StoreError::Io { .. }),
-            ) => unusable.push((snapshot.path, error.to_string())),
-            Err(error) => return Err(error),
+        if let Err(error) = verify_file(&snapshot.path) {
+            unusable.push((snapshot.path, error.to_string()));
+            continue;
         }
+        // Problems from here on, such as a full disk, are not the fault of the snapshot.
+        let lock = lock(path)?;
+        let previous = replace(&snapshot.path, path, None, highest)?.pop();
+        drop(lock);
+        let recovery = Recovery {
+            damage: error.to_string(),
+            snapshot,
+            previous,
+            unusable,
+        };
+        return Ok((Store::open(path)?, Some(recovery)));
     }
     Err(error)
 }
@@ -166,6 +176,7 @@ mod tests {
     use time::Duration;
 
     use super::super::ResourceKey;
+    use super::super::store::with_suffix;
     use super::*;
 
     struct Fixture {
@@ -258,6 +269,106 @@ mod tests {
         assert!(store.get(&key("o2")).expect("get").is_none());
         drop(store);
         assert!(fixture.open().1.is_none(), "it works again");
+    }
+
+    #[test]
+    fn revisions_never_go_back() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        fixture.step(&store, 1);
+        let first = fixture.snapshots.list().expect("list").remove(0).path;
+        drop(store);
+        let mut last = 0;
+        for minute in 2..5 {
+            let lock = lock(&fixture.path()).expect("lock");
+            let highest = fixture.snapshots.highest().expect("highest");
+            replace(&first, &fixture.path(), None, highest).expect("restore");
+            drop(lock);
+            let (store, _) = fixture.open();
+            assert!(store.revision() > last, "{} > {last}", store.revision());
+            fixture.step(&store, minute);
+            last = store.revision();
+            assert_eq!(fixture.snapshots.highest().expect("highest"), last);
+            // Even if the datastore is gone, its snapshots show how far it was.
+            if minute == 3 {
+                drop(store);
+                fs::remove_file(fixture.path()).expect("remove");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restore_includes_changes_in_the_log_and_new_keys() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        store.create(&key("late"), json!({})).expect("create");
+        // As after the end of a process: the change is only in the log.
+        let directory = tempfile::tempdir().expect("create temp directory");
+        let source = directory.path().join("old.db");
+        for suffix in ["", "-wal"] {
+            let from = with_suffix(&fixture.path(), suffix);
+            fs::copy(from, with_suffix(&source, suffix)).expect("copy");
+        }
+        drop(store);
+        let target = directory.path().join("data").join("konex.db");
+        let keys = |name: &str| target.with_file_name(name).join("ca.crt");
+        for (name, content) in [("pki", "old"), ("new", "new")] {
+            fs::create_dir_all(target.with_file_name(name)).expect("create");
+            fs::write(keys(name), content).expect("write");
+        }
+        // SQLite would add this to the next file with the same name.
+        fs::write(with_suffix(&target, ".partial-journal"), "left").expect("write");
+
+        let new_keys = target.with_file_name("new");
+        let previous = replace(&source, &target, Some(&new_keys), 0).expect("restore");
+        assert_eq!(previous, [target.with_file_name("pki.replaced-1")]);
+        assert_eq!(fs::read_to_string(keys("pki")).expect("read"), "new");
+        let store = Store::open(&target).expect("open");
+        assert!(store.get(&key("late")).expect("get").is_some());
+    }
+
+    #[test]
+    fn an_interrupted_restore_changes_the_keys_as_well() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        fixture.step(&store, 1);
+        drop(store);
+        let keys = |name: &str| fixture.path().with_file_name(name);
+        for name in ["pki", "pki.restore"] {
+            fs::create_dir(keys(name)).expect("create");
+            fs::write(keys(name).join("name"), name).expect("write");
+        }
+        // Without a new datastore, the restore has not begun.
+        drop(fixture.open());
+        let current = || fs::read_to_string(keys("pki").join("name")).expect("read");
+        assert_eq!(current(), "pki");
+        let snapshot = &fixture.snapshots.list().expect("list")[0].path;
+        fs::copy(snapshot, with_suffix(&fixture.path(), ".restore")).expect("copy");
+        drop(fixture.open());
+        assert_eq!(current(), "pki.restore");
+        assert!(keys("pki.replaced-1").exists());
+    }
+
+    #[test]
+    fn damage_inside_of_a_document_is_found() {
+        let fixture = Fixture::new();
+        let (store, _) = fixture.open();
+        fixture.step(&store, 1);
+        store
+            .create(&key("late"), json!({"field": "valuable"}))
+            .expect("create");
+        drop(store);
+        let connection = rusqlite::Connection::open(fixture.path()).expect("open");
+        connection
+            .execute(
+                "UPDATE objects SET value = replace(value, '\":', '\"=')",
+                [],
+            )
+            .expect("damage");
+        drop(connection);
+        let (store, recovery) = fixture.open();
+        assert!(recovery.is_some());
+        assert!(store.get(&key("o1")).expect("get").is_some());
     }
 
     #[test]

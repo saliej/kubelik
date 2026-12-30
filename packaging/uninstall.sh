@@ -4,7 +4,8 @@
 # Usage: ./uninstall.sh --yes [--delete-volumes]
 #        ./uninstall.sh --verify
 #
-# With --verify, it deletes nothing, and only looks for what an earlier uninstallation left.
+# With --verify, it deletes nothing, and only looks for what an earlier uninstallation left. If the
+# service had another data directory, set KNX_DATA_DIR to it.
 # Configuration files stay, and the files of persistent volumes unless --delete-volumes is given.
 set -euo pipefail
 
@@ -25,8 +26,11 @@ if [ "$(id -u)" -eq 0 ]; then
     systemctl=(systemctl)
     binary=/usr/local/bin/knx
     unit=/etc/systemd/system/konex.service
-    reset=(--mode rootful --config /etc/konex/config.json)
+    reset=(--mode rootful)
     config=/etc/konex
+    if [ -f "$config/config.json" ]; then
+        reset+=(--config "$config/config.json")
+    fi
 else
     systemctl=(systemctl --user)
     binary=$HOME/.local/bin/knx
@@ -48,13 +52,6 @@ check() {
     return "$found"
 }
 
-if "$verify"; then
-    program=$(dirname "${BASH_SOURCE[0]}")/knx
-    [ -x "$program" ] || program=$binary
-    check "$program"
-    exit
-fi
-
 if [ -f "$unit" ]; then
     # The data is where the service had it, which can differ from the environment of this script.
     unset "${!KNX_@}" XDG_DATA_HOME
@@ -67,25 +64,35 @@ if [ -f "$unit" ]; then
         "${systemctl[@]}" show --property Environment --value konex.service |
             xargs --no-run-if-empty --max-args 1 printf '%s\n'
     )
+fi
+
+if "$verify"; then
+    program=$(dirname "${BASH_SOURCE[0]}")/knx
+    [ -x "$program" ] || program=$binary
+    check "$program"
+    exit
+fi
+
+if [ -f "$unit" ]; then
     "${systemctl[@]}" --quiet disable --now konex.service
 fi
 # If this fails, the program is still there to try again.
 "$binary" reset --yes "${volumes[@]}" "${reset[@]}"
-# The last check needs the program.
-checker=$(mktemp -d)
-trap 'rm -rf "$checker"' EXIT
-cp "$binary" "$checker/knx"
-rm -f "$unit" "$binary"
 if [ "$(id -u)" -eq 0 ]; then
     for slice in kubepods.slice kubepods-.slice; do
         rm -f "/etc/systemd/system/$slice.d/konex.conf"
         rmdir --ignore-fail-on-non-empty "/etc/systemd/system/$slice.d" 2>/dev/null || true
     done
 fi
+rm -f "$unit"
 "${systemctl[@]}" daemon-reload
 "${systemctl[@]}" reset-failed konex.service 2>/dev/null || true
-if ! check "$checker/knx"; then
-    echo "Konex is removed, but not completely." >&2
+# The last check needs the program. Until here, this script can be repeated.
+checker=$binary.removed
+trap 'rm -f "$checker"' EXIT
+mv "$binary" "$checker"
+if ! check "$checker"; then
+    echo "Konex is removed, but something is left or could not be checked." >&2
     exit 1
 fi
 echo "Konex is removed."

@@ -110,6 +110,8 @@ pub enum ServerError {
     NoData(PathBuf),
     #[error("this build has no container runtime, or XDG_RUNTIME_DIR is not set")]
     NoRuntime,
+    #[error("the check is not complete: {0}")]
+    Check(#[source] io::Error),
     #[error("cannot reset: {0}")]
     Reset(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot set up TLS: {0}")]
@@ -276,6 +278,11 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
     let database = data_dir.join("konex.db");
     // Never touch a directory that only happens to have the same names inside.
     if !database.exists() && !data_dir.join("konex.db.lock").exists() {
+        let volumes = data_dir.join(agent::VOLUMES);
+        // An earlier reset kept them.
+        if volumes.exists() {
+            return Ok(vec![volumes]);
+        }
         return Err(ServerError::NoData(data_dir.clone()));
     }
     // The server must not run in the meantime.
@@ -293,7 +300,7 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let path = entry.path();
-        if ["pki", "restore.partial", "snapshots"].contains(&&*name)
+        if ["pki", "pki.restore", "restore.partial", "snapshots"].contains(&&*name)
             || name.starts_with("pki.replaced-")
         {
             files::remove_tree(&path).map_err(io_error(&path))?;
@@ -332,7 +339,24 @@ pub fn residue(config: &EffectiveConfig) -> Result<Vec<String>, ServerError> {
     check_user(config.mode)?;
     let settings = agent_settings(config, String::new(), Arc::default(), Arc::default());
     let settings = settings.ok_or_else(|| ServerError::NoRuntime)?;
-    Ok(agent::residue(&settings))
+    let mut found = agent::residue(&settings).map_err(ServerError::Check)?;
+    let entries = fs::read_dir(&config.data_dir).into_iter().flatten();
+    found.extend(entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        let is_own = name.starts_with("konex.db")
+            || name.starts_with("pki.replaced-")
+            || [
+                "admin.kubeconfig",
+                "pki",
+                "pki.restore",
+                "restore.partial",
+                "snapshots",
+            ]
+            .contains(&name);
+        is_own.then(|| format!("the file {}", entry.path().display()))
+    }));
+    Ok(found)
 }
 
 /// Decide whether this server can run Pods.

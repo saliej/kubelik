@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
@@ -22,7 +23,7 @@ use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
 use super::volumes::{self, Objects};
 use super::{Error, Node, blocking, containerd, credentials, logs, namespace};
-use crate::api::document::{at, is_deleting, items, name, parse_timestamp, text};
+use crate::api::document::{at, is_deleting, items, name, now_timestamp, parse_timestamp, text};
 use crate::api::pod::containers;
 use crate::api::{
     DeleteOptions, FieldValidation, Filter, NETWORK_POLICIES, PODS, Part, PatchType,
@@ -111,6 +112,17 @@ pub(super) struct Worker {
     protected: Option<String>,
     /// Containers whose hook for their end was already run.
     ending: Mutex<HashSet<String>>,
+    /// What was already removed after the end of the Pod.
+    removed: Remains,
+}
+
+/// What a finished Pod no longer needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Remains {
+    Nothing,
+    Volumes,
+    /// Everything but the logs.
+    Containers,
 }
 
 /// The seconds that containers get to stop.
@@ -160,6 +172,7 @@ impl Worker {
             waiting: HashMap::new(),
             monitors: HashMap::new(),
             ending: Mutex::default(),
+            removed: Remains::Nothing,
         }
     }
 
@@ -319,6 +332,7 @@ impl Worker {
         if ["Succeeded", "Failed"].contains(&text(&pod, &["status", "phase"])) {
             pressure::forget(&self.node, &self.identity);
             self.stop(None).await?;
+            self.remove_remains().await?;
             return Ok(Next::Wait(None));
         }
         let eviction = self.node.evictions().get(&self.identity.uid).cloned();
@@ -351,6 +365,10 @@ impl Worker {
                         continue;
                     }
                     if observed.sandboxes.is_empty() {
+                        if let Some(condition) = pressure::refuses(&self.node, &pod) {
+                            let message = format!("The node had condition: [{condition}]. ");
+                            return self.reject(&pod, "Evicted", &message).await;
+                        }
                         if let Some(name) = spec::unsafe_sysctl(&pod) {
                             let message = format!("forbidden sysctl: {name:?} not allowlisted");
                             return self.reject(&pod, "SysctlForbidden", &message).await;
@@ -568,7 +586,18 @@ impl Worker {
         let grace = grace_period(pod).min(EVICTION_GRACE);
         self.stop_containers(Some(pod), grace).await?;
         self.stop(None).await?;
-        let end = json!({"phase": "Failed", "reason": "Evicted", "message": eviction.message});
+        let end = json!({
+            "phase": "Failed",
+            "reason": "Evicted",
+            "message": eviction.message,
+            "conditions": [{
+                "type": "DisruptionTarget",
+                "status": "True",
+                "reason": "TerminationByKubelet",
+                "message": eviction.message,
+                "lastTransitionTime": now_timestamp(),
+            }],
+        });
         let mut result = self.report_with(pod, Some(&end)).await;
         if eviction.frees_disk {
             // Without this, the datastore can be unable to store the end.
@@ -921,12 +950,17 @@ impl Worker {
         }
     }
 
+    /// Wait until the Pod has to end, because it is deleted or uses too much.
     async fn wait_for_deletion(&self) {
         loop {
             self.changes.notified().await;
-            // If this is not a deletion, the next regular pass takes care of the change.
-            if let Ok(pod) = self.pod().await
-                && pod.is_none_or(|pod| is_deleting(&pod))
+            let is_evicted = self.node.evictions().contains_key(&self.identity.uid);
+            // If this is something else, the next regular pass takes care of the change.
+            if is_evicted
+                || self
+                    .pod()
+                    .await
+                    .is_ok_and(|pod| pod.is_none_or(|pod| is_deleting(&pod)))
             {
                 self.changes.notify_one();
                 return;
@@ -1055,7 +1089,10 @@ impl Worker {
             status["phase"] = "Failed".into();
         }
         for (key, value) in decided.and_then(Value::as_object).into_iter().flatten() {
-            status[key] = value.clone();
+            match (status[key].as_array_mut(), value.as_array()) {
+                (Some(present), Some(added)) => present.extend(added.iter().cloned()),
+                _ => status[key] = value.clone(),
+            }
         }
         let patch = json!({"metadata": {"uid": self.identity.uid}, "status": status});
         let (registry, identity) = (self.node.registry.clone(), self.identity.clone());
@@ -1186,6 +1223,7 @@ impl Worker {
     /// Stop a Pod that is being deleted, and confirm that it is gone.
     async fn delete(&mut self, pod: &Value) -> Result<Next, Error> {
         self.monitors.clear();
+        pressure::forget(&self.node, &self.identity);
         let observed = self.node.client.observe(&self.identity.uid).await?;
         let running = observed
             .containers
@@ -1272,21 +1310,56 @@ impl Worker {
         }
     }
 
-    /// Remove everything that belongs to the Pod.
-    async fn clean_up(&self) -> Result<(), Error> {
-        self.close_ports().await?;
+    /// Remove what a finished Pod does not need. Its containers also show how it ended, so that they
+    /// only go if the disk is almost full.
+    async fn remove_remains(&mut self) -> Result<(), Error> {
+        let needs_space = self.node.needs_space.load(Ordering::Relaxed);
+        let wanted = if needs_space {
+            Remains::Containers
+        } else {
+            Remains::Volumes
+        };
+        if self.removed >= wanted {
+            return Ok(());
+        }
+        if needs_space {
+            self.remove_sandboxes().await?;
+        }
+        for name in ["volumes", files::SUB_PATHS] {
+            let directory = self.directory().join(name);
+            if directory.exists() {
+                self.remove_directory(directory, &[]).await?;
+            }
+        }
+        self.removed = wanted;
+        Ok(())
+    }
+
+    async fn remove_sandboxes(&self) -> Result<(), Error> {
         for sandbox in self.node.client.sandboxes(Some(&self.identity.uid)).await? {
             self.node.client.stop_sandbox(&sandbox.id).await?;
             self.node.client.remove_sandbox(&sandbox.id).await?;
         }
+        Ok(())
+    }
+
+    /// Remove everything that belongs to the Pod.
+    async fn clean_up(&self) -> Result<(), Error> {
+        self.close_ports().await?;
+        self.remove_sandboxes().await?;
         let cgroups = spec::cgroups(&self.identity.uid, self.node.systemd);
+        self.remove_directory(self.directory(), &cgroups).await
+    }
+
+    async fn remove_directory(&self, directory: PathBuf, cgroups: &[String]) -> Result<(), Error> {
         if let Some(namespace) = self.node.namespace.clone() {
-            let directory = self.directory();
+            let cgroups = cgroups.to_vec();
             let remove = move || namespace.remove(&directory, &cgroups);
             return Ok(tokio::task::spawn_blocking(remove).await??);
         }
-        containerd::remove_cgroups(&cgroups, self.node.systemd).await;
-        let directory = self.directory();
+        if !cgroups.is_empty() {
+            containerd::remove_cgroups(cgroups, self.node.systemd).await;
+        }
         let remove = move || {
             files::unmount_own(&directory)?;
             files::remove_tree(&directory)
