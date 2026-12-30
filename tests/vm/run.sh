@@ -35,7 +35,7 @@ case $system in
         image=ubuntu-26.04-server-cloudimg-amd64.img
         image_url=https://cloud-images.ubuntu.com/releases/resolute/release-20261212/$image
         image_sum=3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0
-        packages_url=http://archive.ubuntu.com/ubuntu/pool/main/s/shadow
+        packages_url=https://snapshot.ubuntu.com/ubuntu/20261220T000000Z/pool/main/s/shadow
         packages=(
             "uidmap_4.17.4-2ubuntu3_amd64.deb b4942df2976de17739887a170d51060c30ae5433fd7123b444c9ec5cef9490ff"
             "libsubid5_4.17.4-2ubuntu3_amd64.deb d05f5f5bda0288dffa12f01f1edbc934c477e915f6cb6d85ee5f995c75947993"

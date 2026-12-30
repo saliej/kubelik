@@ -23,7 +23,11 @@ const KEEP: u32 = 4;
 /// The longest value of an annotation, as in upstream.
 const MAX_VALUE: usize = 10 * 1024;
 
-/// What the API says about one request in the audit log. Without a log, this does nothing.
+/// The number of different warnings that a client gets.
+const MAX_WARNINGS: usize = 50;
+
+/// What the API says about one request in the audit log, and warnings for the client. For requests
+/// inside the server, this does nothing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Notes(Option<Arc<Mutex<Content>>>);
 
@@ -32,16 +36,22 @@ struct Content {
     /// The name that a new object got.
     name: String,
     annotations: BTreeMap<String, String>,
+    warnings: Vec<String>,
+    is_logged: bool,
 }
 
 impl Notes {
-    pub(crate) fn new() -> Self {
-        Self(Some(Arc::default()))
+    pub(crate) fn new(is_logged: bool) -> Self {
+        let content = Content {
+            is_logged,
+            ..Content::default()
+        };
+        Self(Some(Arc::new(Mutex::new(content))))
     }
 
-    /// Whether anybody reads them.
+    /// Whether they get into an audit log.
     pub(crate) fn is_used(&self) -> bool {
-        self.0.is_some()
+        self.content().is_some_and(|content| content.is_logged)
     }
 
     fn content(&self) -> Option<MutexGuard<'_, Content>> {
@@ -51,7 +61,7 @@ impl Notes {
 
     /// Set the value of an annotation.
     pub(crate) fn annotate(&self, key: impl Into<String>, value: impl Into<String>) {
-        if let Some(mut content) = self.content() {
+        if let Some(mut content) = self.content().filter(|content| content.is_logged) {
             let mut value = value.into();
             value.truncate(value.floor_char_boundary(MAX_VALUE));
             content.annotations.insert(key.into(), value);
@@ -76,13 +86,30 @@ impl Notes {
         }
     }
 
+    /// Tell the client something, unless it knows this already.
+    pub(crate) fn warn(&self, warnings: Vec<String>) {
+        if let Some(mut content) = self.content() {
+            for warning in warnings {
+                if content.warnings.len() < MAX_WARNINGS && !content.warnings.contains(&warning) {
+                    content.warnings.push(warning);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_warnings(&self) -> Vec<String> {
+        let content = self.content();
+        content.map_or_else(Vec::new, |mut content| {
+            std::mem::take(&mut content.warnings)
+        })
+    }
+
     /// The name of a new object, and the annotations.
     pub(crate) fn take(&self) -> (String, BTreeMap<String, String>) {
-        let content = self
-            .content()
-            .map(|mut content| std::mem::take(&mut *content));
-        let content = content.unwrap_or_default();
-        (content.name, content.annotations)
+        self.content().map_or_else(Default::default, |mut content| {
+            let name = std::mem::take(&mut content.name);
+            (name, std::mem::take(&mut content.annotations))
+        })
     }
 }
 
@@ -216,7 +243,7 @@ mod tests {
 
     #[test]
     fn notes_have_limits() {
-        let notes = Notes::new();
+        let notes = Notes::new(true);
         notes.annotate("long", "\u{e4}".repeat(MAX_VALUE));
         for value in ["a", "b", "a"] {
             notes.append("list".to_owned(), value);
@@ -226,8 +253,13 @@ mod tests {
         assert_eq!(name, "web");
         assert_eq!(annotations["long"].len(), MAX_VALUE);
         assert_eq!(annotations["list"], "a, b");
-        let unused = Notes::default();
-        unused.annotate("a", "b");
-        assert!(!unused.is_used() && unused.take().1.is_empty());
+        for unused in [Notes::default(), Notes::new(false)] {
+            unused.annotate("a", "b");
+            assert!(!unused.is_used() && unused.take().1.is_empty());
+        }
+        for number in 0..100 {
+            notes.warn(vec!["same".to_owned(), number.to_string()]);
+        }
+        assert_eq!(notes.take_warnings().len(), MAX_WARNINGS);
     }
 }

@@ -125,10 +125,10 @@ fn exists(pass: &Pass, object: &Value, owner: &Value) -> Result<bool, ApiError> 
         // Another server has it, even if there is a type with the same name here.
         return Ok(true);
     }
-    let resource = types.find_kind(api_version, text(owner, &["kind"]));
-    let Some(resource) = resource else {
-        // Nothing is known about this type. Deleting the object could be wrong.
-        return Ok(true);
+    let kind = text(owner, &["kind"]);
+    let Some(resource) = types.find_kind(api_version, kind) else {
+        // If nothing is known about this type, deleting the object could be wrong.
+        return Ok(!pass.registry.has_ended(group, kind));
     };
     if resource.namespaced && namespace(object).is_empty() {
         // This reference is not valid, because it does not say where the owner is.
@@ -138,11 +138,29 @@ fn exists(pass: &Pass, object: &Value, owner: &Value) -> Result<bool, ApiError> 
         resource,
         namespace: resource.namespaced.then(|| namespace(object).to_owned()),
     };
-    match pass.registry.get(&scope, text(owner, &["name"])) {
-        Ok(found) => Ok(uid(&found) == text(owner, &["uid"])),
-        Err(error) if error.code == 404 => Ok(false),
-        Err(error) => Err(error),
+    let found = pass.registry.stored_uid(&scope, text(owner, &["name"]))?;
+    Ok(found.is_some_and(|found| found == text(owner, &["uid"])))
+}
+
+/// Change a list in the metadata of an object. Fails if somebody else changed the object.
+fn replace(
+    pass: &Pass,
+    resource: &'static Resource,
+    object: &Value,
+    key: &str,
+    list: &[&Value],
+) -> Result<(), ApiError> {
+    if resource.is_custom() {
+        // The webhook that converts them might not work.
+        let scope = scope_of(resource, object);
+        return pass
+            .registry
+            .change_stored(&scope, object, key, json!(list));
     }
+    let version = &object["metadata"]["resourceVersion"];
+    let patch = json!({"metadata": {key: list, "resourceVersion": version}});
+    pass.patch(resource, object, Part::Main, patch)?;
+    Ok(())
 }
 
 /// Whether an object has an owner that stays, apart from `leaving`.
@@ -169,12 +187,13 @@ fn finalize(
         if orphan || has_other_owner(pass, dependent, object)? {
             let others = owners(dependent).iter();
             let others: Vec<_> = others.filter(|owner| owner["uid"] != uid(object)).collect();
-            // Fails if somebody else changed the list.
-            let patch = json!({"metadata": {
-                "ownerReferences": others,
-                "resourceVersion": dependent["metadata"]["resourceVersion"],
-            }});
-            pass.patch(dependent_resource, dependent, Part::Main, patch)?;
+            replace(
+                pass,
+                dependent_resource,
+                dependent,
+                "ownerReferences",
+                &others,
+            )?;
         } else {
             // Objects that own each other would wait for each other forever.
             let is_circle = is_deleting(dependent) && ancestors.contains(object, dependent);
@@ -189,11 +208,7 @@ fn finalize(
         let others: Vec<_> = finalizers
             .filter(|entry| *entry != ORPHAN_FINALIZER && *entry != FOREGROUND_FINALIZER)
             .collect();
-        let patch = json!({"metadata": {
-            "finalizers": others,
-            "resourceVersion": object["metadata"]["resourceVersion"],
-        }});
-        pass.patch(resource, object, Part::Main, patch)?;
+        replace(pass, resource, object, "finalizers", &others)?;
     }
     Ok(())
 }

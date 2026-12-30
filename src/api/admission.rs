@@ -2,8 +2,9 @@
 //!
 //! The registry holds no lock while it waits for an answer, because webhooks can use the API.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -36,13 +37,23 @@ pub trait Caller: Send + Sync {
     ) -> Result<Value, String>;
 }
 
+/// How many requests of clients can wait for webhooks. Each needs a thread.
+const MAX_WAITING: usize = 256;
+/// A webhook that fails after this time delays others.
+const SLOW: Duration = Duration::from_secs(1);
+/// How long parts of the server do not ask such a webhook again.
+const PAUSE: Duration = Duration::from_secs(30);
+
 /// Who sends a request.
 #[derive(Clone)]
 pub(crate) struct Requester {
     pub identity: Arc<Identity>,
     pub authorizer: Arc<Authorizer>,
-    /// For the audit log.
+    /// For the audit log and the client.
     pub notes: Notes,
+    /// Whether this is a part of the server itself, which must not wait for the same webhook all the
+    /// time.
+    pub is_internal: bool,
 }
 
 impl Requester {
@@ -56,12 +67,40 @@ impl Requester {
             identity: Arc::new(Identity::new(format!("system:{manager}"), groups)),
             authorizer: Arc::default(),
             notes: Notes::default(),
+            is_internal: true,
         }
     }
 }
 
-/// Completes an object after a change. The second value says what to do with unknown fields.
-pub(super) type Finish<'a> = &'a dyn Fn(&mut Value, FieldValidation) -> Result<(), ApiError>;
+/// Why there is no answer of a webhook.
+pub(super) enum CallError {
+    Failed(String),
+    /// Too many requests wait already. This says nothing about the webhook.
+    Busy(ApiError),
+}
+
+impl CallError {
+    /// The error for a client.
+    pub(super) fn describe(self, failed: impl Fn(String) -> ApiError) -> ApiError {
+        match self {
+            Self::Failed(error) => failed(error),
+            Self::Busy(error) => error,
+        }
+    }
+}
+
+/// One of the requests that wait for a webhook.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Completes an object after a change. With an object from before, this refuses unknown fields that
+/// are new.
+pub(super) type Finish<'a> = &'a dyn Fn(&mut Value, Option<&Value>) -> Result<(), ApiError>;
 
 /// One webhook of a configuration.
 #[derive(Debug)]
@@ -481,10 +520,38 @@ impl Registry {
         client: &Value,
         question: &Value,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CallError> {
+        let failed = |error: &str| CallError::Failed(error.to_owned());
         let caller = self.locks.caller.get();
-        let caller = caller.ok_or("this server cannot reach webhooks")?;
-        caller.call(self, client, question, timeout)
+        let caller = caller.ok_or_else(|| failed("this server cannot reach webhooks"))?;
+        let is_internal = self.requester.is_internal;
+        let silent = || {
+            let silent = self.locks.silent.lock();
+            silent.unwrap_or_else(PoisonError::into_inner)
+        };
+        let key = client.to_string();
+        let start = Instant::now();
+        if is_internal && silent().get(&key).is_some_and(|end| *end > start) {
+            return Err(failed("it did not answer in time a moment ago"));
+        }
+        let count = self.locks.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.locks.waiting);
+        if count >= MAX_WAITING && !is_internal {
+            let message = "too many requests wait for webhooks, please try again later";
+            let mut error = ApiError::new(429, "TooManyRequests", message);
+            error.details = Some(json!({"retryAfterSeconds": 1}));
+            return Err(CallError::Busy(error));
+        }
+        let result = caller.call(self, client, question, timeout);
+        let mut silent = silent();
+        if result.is_ok() {
+            silent.remove(&key);
+        } else if start.elapsed() >= SLOW {
+            let now = Instant::now();
+            silent.retain(|_, end| *end > now);
+            silent.insert(key, now + PAUSE);
+        }
+        result.map_err(CallError::Failed)
     }
 
     fn hooks(&self) -> Arc<Hooks> {
@@ -609,7 +676,7 @@ impl Registry {
             resource,
             object,
             &|object| patch::json(object, patch).map_err(|problem| internal(problem.message)),
-            &|object| finish(object, FieldValidation::Ignore),
+            &|object| finish(object, None),
         )
     }
 
@@ -703,7 +770,9 @@ impl Registry {
         let mut object = Some(object);
         let mut warnings = Vec::new();
         self.mutate(&request, &mut object, &mut warnings, &|_, _| Ok(()))?;
-        self.validate_with_hooks(&request, object.as_ref(), &mut warnings)?;
+        let result = self.validate_with_hooks(&request, object.as_ref(), &mut warnings);
+        self.requester.notes.warn(warnings);
+        result?;
         Ok(object.unwrap_or_default())
     }
 
@@ -758,7 +827,10 @@ impl Registry {
         let timeout = Duration::from_secs(source["timeoutSeconds"].as_u64().unwrap_or(10));
         let answer = match self.call(&source["clientConfig"], &question, timeout) {
             Ok(answer) => read_answer(&hook.name, &question, &answer, is_mutating, warnings),
-            Err(error) => Err(Refusal::Failed(format!("failed to call webhook: {error}"))),
+            Err(CallError::Failed(error)) => {
+                Err(Refusal::Failed(format!("failed to call webhook: {error}")))
+            }
+            Err(CallError::Busy(error)) => return Err(error),
         };
         match answer {
             Ok(answer) => Ok(Some((resource, answer))),
@@ -955,9 +1027,13 @@ impl cel::Host for Decision {
 pub(super) fn complete_change(
     rules: &super::Rules,
     object: &mut Value,
-    validation: FieldValidation,
+    before: Option<&Value>,
 ) -> Result<(), ApiError> {
-    rules.check(object, None, validation, &[])?;
+    let validation = match before {
+        Some(_) => FieldValidation::Strict,
+        None => FieldValidation::Ignore,
+    };
+    rules.check(object, before, validation, &[])?;
     rules.set_defaults(object);
     Ok(())
 }

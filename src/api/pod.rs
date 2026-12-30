@@ -25,6 +25,34 @@ const NOT_EPHEMERAL: [&str; 6] = [
     "startupProbe",
 ];
 
+/// Settings of a Pod that only Linux has, and that mean nothing if they are false.
+const HOST_SETTINGS: [&str; 3] = ["hostPID", "hostIPC", "shareProcessNamespace"];
+const LINUX_POD_SETTINGS: [&str; 11] = [
+    "appArmorProfile",
+    "fsGroup",
+    "fsGroupChangePolicy",
+    "runAsGroup",
+    "runAsUser",
+    "seLinuxChangePolicy",
+    "seLinuxOptions",
+    "seccompProfile",
+    "supplementalGroups",
+    "supplementalGroupsPolicy",
+    "sysctls",
+];
+const LINUX_SETTINGS: [&str; 10] = [
+    "allowPrivilegeEscalation",
+    "appArmorProfile",
+    "capabilities",
+    "privileged",
+    "procMount",
+    "readOnlyRootFilesystem",
+    "runAsGroup",
+    "runAsUser",
+    "seLinuxOptions",
+    "seccompProfile",
+];
+
 /// All containers of a Pod.
 pub(crate) fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
     let lists = CONTAINER_LISTS.into_iter().chain([EPHEMERAL]);
@@ -205,6 +233,7 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
         &["ClusterFirstWithHostNet", "ClusterFirst", "Default", "None"],
         causes,
     );
+    validate_system(spec, field, causes);
     not_negative(spec, "terminationGracePeriodSeconds", field, causes);
     at_least_one(spec, "activeDeadlineSeconds", field, causes);
     validate_sysctls(spec, &format!("{field}.securityContext.sysctls"), causes);
@@ -260,6 +289,59 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
         }
     }
     validate_ephemeral(spec, field, &mut names, &volumes, causes);
+}
+
+/// Settings of a Pod for another operating system do nothing there. Pod Security relies on this check,
+/// because it does not look at them.
+fn validate_system(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let system = &spec["os"];
+    if system.is_null() {
+        return;
+    }
+    let is_windows = match text(system, &["name"]) {
+        "linux" => false,
+        "windows" => true,
+        "" => {
+            causes.push(Cause::required(format!("{field}.os.name"), ""));
+            return;
+        }
+        other => {
+            let supported = ["linux", "windows"];
+            let field = format!("{field}.os.name");
+            causes.push(Cause::unsupported(field, other, &supported));
+            return;
+        }
+    };
+    let mut refuse = |settings: &Value, keys: &[&str], field: &str| {
+        for key in keys {
+            let is_set = match &settings[*key] {
+                Value::Null => false,
+                Value::Array(list) => !list.is_empty(),
+                Value::Bool(false) => !HOST_SETTINGS.contains(key),
+                _ => true,
+            };
+            if is_set {
+                let name = if is_windows { "windows" } else { "linux" };
+                let detail = format!("cannot be set for a {name} pod");
+                causes.push(Cause::forbidden(format!("{field}.{key}"), &detail));
+            }
+        }
+    };
+    let (for_pods, for_containers) = if is_windows {
+        refuse(spec, &HOST_SETTINGS, field);
+        refuse(spec, &["hostUsers"], field);
+        (&LINUX_POD_SETTINGS[..], &LINUX_SETTINGS[..])
+    } else {
+        (&["windowsOptions"][..], &["windowsOptions"][..])
+    };
+    let security = &spec["securityContext"];
+    refuse(security, for_pods, &format!("{field}.securityContext"));
+    for list in CONTAINER_LISTS.into_iter().chain([EPHEMERAL]) {
+        for (index, container) in items(&spec[list]).iter().enumerate() {
+            let field = format!("{field}.{list}[{index}].securityContext");
+            refuse(&container["securityContext"], for_containers, &field);
+        }
+    }
 }
 
 fn validate_ephemeral<'a>(

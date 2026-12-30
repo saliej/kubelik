@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, RETRY_AFTER};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -17,10 +17,11 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use super::aggregation::{self, Aggregator};
-use super::audit::{Audit, Entry, Failure};
+use super::audit::{Audit, Failure};
 use super::{Certificates, discovery, metrics, openapi, resources, status};
 use crate::agent::Access;
 use crate::api::{ApiError, REVIEWS, Registry, Resource, Types};
+use crate::audit::Notes;
 use crate::auth::access::{Action, Authorizer, Target, impersonate};
 use crate::auth::tokens::{ISSUER, Issuer, KEYS_PATH};
 use crate::auth::{Authority, Identity};
@@ -98,6 +99,29 @@ pub(super) fn router(state: AppState) -> Router {
 async fn authorize(
     State(state): State<AppState>,
     Extension(identity): Extension<Arc<Identity>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_read = [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method());
+    let last = request.uri().path().rsplit('/').next();
+    let is_session = last.is_some_and(|name| SESSIONS.contains(&name));
+    let work = handle(state, identity, request, next);
+    if is_read && !is_session {
+        return work.await;
+    }
+    // A client that closes the connection must not be able to hide a change from the audit log.
+    match tokio::spawn(work).await {
+        Ok(response) => response,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => ApiError::internal(&error).into_response(),
+        },
+    }
+}
+
+async fn handle(
+    state: AppState,
+    identity: Arc<Identity>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -108,9 +132,9 @@ async fn authorize(
     let telemetry = state.telemetry.clone();
     let is_public = PUBLIC_PATHS.contains(&&*path);
     let audit = state.audit.as_ref().filter(|_| !is_public);
-    let entry = audit.map(|audit| audit.begin(&types, &request));
-    let notes = entry.as_ref().map(Entry::notes).unwrap_or_default();
-    request.extensions_mut().insert(notes);
+    let notes = Notes::new(audit.is_some());
+    let entry = audit.map(|audit| audit.begin(&types, &request, notes.clone()));
+    request.extensions_mut().insert(notes.clone());
     // These last as long as the client wants.
     let is_long = kind.verb == "WATCH" || LONG.contains(&kind.subresource);
     let count = |response: &Response| {
@@ -153,7 +177,7 @@ async fn authorize(
         request.headers(),
     );
     let sender = identity.clone();
-    let response = match allowed.await {
+    let mut response = match allowed.await {
         Ok(user) => {
             identity = user.clone();
             request.extensions_mut().insert(user);
@@ -161,6 +185,14 @@ async fn authorize(
         }
         Err(error) => error.into_response(),
     };
+    for warning in notes.take_warnings() {
+        resources::warn(&mut response, &warning);
+    }
+    // Otherwise, kubectl decides with the clock whether its copies are new enough.
+    let headers = response.headers_mut();
+    headers
+        .entry(CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-cache, private"));
     count(&response);
     if let Some(entry) = entry {
         let impersonated = (!Arc::ptr_eq(&sender, &identity)).then_some(&*identity);
@@ -178,6 +210,8 @@ async fn authorize(
 
 /// Subresources whose requests can take any time.
 const LONG: [&str; 5] = ["attach", "exec", "log", "portforward", "proxy"];
+/// Subresources that run something, or reach it, even with GET.
+const SESSIONS: [&str; 3] = ["attach", "exec", "portforward"];
 const SUBRESOURCES: [&str; 6] = [
     "binding",
     "ephemeralcontainers",

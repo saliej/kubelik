@@ -53,8 +53,10 @@ pub(crate) mod validation;
 mod validations;
 mod workload;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -259,6 +261,12 @@ struct Locks {
     hooks: RwLock<Arc<Hooks>>,
     /// Reaches webhooks. Missing until the server runs.
     caller: OnceLock<Arc<dyn Caller>>,
+    /// Webhooks that did not answer in time, and how long parts of the server do not ask them.
+    silent: Mutex<HashMap<String, Instant>>,
+    /// How many requests wait for webhooks.
+    waiting: AtomicUsize,
+    /// Groups and kinds of custom types that existed since the start and are gone.
+    ended: Mutex<HashSet<(String, String)>>,
 }
 
 impl Registry {
@@ -418,6 +426,13 @@ impl Registry {
             (!is_accepted, created.to_owned())
         });
         let mut all: Vec<_> = objects.iter().map(|object| object.value.clone()).collect();
+        // Whoever sees that a type is established can use it immediately: from the first change on,
+        // everybody else has to wait for the new types.
+        let mut locked = None;
+        let lock = || {
+            let types = self.locks.types.write();
+            types.unwrap_or_else(PoisonError::into_inner)
+        };
         for (index, mut object) in objects.into_iter().enumerate() {
             loop {
                 let mut new = object.value.clone();
@@ -426,6 +441,7 @@ impl Registry {
                     all[index] = new;
                     break;
                 }
+                locked.get_or_insert_with(lock);
                 match self.store.update(&object.key, object.revision, new) {
                     Ok(object) => {
                         all[index] = object.value;
@@ -448,12 +464,12 @@ impl Registry {
         };
         let services = self.store.list(&services.selector())?.items.into_iter();
         let services: Vec<_> = services.map(|object| object.value).collect();
-        let types = Arc::new(Types::new(&all, &services, &self.types()));
-        *self
-            .locks
-            .types
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = types;
+        let previous = match &locked {
+            Some(types) => Arc::clone(types),
+            None => self.types(),
+        };
+        let types = Arc::new(Types::new(&all, &services, &previous));
+        *locked.unwrap_or_else(lock) = types;
         Ok(())
     }
 
@@ -483,6 +499,10 @@ impl Registry {
             let definition = types.definitions().iter().find(|other| other.name == name);
             let mut remaining = 0;
             if let Some(definition) = definition {
+                let stored = definition.stored();
+                let kind = (stored.group.to_owned(), stored.kind.to_owned());
+                let ended = self.locks.ended.lock();
+                ended.unwrap_or_else(PoisonError::into_inner).insert(kind);
                 let contents = Scope {
                     resource: definition.stored(),
                     namespace: None,
@@ -531,6 +551,22 @@ impl Registry {
             self.finish_namespace(namespace)?;
         }
         Ok(())
+    }
+
+    /// Whether there was a custom type, but its definition and all its objects are gone.
+    pub(crate) fn has_ended(&self, group: &str, kind: &str) -> bool {
+        let is_same = |resource: &Resource| resource.group == group && resource.kind == kind;
+        let types = self.types();
+        if types
+            .definitions()
+            .iter()
+            .any(|definition| is_same(definition.stored()))
+        {
+            return false;
+        }
+        let ended = self.locks.ended.lock();
+        let ended = ended.unwrap_or_else(PoisonError::into_inner);
+        ended.contains(&(group.to_owned(), kind.to_owned()))
     }
 
     /// Continue the deletions that can wait for an object that is gone now.
@@ -719,8 +755,8 @@ impl Registry {
         if self.has_mutating(&request) {
             rules.set_defaults(&mut document);
             let mut object = Some(document);
-            let finish = |object: &mut Value, validation| {
-                admission::complete_change(&rules, object, validation)
+            let finish = |object: &mut Value, before: Option<&Value>| {
+                admission::complete_change(&rules, object, before)
             };
             let is_changed = self.mutate(&request, &mut object, &mut warnings, &finish)?;
             document = object.unwrap_or_default();
@@ -1068,12 +1104,21 @@ impl Registry {
             let detail = "this namespace may not be deleted";
             return Err(ApiError::forbidden(scope.resource, name, detail));
         }
+        match self.admit_deletion(scope, name, options)? {
+            Some(options) => self.delete_admitted(scope, name, &options),
+            None => self.delete_admitted(scope, name, options),
+        }
+    }
+
+    /// Delete an object after webhooks agreed.
+    fn delete_admitted(
+        &self,
+        scope: &Scope,
+        name: &str,
+        options: &DeleteOptions,
+    ) -> Result<Deleted, ApiError> {
         let rules = self.rules(scope.resource)?;
-        let deleted = if let Some(options) = self.admit_deletion(scope, name, options)? {
-            self.mark_or_remove(scope, name, &options)?
-        } else {
-            self.mark_or_remove(scope, name, options)?
-        };
+        let deleted = self.mark_or_remove(scope, name, options)?;
         if scope.resource.is(&NAMESPACES) {
             self.finish_namespace(name)?;
         } else if scope.resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
@@ -1085,15 +1130,14 @@ impl Registry {
         } else if matches!(deleted, Deleted::Removed(_)) {
             self.finish_others(scope)?;
         }
+        // It is too late for an error.
+        let present = |document: Value| {
+            let presented = self.present_one(&rules, document.clone());
+            presented.unwrap_or(document)
+        };
         Ok(match deleted {
-            // It is too late for an error.
-            Deleted::Removed(document) => Deleted::Removed(
-                self.present_one(&rules, document.clone())
-                    .unwrap_or(document),
-            ),
-            Deleted::Terminating(document) => {
-                Deleted::Terminating(self.present_one(&rules, document)?)
-            }
+            Deleted::Removed(document) => Deleted::Removed(present(document)),
+            Deleted::Terminating(document) => Deleted::Terminating(present(document)),
         })
     }
 
@@ -1121,7 +1165,9 @@ impl Registry {
         request.old = Some(&old);
         let mut warnings = Vec::new();
         self.mutate(&request, &mut None, &mut warnings, &|_, _| Ok(()))?;
-        self.validate_with_hooks(&request, None, &mut warnings)?;
+        let result = self.validate_with_hooks(&request, None, &mut warnings);
+        self.requester.notes.warn(warnings);
+        result?;
         let mut options = options.clone();
         let uid = || text(&old, &["metadata", "uid"]).to_owned();
         options.uid.get_or_insert_with(uid);
@@ -1216,6 +1262,10 @@ impl Registry {
 
             let is_pod = resource.is(&PODS);
             let was_deleting = is_deleting(&document);
+            if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) && !was_deleting {
+                // Anybody can remove it before, but the objects have to go first.
+                custom::protect(&mut document);
+            }
             let grace = if is_pod {
                 pod_grace_period(&document, options.grace_period_seconds)
             } else {
@@ -1531,8 +1581,9 @@ impl Registry {
             return scale::apply(rules.resource, &new, &scale.unwrap_or_default());
         }
         let mut object = Some(new);
-        let finish =
-            |object: &mut Value, validation| admission::complete_change(rules, object, validation);
+        let finish = |object: &mut Value, before: Option<&Value>| {
+            admission::complete_change(rules, object, before)
+        };
         let is_changed = self.mutate(request, &mut object, warnings, &finish)?;
         let new = object.unwrap_or_default();
         if !is_changed {
@@ -1714,6 +1765,41 @@ impl Registry {
         self.store
             .get(&scope.key(name))?
             .ok_or_else(|| ApiError::not_found(scope.resource, name))
+    }
+
+    /// The `uid` of an object, without a conversion to another version.
+    pub(crate) fn stored_uid(&self, scope: &Scope, name: &str) -> Result<Option<String>, ApiError> {
+        let object = self.store.get(&scope.key(name))?;
+        Ok(object.map(|object| text(&object.value, &["metadata", "uid"]).to_owned()))
+    }
+
+    /// Change a value in the metadata of a custom object, without a conversion to another version.
+    /// Fails if it is not the same as `seen` any more.
+    pub(crate) fn change_stored(
+        &self,
+        scope: &Scope,
+        seen: &Value,
+        key: &str,
+        value: Value,
+    ) -> Result<(), ApiError> {
+        let name = name(seen);
+        let object = self.find(scope, name)?;
+        if object.revision.to_string() != text(seen, &["metadata", "resourceVersion"]) {
+            let detail = "the object has been modified";
+            return Err(ApiError::conflict(scope.resource, name, detail));
+        }
+        let mut new = object.value;
+        if value == json!([]) {
+            remove_metadata(&mut new, key);
+        } else {
+            set_metadata(&mut new, key, value);
+        }
+        if is_deleting(&new) && !has_finalizers(&new) {
+            self.store.delete(&object.key, Some(object.revision))?;
+            return self.finish_others(scope);
+        }
+        self.store.update(&object.key, object.revision, new)?;
+        Ok(())
     }
 
     fn check_namespace(&self, scope: &Scope, name: &str) -> Result<(), ApiError> {

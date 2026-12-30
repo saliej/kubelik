@@ -594,3 +594,17 @@ fn webhooks_convert_objects() {
     deleted.expect("delete the definition");
     assert!(registry.get(&definitions, NAME).is_err());
 }
+
+#[test]
+fn slow_webhooks_do_not_delay_the_server_again() {
+    let fixture = Fixture::new(|_, _| {
+        std::thread::sleep(Duration::from_millis(1100));
+        Err("context deadline exceeded".to_owned())
+    });
+    fixture.configure(&VALIDATING_WEBHOOKS, "a", &[json!({})]);
+    let error = fixture.create(&CONFIG_MAPS, map("a")).expect_err("fails");
+    assert!(error.message.contains("deadline"), "{error:?}");
+    let error = fixture.create(&CONFIG_MAPS, map("a")).expect_err("fails");
+    assert!(error.message.contains("a moment ago"), "{error:?}");
+    assert_eq!(fixture.questions().len(), 1);
+}

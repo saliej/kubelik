@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use konex::api::{
     API_SERVICES, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
-    CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
+    CUSTOM_RESOURCE_DEFINITIONS, Caller, DAEMON_SETS, DEPLOYMENTS, DeleteOptions, ENDPOINT_SLICES,
     ENDPOINTS, EVENTS, FieldValidation, Filter, HORIZONTAL_POD_AUTOSCALERS, JOBS, NAMESPACES,
     NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, PODS,
     PRIORITY_CLASSES, Part, PatchType, Propagation, REPLICA_SETS, REPLICATION_CONTROLLERS,
@@ -3165,4 +3165,132 @@ fn two_autoscalers_for_the_same_pods_do_nothing() {
     measure(&mut cluster, 2, 500);
     is_condition(&cluster, "ScalingActive", "False", "AmbiguousSelector");
     assert_eq!(cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"], 2);
+}
+
+#[test]
+fn dependents_of_a_deleted_type_are_collected() {
+    let cluster = Cluster::new();
+    let definition = json!({"metadata": {"name": "ships.example.org"}, "spec": {
+        "group": "example.org",
+        "scope": "Namespaced",
+        "names": {"plural": "ships", "kind": "Ship"},
+        "versions": [{
+            "name": "v1",
+            "served": true,
+            "storage": true,
+            "schema": {"openAPIV3Schema": {"type": "object"}},
+        }],
+    }});
+    cluster.create(&CUSTOM_RESOURCE_DEFINITIONS, definition);
+    let types = cluster.registry.types();
+    let ships = types.find("example.org", "v1", "ships").expect("type");
+    let owner = cluster.create(ships, json!({"metadata": {"name": "one"}}));
+    for (name, kind) in [("known", "Ship"), ("unknown", "Submarine")] {
+        let reference = json!({
+            "apiVersion": "example.org/v1",
+            "kind": kind,
+            "name": "one",
+            "uid": owner["metadata"]["uid"],
+        });
+        let metadata = json!({"name": name, "ownerReferences": [reference]});
+        cluster.create(&CONFIG_MAPS, json!({"metadata": metadata}));
+    }
+    cluster.settle();
+    let background = Propagation::Background;
+    cluster.delete(
+        &CUSTOM_RESOURCE_DEFINITIONS,
+        "ships.example.org",
+        background,
+    );
+    cluster.settle();
+    let left = cluster.list(&CONFIG_MAPS);
+    let left: Vec<_> = left.iter().map(name).collect();
+    assert!(
+        left.contains(&"unknown") && !left.contains(&"known"),
+        "{left:?}"
+    );
+}
+
+/// A webhook that is gone.
+struct Nobody;
+
+impl Caller for Nobody {
+    fn call(
+        &self,
+        _: &Registry,
+        _: &Value,
+        _: &Value,
+        _: std::time::Duration,
+    ) -> Result<Value, String> {
+        Err("nobody is there".to_owned())
+    }
+}
+
+#[test]
+fn deletions_do_not_need_a_conversion() {
+    let cluster = Cluster::new();
+    cluster.registry.set_caller(Arc::new(Nobody));
+    let versions = |stored: &str| {
+        let version = |name: &str| {
+            json!({
+                "name": name,
+                "served": true,
+                "storage": name == stored,
+                "schema": {"openAPIV3Schema": {"type": "object"}},
+            })
+        };
+        json!([version("v1"), version("v2")])
+    };
+    let definition = json!({"metadata": {"name": "ships.example.org"}, "spec": {
+        "group": "example.org",
+        "scope": "Namespaced",
+        "names": {"plural": "ships", "kind": "Ship"},
+        "versions": versions("v1"),
+        "conversion": {"strategy": "Webhook", "webhook": {
+            "clientConfig": {"url": "https://example.org"},
+            "conversionReviewVersions": ["v1"],
+        }},
+    }});
+    cluster.create(&CUSTOM_RESOURCE_DEFINITIONS, definition);
+    let ships = |version: &str| {
+        let types = cluster.registry.types();
+        types.find("example.org", version, "ships").expect("type")
+    };
+    let object = |name: &str, owners: Value| {
+        let metadata = json!({"name": name, "ownerReferences": owners});
+        cluster.create(ships("v1"), json!({"metadata": metadata}))
+    };
+    let reference = |owner: &Value| {
+        json!({
+            "apiVersion": "example.org/v1",
+            "kind": "Ship",
+            "name": owner["metadata"]["name"],
+            "uid": owner["metadata"]["uid"],
+            "blockOwnerDeletion": true,
+        })
+    };
+    let (one, other) = (object("one", json!([])), object("other", json!([])));
+    object("own", json!([reference(&one)]));
+    object("shared", json!([reference(&one), reference(&other)]));
+    let patch = json!({"spec": {"versions": versions("v2")}});
+    let name = "ships.example.org";
+    cluster.patch(&CUSTOM_RESOURCE_DEFINITIONS, name, Part::Main, patch);
+    let ships = ships("v2");
+    assert!(cluster.registry.get(&scope(ships), "one").is_err());
+
+    let options = DeleteOptions {
+        propagation: Propagation::Foreground,
+        ..DeleteOptions::default()
+    };
+    let deleted = cluster.registry.delete(&scope(ships), "one", &options);
+    deleted.expect("delete");
+    cluster.settle();
+    let left = |name: &str| {
+        let result = cluster.registry.get(&scope(ships), name);
+        result.is_err_and(|error| error.code != 404)
+    };
+    assert_eq!(
+        ["one", "other", "own", "shared"].map(left),
+        [false, true, false, true]
+    );
 }

@@ -365,6 +365,10 @@ impl Worker {
                         continue;
                     }
                     if observed.sandboxes.is_empty() {
+                        if !["", "linux"].contains(&text(&pod, &["spec", "os", "name"])) {
+                            let message = "the OS field does not match the OS of the node";
+                            return self.reject(&pod, "PodOSNotSupported", message).await;
+                        }
                         if let Some(condition) = pressure::refuses(&self.node, &pod) {
                             let message = format!("The node had condition: [{condition}]. ");
                             return self.reject(&pod, "Evicted", &message).await;

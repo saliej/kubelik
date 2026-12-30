@@ -107,7 +107,7 @@ impl Registry {
             },
         });
         let answer = self.call(&webhook["clientConfig"], &question, TIMEOUT);
-        let mut answer = answer.map_err(failed)?;
+        let mut answer = answer.map_err(|error| error.describe(failed))?;
         check_answer(&question, &answer, version == "v1").map_err(failed)?;
         let converted = answer["response"]["convertedObjects"].take();
         let Value::Array(converted) = converted else {

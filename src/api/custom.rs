@@ -475,6 +475,11 @@ pub(super) fn prepare(definition: &mut Value) {
         "storedVersions": [],
     });
     remember_version(definition);
+    protect(definition);
+}
+
+/// Let a definition wait for the removal of its objects.
+pub(super) fn protect(definition: &mut Value) {
     if let Some(metadata) = object_mut(definition, "metadata") {
         let finalizers = metadata.entry("finalizers").or_insert_with(|| json!([]));
         if finalizers.is_null() {

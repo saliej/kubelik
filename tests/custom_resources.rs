@@ -716,3 +716,24 @@ fn users_choose_columns_and_fields() {
     }
     assert!(Filter::parse(scope.resource, "", "spec.size=1").is_err());
 }
+
+#[test]
+fn a_definition_always_waits_for_its_objects() {
+    let fixture = Fixture::new();
+    let widgets = fixture.widgets("v1");
+    fixture.create(&widgets, widget("one")).expect("create");
+    let patch = json!({"metadata": {"finalizers": null}});
+    let changed = fixture.patch(&definitions(), NAME, Part::Main, &patch);
+    let changed = changed.expect("patch");
+    assert_eq!(changed["metadata"]["finalizers"], Value::Null);
+    let options = DeleteOptions::default();
+    let deleted = fixture.registry.delete(&definitions(), NAME, &options);
+    deleted.expect("delete");
+    assert!(fixture.registry.get(&definitions(), NAME).is_err());
+    let types = fixture.registry.types();
+    assert!(types.find(GROUP, "v1", "widgets").is_none());
+    // There is nothing that a new definition could bring back.
+    fixture.create(&definitions(), definition()).expect("again");
+    let widgets = fixture.widgets("v1");
+    assert!(fixture.registry.get(&widgets, "one").is_err());
+}

@@ -1531,7 +1531,7 @@ fn evictions_respect_budgets() {
     set_status(PODS, &json!({"phase": "Running", "conditions": ready}));
     let budget = format!("{budgets}/web");
     let healthy = || server.get(Some("admin"), &budget).json()["status"]["currentHealthy"].clone();
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + LIMIT;
     while healthy() != 1 {
         assert!(Instant::now() < end, "the budget is not updated");
         std::thread::sleep(Duration::from_millis(20));
@@ -1549,7 +1549,40 @@ fn evictions_respect_budgets() {
         refused.json()["details"]["causes"][0]["reason"],
         "DisruptionBudget"
     );
-    let deleted = server.send(Some("admin"), "DELETE", &budget, "", "");
+
+    // A deletion that is refused does not use up the budget.
+    let merge = "Content-Type: application/merge-patch+json\r\n";
+    let body = json!({"spec": {"minAvailable": 0}}).to_string();
+    let changed = server.send(Some("admin"), "PATCH", &budget, merge, &body);
+    assert_eq!(changed.status, 200);
+    let get_status = || server.get(Some("admin"), &budget).json()["status"].clone();
+    while get_status()["disruptionsAllowed"] != 1 {
+        assert!(Instant::now() < end, "the budget is not updated");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let group = "/apis/admissionregistration.k8s.io/v1";
+    let policy = json!({"metadata": {"name": "keep"}, "spec": {
+        "matchConstraints": {"resourceRules": [{
+            "operations": ["DELETE"],
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "resources": ["pods"],
+        }]},
+        "validations": [{"expression": "false", "message": "keep it"}],
+    }});
+    let path_of = |plural: &str| format!("{group}/{plural}");
+    let policies = path_of("validatingadmissionpolicies");
+    assert_eq!(server.create(&policies, &policy).status, 201);
+    let binding = json!({
+        "metadata": {"name": "keep"},
+        "spec": {"policyName": "keep", "validationActions": ["Deny"]},
+    });
+    let bindings = path_of("validatingadmissionpolicybindings");
+    assert_eq!(server.create(&bindings, &binding).status, 201);
+    let refused = evict();
+    assert!(refused.body.contains("keep it"), "{}", refused.body);
+    assert_eq!(get_status()["disruptedPods"], Value::Null);
+    let deleted = server.request(Some("admin"), "DELETE", &format!("{bindings}/keep"));
     assert_eq!(deleted.status, 200);
     assert_eq!(evict().status, 201);
 }
@@ -1862,13 +1895,114 @@ fn a_damaged_datastore_is_replaced_at_the_next_start() {
     );
 }
 
-#[test]
-fn changes_are_in_the_audit_log() {
-    let setup = Setup::new();
+fn log_changes(setup: &Setup) {
     let config = setup.dir.path().join(".config/konex");
     fs::create_dir_all(&config).expect("create directory");
     let content = r#"{"schemaVersion": 1, "auditLog": "changes"}"#;
     fs::write(config.join("config.json"), content).expect("write");
+}
+
+/// A configuration with one webhook.
+fn hook(name: &str, url: &str, changes: &Value) -> Value {
+    let mut hook = json!({
+        "name": format!("{name}.example.org"),
+        "sideEffects": "None",
+        "admissionReviewVersions": ["v1"],
+        "clientConfig": {"url": url},
+    });
+    for (key, value) in changes.as_object().expect("object") {
+        hook[key] = value.clone();
+    }
+    json!({"metadata": {"name": name}, "webhooks": [hook]})
+}
+
+const HOOKS: &str = "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations";
+
+#[test]
+fn a_client_cannot_hide_a_change() {
+    let setup = Setup::new();
+    log_changes(&setup);
+    let server = setup.start();
+    // It accepts connections, but does not answer.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("https://{}/", listener.local_addr().expect("address"));
+    let slow = json!({
+        "failurePolicy": "Ignore",
+        "timeoutSeconds": 2,
+        "rules": [{
+            "operations": ["CREATE"],
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "resources": ["configmaps"],
+        }],
+    });
+    assert_eq!(server.create(HOOKS, &hook("slow", &url, &slow)).status, 201);
+    let maps = "/api/v1/namespaces/default/configmaps";
+    let body = json!({"metadata": {"name": "ghost"}}).to_string();
+    let mut connection = server.connect(Some((server.pki.as_path(), "admin")));
+    let length = body.len();
+    write!(
+        connection,
+        "POST {maps} HTTP/1.1\r\nHost: test\r\nContent-Length: {length}\r\n{JSON}\r\n{body}"
+    )
+    .expect("send");
+    connection.flush().expect("flush");
+    listener.accept().expect("question");
+    drop(connection);
+    let log = setup.data_dir().join("audit/audit.log");
+    let end = Instant::now() + LIMIT;
+    while !fs::read_to_string(&log).expect("read").contains("ghost") {
+        assert!(Instant::now() < end, "the change is not in the log");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let path = format!("{maps}/ghost");
+    assert_eq!(server.get(Some("admin"), &path).status, 200);
+}
+
+#[test]
+fn deletions_have_warnings() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let group = "/apis/admissionregistration.k8s.io/v1";
+    let policy = json!({"metadata": {"name": "keep"}, "spec": {
+        "matchConstraints": {"resourceRules": [{
+            "operations": ["DELETE"],
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "resources": ["configmaps", "pods"],
+        }]},
+        "validations": [{"expression": "false", "message": "somebody needs this"}],
+    }});
+    let path = format!("{group}/validatingadmissionpolicies");
+    assert_eq!(server.create(&path, &policy).status, 201);
+    let binding = json!({
+        "metadata": {"name": "keep"},
+        "spec": {"policyName": "keep", "validationActions": ["Warn"]},
+    });
+    let path = format!("{group}/validatingadmissionpolicybindings");
+    assert_eq!(server.create(&path, &binding).status, 201);
+    let maps = "/api/v1/namespaces/default/configmaps";
+    let map = json!({"metadata": {"name": "a"}});
+    assert_eq!(server.create(maps, &map).status, 201);
+    let deleted = server.request(Some("admin"), "DELETE", &format!("{maps}/a"));
+    assert_eq!(deleted.status, 200);
+    assert!(
+        deleted.head.contains("somebody needs this"),
+        "{}",
+        deleted.head
+    );
+    assert!(deleted.head.contains("cache-control: no-cache, private"));
+    assert_eq!(server.create(PODS, &pod("web")).status, 201);
+    let eviction = json!({"kind": "Eviction", "metadata": {"name": "web"}});
+    let evicted = server.create(&format!("{PODS}/web/eviction"), &eviction);
+    assert_eq!(evicted.status, 201);
+    assert_eq!(evicted.head.matches("somebody needs this").count(), 1);
+}
+
+#[test]
+fn changes_are_in_the_audit_log() {
+    let setup = Setup::new();
+    log_changes(&setup);
     let server = setup.start();
     let labels = json!({"pod-security.kubernetes.io/audit": "restricted"});
     let namespace = json!({"metadata": {"name": "a", "labels": labels}});
@@ -1932,6 +2066,8 @@ fn changes_are_in_the_audit_log() {
     assert!(violations.contains("restricted:latest"), "{violations}");
     let conflict = &events[3]["responseStatus"];
     assert_eq!(conflict["reason"], "AlreadyExists");
+    // It could repeat a value.
+    assert_eq!(conflict["message"], Value::Null);
     let refused = &events[4];
     assert_eq!(
         refused["annotations"]["authorization.k8s.io/decision"],
@@ -2127,4 +2263,27 @@ fn a_broken_version_is_replaced_by_the_previous_one() {
     assert!(output.contains("is back"), "{output}");
     assert!(fs::read(bin.join("knx")).expect("read") == own);
     drop(setup.start());
+}
+
+#[test]
+fn keys_stay_without_a_datastore() {
+    let setup = Setup::new();
+    let server = setup.start();
+    server.signal("TERM");
+    server.wait();
+    for name in ["konex.db", "konex.db-wal", "konex.db-shm"] {
+        let _ = fs::remove_file(setup.data_dir().join(name));
+    }
+    let names = || {
+        let files = fs::read_dir(setup.data_dir()).expect("directory");
+        let names = files.map(|file| file.expect("file").file_name());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let (code, _, error) = knx(&setup, &["cert", "rotate", "--all"]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("konex.db"), "{error}");
+    assert_eq!(names(), before);
 }

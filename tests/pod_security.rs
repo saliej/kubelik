@@ -169,3 +169,33 @@ fn labels_of_namespaces_are_checked() {
     let relaxed = json!({"enforce": "privileged"});
     assert_eq!(fixture.label(&relaxed).expect("label"), [""; 0]);
 }
+
+#[test]
+fn another_system_does_not_avoid_the_policy() {
+    let fixture = Fixture::new(&json!({"enforce": "restricted"}));
+    let container =
+        |security: Value| json!([{"name": "c", "image": "one", "securityContext": security}]);
+    let windows = |security: Value| {
+        json!({
+            "os": {"name": "windows"},
+            "securityContext": {"runAsNonRoot": true},
+            "containers": container(security),
+        })
+    };
+    let security =
+        json!({"allowPrivilegeEscalation": true, "capabilities": {"add": ["SYS_ADMIN"]}});
+    let error = fixture.create(&PODS, pod("bad", &windows(security)));
+    let error = error.expect_err("refusal").message;
+    for key in ["allowPrivilegeEscalation", "capabilities"] {
+        let text = format!(
+            "spec.containers[0].securityContext.{key}: Forbidden: cannot be set for a windows pod"
+        );
+        assert!(error.contains(&text), "{error}");
+    }
+    let good = fixture.create(&PODS, pod("good", &windows(json!({}))));
+    good.expect("without settings for Linux");
+    let mut other = windows(json!({}));
+    other["os"]["name"] = "plan9".into();
+    let error = fixture.create(&PODS, pod("other", &other));
+    assert_eq!(error.expect_err("refusal").code, 422);
+}

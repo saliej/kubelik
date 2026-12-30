@@ -339,3 +339,40 @@ fn costs_are_limited() {
     let error = evaluate(&doubled).expect_err("too large");
     assert_eq!(error, "operation cancelled: actual cost limit exceeded");
 }
+
+#[test]
+fn time_follows_the_cost() {
+    let environment = Environment {
+        variables: vec![("self", Type::Any(UNKNOWN))],
+        objects: &[],
+    };
+    // Each of these did much more than it counted.
+    for (value, source) in [
+        (
+            json!(vec![1; 60_000]),
+            "self.all(x, self.exists(y, true)) && self.all(x, x == 1)",
+        ),
+        (
+            json!("a".repeat(1_000_000)),
+            "lists.range(9000).all(i, self.charAt(size(self) - 1) == 'a')",
+        ),
+        (
+            json!("\u{e4}".repeat(1_000_000)),
+            "lists.range(9000).all(i, self.charAt(size(self) - 1) == 'a')",
+        ),
+        (
+            json!(vec!["a"; 60_000]),
+            "lists.range(60000).all(i, size(self) > 0 && self[0] == 'a')",
+        ),
+    ] {
+        let value = Value::from_json(&value);
+        let program = Program::compile(source, &environment).expect(source);
+        let start = std::time::Instant::now();
+        let _ = program.evaluate(&[("self", value)], CALL_LIMIT);
+        let time = start.elapsed();
+        assert!(
+            time < std::time::Duration::from_secs(10),
+            "{source}: {time:?}"
+        );
+    }
+}

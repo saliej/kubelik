@@ -870,15 +870,22 @@ on_text!(
     Ok(Value::text(text.trim().to_owned()))
 );
 on_text!(quote, [Text(text, _)], Ok(Value::text(text::quote(text))));
-on_text!(char_at, [Text(text, count), Int(index)], {
-    match usize::try_from(*index) {
-        Ok(index) if index <= *count => {
-            let found = text.chars().nth(index);
-            Ok(Value::text(found.map(String::from).unwrap_or_default()))
-        }
-        _ => Err(Failure::new(format!("index out of range: {index}"))),
-    }
-});
+
+fn char_at(meter: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
+    let [Text(text, count), Int(index)] = arguments else {
+        return Err(wrong());
+    };
+    let at = usize::try_from(*index).ok().filter(|at| at <= count);
+    let at = at.ok_or_else(|| Failure::new(format!("index out of range: {index}")))?;
+    let found = if text.len() == *count {
+        text.as_bytes().get(at).map(|byte| char::from(*byte))
+    } else {
+        // Only going through the text finds the position.
+        meter.charge(at as u64 / 10)?;
+        text.chars().nth(at)
+    };
+    Ok(Value::text(found.map(String::from).unwrap_or_default()))
+}
 
 fn substring(_: &mut Meter, arguments: &[Value]) -> Result<Value, Failure> {
     let (text, count, start, end) = match arguments {

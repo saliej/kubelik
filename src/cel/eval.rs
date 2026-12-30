@@ -176,9 +176,8 @@ impl Evaluator<'_, '_> {
         for argument in target.into_iter().chain(arguments) {
             values.push(self.evaluate(argument)?);
         }
-        let sizes = |values: &[Value]| -> Vec<_> { values.iter().map(sizes).collect() };
         if let Some(run) = library::comparison(name) {
-            let cost = library::Cost::Shorter.amount(&sizes(&values), 1);
+            let cost = library::Cost::Shorter.amount(&sizes(&values, false), 1);
             self.meter.charge(cost)?;
             return run(self.meter, &values);
         }
@@ -190,9 +189,10 @@ impl Evaluator<'_, '_> {
         });
         let form = form.ok_or_else(wrong)?;
         // Most costs are known before, which prevents the work.
-        self.meter.check(form.cost.amount(&sizes(&values), 0))?;
+        let sizes = sizes(&values, matches!(form.cost, library::Cost::Contents(_)));
+        self.meter.check(form.cost.amount(&sizes, 0))?;
         let result = (form.run)(self.meter, &values)?;
-        let cost = form.cost.amount(&sizes(&values), result.size());
+        let cost = form.cost.amount(&sizes, result.size());
         self.meter.charge(cost)?;
         Ok(result)
     }
@@ -214,24 +214,21 @@ impl Evaluator<'_, '_> {
         let (start, step) = parts.kind.costs();
         self.meter.charge(start)?;
         let has_two = parts.names.1.is_some();
-        // The items are cheap to copy, but there can be many of them.
-        let items: Vec<(Value, Option<Value>)> = match &range {
+        // One after another, because the first one can be enough.
+        let items: Box<dyn Iterator<Item = (Value, Option<Value>)>> = match &range {
             Value::List(list) => {
                 let items = list.items.iter().cloned();
                 if has_two {
                     let index = |index| i64::try_from(index).unwrap_or(i64::MAX);
                     let pairs = items.enumerate();
-                    pairs
-                        .map(|(at, item)| (Value::Int(index(at)), Some(item)))
-                        .collect()
+                    Box::new(pairs.map(move |(at, item)| (Value::Int(index(at)), Some(item))))
                 } else {
-                    items.map(|item| (item, None)).collect()
+                    Box::new(items.map(|item| (item, None)))
                 }
             }
             Value::Map(entries) => {
                 let entries = entries.iter();
-                let pairs = entries.map(|(key, value)| (key.value(), Some(value.clone())));
-                pairs.collect()
+                Box::new(entries.map(|(key, value)| (key.value(), Some(value.clone()))))
             }
             _ => return Err(wrong()),
         };
@@ -239,9 +236,9 @@ impl Evaluator<'_, '_> {
             LoopKind::All | LoopKind::Exists => {
                 let is_all = parts.kind == LoopKind::All;
                 let mut problem = None;
-                for item in &items {
+                for item in items {
                     self.meter.charge(step)?;
-                    let result = self.step(parts, &parts.body, item);
+                    let result = self.step(parts, &parts.body, &item);
                     match result.and_then(|value| bool_of(&value)) {
                         Ok(value) if value == is_all => {}
                         Ok(value) => return Ok(Value::Bool(value)),
@@ -253,21 +250,21 @@ impl Evaluator<'_, '_> {
             }
             LoopKind::ExistsOne => {
                 let mut count = 0;
-                for item in &items {
+                for item in items {
                     self.meter.charge(step)?;
-                    let result = self.step(parts, &parts.body, item)?;
+                    let result = self.step(parts, &parts.body, &item)?;
                     count += u64::from(bool_of(&result)?);
                 }
                 Ok(Value::Bool(count == 1))
             }
             LoopKind::Filter => {
                 let mut kept = Vec::new();
-                for item in &items {
+                for item in items {
                     // Only an item that is kept makes the list longer.
                     self.meter.charge(1)?;
-                    if bool_of(&self.step(parts, &parts.body, item)?)? {
+                    if bool_of(&self.step(parts, &parts.body, &item)?)? {
                         self.meter.charge(step - 1)?;
-                        kept.push(item.0.clone());
+                        kept.push(item.0);
                     }
                 }
                 Ok(match &range {
@@ -280,22 +277,22 @@ impl Evaluator<'_, '_> {
             }
             LoopKind::Map => {
                 let mut results = Vec::new();
-                for item in &items {
-                    if self.is_kept(parts, item)? {
+                for item in items {
+                    if self.is_kept(parts, &item)? {
                         self.meter.charge(step)?;
-                        results.push(self.step(parts, &parts.body, item)?);
+                        results.push(self.step(parts, &parts.body, &item)?);
                     }
                 }
                 Ok(Value::list(results))
             }
             LoopKind::TransformMap | LoopKind::TransformEntries => {
                 let mut entries = BTreeMap::new();
-                for item in &items {
-                    if !self.is_kept(parts, item)? {
+                for item in items {
+                    if !self.is_kept(parts, &item)? {
                         continue;
                     }
                     self.meter.charge(step)?;
-                    let result = self.step(parts, &parts.body, item)?;
+                    let result = self.step(parts, &parts.body, &item)?;
                     let new = match (parts.kind, &result) {
                         (LoopKind::TransformEntries, Value::Map(entries)) => {
                             let entries = entries.iter();
@@ -318,7 +315,7 @@ impl Evaluator<'_, '_> {
                 Ok(Value::Map(Arc::new(entries)))
             }
             LoopKind::SortBy => {
-                let mut pairs = Vec::with_capacity(items.len());
+                let mut pairs = Vec::new();
                 for item in items {
                     self.meter.charge(step)?;
                     pairs.push((self.step(parts, &parts.body, &item)?, item.0));
@@ -339,10 +336,11 @@ impl Evaluator<'_, '_> {
     }
 }
 
-/// The size of a value and of its items, on average.
-fn sizes(value: &Value) -> (u64, u64) {
-    let item = match value {
-        Value::List(list) if !list.items.is_empty() => {
+/// The sizes of values and of their items, on average. The second one is only there if the cost
+/// depends on it, because it needs time.
+fn sizes(values: &[Value], with_items: bool) -> Vec<(u64, u64)> {
+    let of_items = |value: &Value| match value {
+        Value::List(list) if with_items && !list.items.is_empty() => {
             let texts = list.items.iter().map(|item| match item {
                 Value::Text(..) | Value::Bytes(_) => item.size(),
                 _ => 0,
@@ -351,7 +349,10 @@ fn sizes(value: &Value) -> (u64, u64) {
         }
         _ => 0,
     };
-    (value.size(), item)
+    let values = values.iter();
+    values
+        .map(|value| (value.size(), of_items(value)))
+        .collect()
 }
 
 /// The value of a part that can be missing.

@@ -744,3 +744,32 @@ fn wrong_policies_are_refused() {
         assert_eq!(details["causes"][0]["field"], expected);
     }
 }
+
+#[test]
+fn unknown_fields_of_clients_do_not_matter_to_policies() {
+    let fixture = Fixture::new();
+    let create = |name: &str| {
+        let document = json!({"metadata": {"name": name}, "data": {"a": "b"}, "other": 1});
+        let maps = scope(&CONFIG_MAPS);
+        let ignore = FieldValidation::Ignore;
+        fixture.registry.create(&maps, document, ignore)
+    };
+    create("one").expect("without a policy");
+    let expression = "Object{metadata: Object.metadata{labels: {'x': 'y'}}}";
+    let mutation = json!({
+        "patchType": "ApplyConfiguration",
+        "applyConfiguration": {"expression": expression},
+    });
+    fixture.mutate("labels", &json!({"mutations": [mutation]}), &json!({}));
+    let created = create("two").expect("with a policy").object;
+    assert_eq!(created["metadata"]["labels"]["x"], "y");
+    let patch = json!({"data": {"a": "c"}});
+    let changed = fixture.patch(&CONFIG_MAPS, "one", &patch).expect("patch");
+    assert_eq!(changed["metadata"]["labels"]["x"], "y");
+    // But a policy cannot add one.
+    let added = "[JSONPatch{op: 'add', path: '/wrong', value: 'x'}]";
+    let mutation = json!({"patchType": "JSONPatch", "jsonPatch": {"expression": added}});
+    fixture.mutate("wrong", &json!({"mutations": [mutation]}), &json!({}));
+    let error = create("three").expect_err("refusal").message;
+    assert!(error.contains("unknown field \"wrong\""), "{error}");
+}

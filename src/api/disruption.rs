@@ -124,6 +124,11 @@ impl Registry {
             "metadata": {"name": name, "namespace": scope.namespace},
         });
         self.admit("CREATE", scope, name, "eviction", eviction)?;
+        let mut options = options.clone();
+        // A webhook that refuses the deletion must not use up the budget.
+        if let Some(admitted) = self.admit_deletion(scope, name, &options)? {
+            options = admitted;
+        }
         let pod = self.get(scope, name)?;
         let phase = text(&pod, &["status", "phase"]);
         // Nobody uses such Pods.
@@ -144,10 +149,9 @@ impl Registry {
             let validation = FieldValidation::Ignore;
             self.patch(scope, name, Part::Status, kind, &condition, validation)?;
         }
-        let mut options = options.clone();
         let uid = || text(&pod, &["metadata", "uid"]).to_owned();
         options.uid.get_or_insert_with(uid);
-        self.delete(scope, name, &options)?;
+        self.delete_admitted(scope, name, &options)?;
         Ok(())
     }
 

@@ -207,6 +207,10 @@ pub(super) fn finish_restore(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
 /// The caller must hold the lock.
 pub(crate) fn rotate_keys(path: &Path) -> Result<PathBuf, StoreError> {
     finish_restore(path)?;
+    if is_lost(path)? {
+        // The keys belong to a datastore that has to come back first.
+        return Err(StoreError::io(path)(ErrorKind::NotFound.into()));
+    }
     let (keys, pending_keys) = keys_of(path);
     let mut ring = Keyring::load(&keys)?.unwrap_or_default();
     ring.rotate()?;

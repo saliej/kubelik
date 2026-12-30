@@ -167,6 +167,7 @@ pub(super) fn client(state: &AppState, request: &Request) -> Arc<Registry> {
         identity: identity.map_or_else(|| Arc::new(Identity::anonymous()), Arc::clone),
         authorizer: state.authorizer.clone(),
         notes: request.extensions().get().cloned().unwrap_or_default(),
+        is_internal: false,
     };
     Arc::new(state.registry.for_client("", requester))
 }
@@ -209,6 +210,7 @@ async fn handle_objects(
         identity: identity.clone(),
         authorizer: state.authorizer.clone(),
         notes,
+        is_internal: false,
     };
     state.registry = Arc::new(state.registry.for_client(&manager, requester));
     let part = match subresource.as_deref() {
@@ -650,7 +652,7 @@ fn written_response(
     response
 }
 
-fn warn(response: &mut Response, warning: &str) {
+pub(super) fn warn(response: &mut Response, warning: &str) {
     // 299 is the code for miscellaneous warnings.
     let text = warning.replace('\\', "\\\\").replace('"', "\\\"");
     if let Ok(value) = HeaderValue::from_str(&format!("299 - \"{text}\"")) {

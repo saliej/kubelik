@@ -73,7 +73,7 @@ impl Audit {
         })))
     }
 
-    pub(super) fn begin(self: &Arc<Self>, types: &Types, request: &Request) -> Entry {
+    pub(super) fn begin(self: &Arc<Self>, types: &Types, request: &Request, notes: Notes) -> Entry {
         let uri = request.uri();
         let peer = request.extensions().get::<Peer>();
         let peers = peer.map(|peer| peer.0.ip().to_canonical().to_string());
@@ -85,7 +85,7 @@ impl Audit {
         let api_version = shown.map_or("", |resource| resource.version());
         Entry {
             audit: self.clone(),
-            notes: Notes::new(),
+            notes,
             action: resources::action(types, request.method(), uri),
             api_version,
             event: json!({
@@ -103,11 +103,6 @@ impl Audit {
 }
 
 impl Entry {
-    /// What the API can add to the event.
-    pub(super) fn notes(&self) -> Notes {
-        self.notes.clone()
-    }
-
     /// Write the event unless nobody wants it. The user is `None` if a token is not valid.
     pub(super) fn finish(
         mut self,
@@ -117,7 +112,9 @@ impl Entry {
         is_long: bool,
     ) {
         let code = response.status().as_u16();
-        if !(self.audit.includes_reads || code == 403 || self.is_change() && code != 401) {
+        // Anybody could fill the log with these.
+        let is_unknown = code == 401 && user.is_none_or(Identity::is_anonymous);
+        if !(self.audit.includes_reads || code == 403 || self.is_change() && !is_unknown) {
             return;
         }
         let (name, mut annotations) = self.notes.take();
@@ -131,7 +128,10 @@ impl Entry {
         if let Some(failure) = response.extensions().get::<Failure>() {
             status["status"] = "Failure".into();
             status["reason"] = failure.reason.into();
-            status["message"] = failure.message.clone().into();
+            // A message can repeat the value of a field.
+            if !self.is_secret() {
+                status["message"] = failure.message.clone().into();
+            }
         }
         let stage = if is_long {
             "ResponseStarted"
@@ -163,6 +163,19 @@ impl Entry {
         !["get", "list", "watch"].contains(&&*self.action.verb)
             && !NOISE.contains(&&**resource)
             && !REVIEWS.iter().any(|review| review.plural == resource)
+    }
+
+    fn is_secret(&self) -> bool {
+        let Target::Resource {
+            group, resource, ..
+        } = &self.action.target
+        else {
+            return false;
+        };
+        let plural = resource
+            .split_once('/')
+            .map_or(&**resource, |(plural, _)| plural);
+        group.is_empty() && plural == "secrets"
     }
 
     fn object(&self, new_name: &str) -> Option<Value> {

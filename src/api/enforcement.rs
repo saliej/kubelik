@@ -13,9 +13,8 @@ use super::fields::{self, Shape};
 use super::policies::{self, Evaluation, Mutation, PARAMS, Policy};
 use super::selector::matches_labels;
 use super::{
-    ApiError, FieldValidation, Filter, MUTATING_POLICIES, MUTATING_POLICY_BINDINGS, NAMESPACES,
-    Part, Registry, Resource, Scope, VALIDATING_POLICIES, VALIDATING_POLICY_BINDINGS, patch,
-    schema,
+    ApiError, Filter, MUTATING_POLICIES, MUTATING_POLICY_BINDINGS, NAMESPACES, Part, Registry,
+    Resource, Scope, VALIDATING_POLICIES, VALIDATING_POLICY_BINDINGS, patch, schema,
 };
 use crate::auth::access::{Action, Target};
 use crate::cel::{self, Failure};
@@ -565,12 +564,14 @@ impl Registry {
                 other => other.map_err(|problem| format!("JSON Patch: {}", problem.message)),
             },
         };
+        let before = object.clone();
         let result = self.edit(
             request,
             resource,
             object,
             &|object| apply(object).map_err(ApiError::bad_request),
-            &|object| finish(object, FieldValidation::Strict),
+            // The policy is not responsible for unknown fields that were there before.
+            &|object| finish(object, Some(&before)),
         );
         result.map_err(|error| error.message)
     }
@@ -790,6 +791,7 @@ mod tests {
     use super::super::Requester;
     use super::super::{CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES};
     use super::*;
+    use crate::api::FieldValidation;
     use crate::audit::Notes;
     use crate::auth::Identity;
     use crate::datastore::Store;
@@ -810,6 +812,7 @@ mod tests {
             identity: Arc::new(Identity::new("jane".to_owned(), Vec::new())),
             authorizer: Arc::default(),
             notes: Notes::default(),
+            is_internal: false,
         };
         let jane = registry.for_client("test", requester);
         let policy = json!({
@@ -881,7 +884,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp directory");
         let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
         let registry = Registry::new(store).expect("create registry");
-        let notes = Notes::new();
+        let notes = Notes::new(true);
         let requester = Requester {
             notes: notes.clone(),
             ..Requester::internal("test")

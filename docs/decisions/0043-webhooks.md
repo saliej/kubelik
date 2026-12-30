@@ -24,8 +24,12 @@ certificate must come from the authority in `caBundle`. A certificate that is in
 accepted, because many webhooks create one that signs itself.
 
 **Conversion.** Webhooks can also convert custom objects between versions. The server asks once for a whole list or
-a batch of changes. The controllers that delete objects read them as they are stored, so that a broken webhook can
-neither stop the garbage collection nor keep a namespace.
+a batch of changes. The controllers that delete objects read and change them as they are stored, so that a broken
+webhook can neither stop the garbage collection nor keep a namespace.
+
+**Limits.** At most 256 requests of clients wait for webhooks at the same time, and others get the code 429. A
+webhook that did not answer in time does not get questions about changes by the server itself for 30 seconds, and
+its `failurePolicy` decides. Otherwise, one that is gone would delay all controllers with every change.
 
 **Safety.** Configurations of webhooks and policies are exempt from them, so that a broken one can always be removed.
 

@@ -1659,7 +1659,7 @@ port_is_closed() { ! (exec 3<>/dev/tcp/127.0.0.1/6443) 2>/dev/null; }
 
 # confined_pod_runs: check that containers have the AppArmor profile of the runtime.
 confined_pod_runs() {
-    pod_succeeds confined 'grep "cri-containerd.*enforce" /proc/self/attr/current'
+    pod_succeeds confined 'grep cri-containerd.*enforce /proc/self/attr/current'
 }
 
 # profile_is_missing: check that the doctor explains why Pods cannot run, and add the profile from the
