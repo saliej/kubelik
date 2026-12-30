@@ -5,7 +5,7 @@ use regex::{Error, Regex, RegexBuilder};
 /// Patterns can come from anybody who may create types.
 const MAX_SIZE: usize = 4 * 1024 * 1024;
 
-pub(super) fn compile(pattern: &str) -> Result<Regex, Error> {
+pub(crate) fn compile(pattern: &str) -> Result<Regex, Error> {
     let translated = translate(pattern);
     RegexBuilder::new(&translated).size_limit(MAX_SIZE).build()
 }

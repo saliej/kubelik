@@ -8,6 +8,7 @@ pub mod agent;
 pub mod api;
 pub mod auth;
 mod backup;
+mod cel;
 pub mod cli;
 mod client;
 pub mod config;

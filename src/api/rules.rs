@@ -9,6 +9,7 @@ use super::custom::{Definition, Types};
 use super::error::Cause;
 use super::resource::Resource;
 use super::structural::{self, Schema};
+use super::validations;
 use super::{ApiError, FieldValidation, check_fields, report_fields};
 
 /// A type as it is at the start of a request.
@@ -92,7 +93,13 @@ impl Rules {
 
     pub(super) fn validate(&self, new: &Value, old: Option<&Value>, causes: &mut Vec<Cause>) {
         match self.schema() {
-            Some(schema) => schema.validate(new, old, "", causes),
+            Some(schema) => {
+                schema.validate(new, old, "", causes);
+                // Rules rely on the types of the values.
+                if causes.is_empty() {
+                    validations::validate(schema, new, old, causes);
+                }
+            }
             None => (self.resource.validate)(new, causes),
         }
     }

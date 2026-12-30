@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use super::document::{items, text, unknown_fields};
 use super::error::Cause;
+use super::validations::{self, Rules};
 use super::{format, regular};
 
 /// What identifies an object is always there, whatever the schema says.
@@ -102,6 +103,20 @@ pub(super) struct Schema {
     pub default: Option<Value>,
     pub merge: Merge,
     checks: Option<Box<Checks>>,
+    pub rules: Option<Box<Rules>>,
+    /// Whether this or something in it has rules.
+    pub has_rules: bool,
+}
+
+/// What a schema says about the size of values.
+pub(super) struct Limits {
+    pub format: String,
+    pub length: Option<u64>,
+    /// The length of the longest possible value, if only some are possible.
+    pub option: Option<u64>,
+    pub items: Option<u64>,
+    pub properties: Option<u64>,
+    pub required: Vec<String>,
 }
 
 /// Rules for values that do not change the form of the object.
@@ -145,7 +160,7 @@ const UNSUPPORTED: [&str; 8] = [
     "uniqueItems",
 ];
 /// Fields that say more than which values are allowed.
-const STRUCTURE: [&str; 11] = [
+const STRUCTURE: [&str; 12] = [
     "additionalProperties",
     "default",
     "description",
@@ -157,6 +172,7 @@ const STRUCTURE: [&str; 11] = [
     "x-kubernetes-list-type",
     "x-kubernetes-map-type",
     "x-kubernetes-preserve-unknown-fields",
+    "x-kubernetes-validations",
 ];
 
 fn is_empty(value: &Value) -> bool {
@@ -171,7 +187,7 @@ fn is_empty(value: &Value) -> bool {
 
 /// Read the schema of an object, and collect what is wrong with it.
 pub(super) fn parse(source: &Value, path: &str, causes: &mut Vec<Cause>) -> Schema {
-    let schema = read(source, path, Level::Root, causes);
+    let mut schema = read(source, path, Level::Root, causes);
     let forbidden = |field: &str, detail| Cause::forbidden(format!("{path}.{field}"), detail);
     if schema.kind != Kind::Object {
         let detail = "must be object at the root";
@@ -209,6 +225,8 @@ pub(super) fn parse(source: &Value, path: &str, causes: &mut Vec<Cause>) -> Sche
         }
     }
     if causes.is_empty() {
+        validations::compile(&mut schema, source, path, causes);
+        schema.find_rules();
         check_defaults(&schema, path, causes);
     }
     schema
@@ -545,7 +563,7 @@ fn read_checks(source: &Value, path: &str, causes: &mut Vec<Cause>) -> Option<Ch
     is_used.then_some(checks)
 }
 
-fn join(path: &str, key: &str) -> String {
+pub(super) fn join(path: &str, key: &str) -> String {
     if path.is_empty() {
         key.to_owned()
     } else {
@@ -554,6 +572,56 @@ fn join(path: &str, key: &str) -> String {
 }
 
 impl Schema {
+    /// Remember where rules are, so that they are not looked for in each object.
+    fn find_rules(&mut self) -> bool {
+        self.has_rules = self.rules.is_some();
+        for property in self.properties.values_mut() {
+            self.has_rules |= property.find_rules();
+        }
+        if let Others::Schema(others) = &mut self.others {
+            self.has_rules |= others.find_rules();
+        }
+        if let Some(items) = &mut self.items {
+            self.has_rules |= items.find_rules();
+        }
+        self.has_rules
+    }
+
+    pub(super) fn limits(&self) -> Limits {
+        let none = Checks::default();
+        let checks = self.checks.as_deref().unwrap_or(&none);
+        let options = checks.options.iter().flatten().filter_map(Value::as_str);
+        Limits {
+            format: checks.format.clone().unwrap_or_default(),
+            length: checks.length[1],
+            option: options.map(|option| option.len() as u64).max(),
+            items: checks.item_count[1],
+            properties: checks.property_count[1],
+            required: checks.required.clone(),
+        }
+    }
+
+    /// What tells an item of a list apart from the others. `None` if nothing does.
+    pub(super) fn identity(&self, item: &Value) -> Option<String> {
+        match &self.merge {
+            Merge::Set => Some(item.to_string()),
+            Merge::By(keys) => {
+                let keys = keys.iter().map(|key| item[key].to_string());
+                Some(keys.collect::<Vec<_>>().join(","))
+            }
+            _ => None,
+        }
+    }
+
+    /// The items of an old list by their identities. Only items with keys have old values, like in
+    /// Kubernetes: an item of a set that is still there does not count as unchanged.
+    pub(super) fn correlate<'a>(&self, old: &'a [Value]) -> BTreeMap<String, &'a Value> {
+        let has_keys = matches!(self.merge, Merge::By(_));
+        let old = old.iter().filter(|_| has_keys);
+        old.filter_map(|item| Some((self.identity(item)?, item)))
+            .collect()
+    }
+
     /// The schema of a field. The second value is false if the field is unknown.
     pub(super) fn field(&self, name: &str) -> (Option<&Self>, bool) {
         match (self.properties.get(name), &self.others) {
@@ -733,24 +801,11 @@ impl Schema {
         path: &str,
         causes: &mut Vec<Cause>,
     ) {
-        let identity = |item: &Value| match &self.merge {
-            Merge::Set => Some(item.to_string()),
-            Merge::By(keys) => {
-                let keys = keys.iter().map(|key| item[key].to_string());
-                Some(keys.collect::<Vec<_>>().join(","))
-            }
-            _ => None,
-        };
-        let old: BTreeMap<_, _> = old
-            .map(items)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| Some((identity(item)?, item)))
-            .collect();
+        let old = self.correlate(old.map(items).unwrap_or_default());
         let mut seen = BTreeSet::new();
         for (index, item) in list.iter().enumerate() {
             let path = format!("{path}[{index}]");
-            let identity = identity(item);
+            let identity = self.identity(item);
             let old = identity.as_ref().and_then(|identity| old.get(identity));
             if let Some(schema) = &self.items {
                 schema.validate(item, old.copied(), &path, causes);

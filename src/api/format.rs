@@ -54,7 +54,7 @@ static PATTERNS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
 });
 
 /// Whether a text has a format. Unknown formats do not mean anything, as in upstream.
-pub(super) fn is_valid(format: &str, text: &str) -> bool {
+pub(crate) fn is_valid(format: &str, text: &str) -> bool {
     if let Some((_, pattern)) = PATTERNS.iter().find(|(name, _)| *name == format) {
         return pattern.is_match(text);
     }

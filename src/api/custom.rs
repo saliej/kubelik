@@ -130,6 +130,20 @@ pub(crate) struct Definition {
     storage: usize,
     /// No new objects can be created.
     pub(super) is_ending: bool,
+    /// Changes when the definition has to be read again.
+    revision: Value,
+}
+
+/// What the parts of a definition that matter depend on.
+fn revision(definition: &Value) -> Value {
+    let status = &definition["status"];
+    json!([
+        definition["metadata"]["uid"],
+        definition["metadata"]["generation"],
+        status["acceptedNames"],
+        has_condition(definition, "Established"),
+        is_deleting(definition),
+    ])
 }
 
 impl Definition {
@@ -180,6 +194,7 @@ impl Definition {
             versions: versions.collect(),
             storage,
             is_ending: is_deleting(definition),
+            revision: revision(definition),
         })
     }
 
@@ -304,10 +319,17 @@ pub struct Types {
 
 impl Types {
     /// Read all definitions. Those that did not change since the last time stay the same.
-    pub(super) fn new(definitions: &[Value]) -> Self {
-        let custom = definitions.iter().filter_map(Definition::read);
+    pub(super) fn new(definitions: &[Value], last: &Self) -> Self {
+        let custom = definitions.iter().filter_map(|definition| {
+            let revision = revision(definition);
+            let mut last = last.custom.iter();
+            match last.find(|last| last.revision == revision) {
+                Some(last) => Some(last.clone()),
+                None => Definition::read(definition).map(Arc::new),
+            }
+        });
         Self {
-            custom: custom.map(Arc::new).collect(),
+            custom: custom.collect(),
         }
     }
 

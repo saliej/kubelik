@@ -46,7 +46,7 @@ pub(crate) fn is_dns_subdomain(text: &str) -> bool {
 }
 
 /// Whether `text` is valid as a label value or as the last part of a label key.
-pub(super) fn is_label_value(text: &str) -> bool {
+pub(crate) fn is_label_value(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.is_empty()
         || bytes.len() <= 63
@@ -57,7 +57,7 @@ pub(super) fn is_label_value(text: &str) -> bool {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte))
 }
 
-pub(super) fn is_qualified_name(text: &str) -> bool {
+pub(crate) fn is_qualified_name(text: &str) -> bool {
     let (prefix_is_valid, name) = match text.split_once('/') {
         Some((prefix, name)) => (is_dns_subdomain(prefix), name),
         None => (true, text),

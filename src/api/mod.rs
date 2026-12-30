@@ -12,7 +12,7 @@ pub(crate) mod document;
 mod error;
 pub(crate) mod event;
 mod fields;
-mod format;
+pub(crate) mod format;
 mod helm;
 mod json_path;
 mod lease;
@@ -27,7 +27,7 @@ pub(crate) mod pod;
 mod priority;
 mod quota;
 pub(crate) mod rbac;
-mod regular;
+pub(crate) mod regular;
 mod resource;
 mod rules;
 mod runtime_class;
@@ -39,7 +39,8 @@ pub(crate) mod service_account;
 pub(crate) mod storage;
 mod structural;
 mod table;
-mod validation;
+pub(crate) mod validation;
+mod validations;
 mod workload;
 
 use std::collections::HashSet;
@@ -398,7 +399,7 @@ impl Registry {
                 object = latest;
             }
         }
-        let types = Arc::new(Types::new(&all));
+        let types = Arc::new(Types::new(&all, &self.types()));
         *self
             .locks
             .types

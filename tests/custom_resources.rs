@@ -479,6 +479,193 @@ fn namespaces_delete_custom_objects() {
     );
 }
 
+/// A definition with rules for the fields of `spec`.
+fn with_rules(place: &str, rules: Value) -> Value {
+    let mut document = definition();
+    let path = format!("/spec/versions/0/schema/openAPIV3Schema/properties/spec{place}");
+    let schema = document.pointer_mut(&path).expect("schema");
+    schema["x-kubernetes-validations"] = rules;
+    document
+}
+
+#[test]
+fn rules_are_checked_with_the_definition() {
+    let fixture = Fixture::empty();
+    let field = "properties[spec].x-kubernetes-validations[0]";
+    for (place, rule, expected) in [
+        (
+            "",
+            json!({"rule": "self.other == 1"}),
+            "undefined field 'other'",
+        ),
+        ("", json!({"rule": "self = 1"}), "Syntax error"),
+        ("", json!({"rule": "self.size"}), "must evaluate to a bool"),
+        ("", json!({}), "rule: Required value"),
+        (
+            "",
+            json!({"rule": "self.size > 1", "messageExpression": "1"}),
+            "messageExpression must evaluate to a string",
+        ),
+        (
+            "",
+            json!({"rule": "self.size > 1", "fieldPath": ".other"}),
+            "does not refer to a valid field",
+        ),
+        (
+            "",
+            json!({"rule": "true", "reason": "Other"}),
+            "Unsupported value",
+        ),
+        (
+            "",
+            json!({"rule": "self.parts.all(x, self.parts.all(y, x == y))"}),
+            "estimated rule cost exceeds budget by factor of more than 100x",
+        ),
+        (
+            "",
+            json!({"rule": "self.size > 1", "optionalOldSelf": true}),
+            "may not be set if oldSelf is not used in rule",
+        ),
+    ] {
+        let document = with_rules(place, json!([rule]));
+        let error = fixture
+            .create(&definitions(), document)
+            .expect_err(expected);
+        assert!(error.message.contains(expected), "{}", error.message);
+        assert!(error.message.contains(field), "{}", error.message);
+    }
+    // The items of a set have no old value.
+    let mut document = definition();
+    let path = "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/size";
+    *document.pointer_mut(path).expect("schema") = json!({
+        "type": "array",
+        "items": {"type": "string", "x-kubernetes-validations": [{"rule": "self == oldSelf"}]},
+    });
+    let error = fixture.create(&definitions(), document).expect_err("set");
+    assert!(
+        error.message.contains("uncorrelatable"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn objects_follow_the_rules() {
+    let fixture = Fixture::empty();
+    let rules = json!([
+        {"rule": "self.color != 'blue' || self.size > 1", "message": "blue ones are larger"},
+        {
+            "rule": "self.size < 9",
+            "messageExpression": "'%d is too large'.format([self.size])",
+            "fieldPath": ".size",
+            "reason": "FieldValueForbidden",
+        },
+        {"rule": "self.size >= oldSelf.size"},
+        {"rule": "!has(self.parts) || self.parts.all(part, part.name != 'x')"},
+        {"rule": "oldSelf.hasValue() || self.color == 'red'", "optionalOldSelf": true},
+    ]);
+    let document = with_rules("", rules);
+    fixture
+        .create(&definitions(), document)
+        .expect("definition");
+    let scope = fixture.widgets("v1");
+    let create = |spec: Value| {
+        let document = json!({"metadata": {"name": "a"}, "spec": spec});
+        fixture.create(&scope, document)
+    };
+    for (spec, expected) in [
+        (
+            json!({"color": "blue"}),
+            "spec: Invalid value: \"object\": blue ones are larger",
+        ),
+        (
+            json!({"color": "red", "size": 10}),
+            "spec.size: Forbidden: 10 is too large",
+        ),
+        (
+            json!({"color": "red", "parts": [{"name": "x"}]}),
+            "failed rule: !has(self.parts)",
+        ),
+        (
+            json!({"color": "blue", "size": 5}),
+            "failed rule: oldSelf.hasValue()",
+        ),
+    ] {
+        let error = create(spec).expect_err(expected);
+        assert_eq!(error.code, 422);
+        assert!(error.message.contains(expected), "{}", error.message);
+    }
+    create(json!({"color": "red", "size": 5})).expect("create");
+    let patch = |spec: Value| fixture.patch(&scope, "a", Part::Main, &json!({"spec": spec}));
+    let error = patch(json!({"size": 4})).expect_err("smaller");
+    assert!(
+        error
+            .message
+            .contains("failed rule: self.size >= oldSelf.size"),
+        "{}",
+        error.message
+    );
+    patch(json!({"size": 6, "color": "blue"})).expect("larger");
+
+    // Stricter rules only matter for what changes.
+    let rules = json!([{"rule": "self.color == 'red'"}, {"rule": "self.size >= oldSelf.size"}]);
+    let versions = with_rules("", rules)["spec"]["versions"].clone();
+    let change = json!({"spec": {"versions": versions}});
+    let changed = fixture.patch(&definitions(), NAME, Part::Main, &change);
+    changed.expect("change the rules");
+    let labels = json!({"metadata": {"labels": {"a": "b"}}});
+    let changed = fixture.patch(&scope, "a", Part::Main, &labels);
+    changed.expect("the spec stays the same");
+    patch(json!({"size": 7})).expect_err("the color is still wrong");
+}
+
+#[test]
+fn items_of_sets_have_no_old_values() {
+    let fixture = Fixture::empty();
+    let with_items = |items: Value| {
+        let mut document = with_rules("", json!([]));
+        let versions = document["spec"]["versions"].as_array_mut();
+        for version in versions.expect("versions") {
+            let spec = &mut version["schema"]["openAPIV3Schema"]["properties"]["spec"];
+            spec["properties"]["set"] =
+                json!({"type": "array", "x-kubernetes-list-type": "set", "items": items});
+            spec["properties"]["map"] = json!({"type": "object", "additionalProperties": items});
+        }
+        document
+    };
+    let document = with_items(json!({"type": "string"}));
+    fixture
+        .create(&definitions(), document)
+        .expect("definition");
+    let scope = fixture.widgets("v1");
+    let spec = json!({"color": "red", "set": ["x", "y"], "map": {"one": "x"}});
+    let document = json!({"metadata": {"name": "a"}, "spec": spec});
+    fixture.create(&scope, document).expect("create");
+
+    let patch = |spec: Value| fixture.patch(&scope, "a", Part::Main, &json!({"spec": spec}));
+    let rules = json!([{"rule": "self != 'x'"}]);
+    for (items, map) in [
+        (
+            json!({"type": "string", "enum": ["y", "z"]}),
+            "spec.map.two",
+        ),
+        (
+            json!({"type": "string", "maxLength": 9, "x-kubernetes-validations": rules}),
+            "spec.map[two]",
+        ),
+    ] {
+        let change = json!({"spec": {"versions": with_items(items)["spec"]["versions"]}});
+        let changed = fixture.patch(&definitions(), NAME, Part::Main, &change);
+        changed.expect("change the schema");
+        patch(json!({"map": {"three": "y"}})).expect("other parts stay the same");
+        let error = patch(json!({"set": ["x", "y", "z"]})).expect_err("a changed set");
+        assert!(error.message.contains("spec.set[0]"), "{}", error.message);
+        let error = patch(json!({"map": {"two": "x"}})).expect_err("a new entry");
+        assert!(error.message.contains(map), "{}", error.message);
+        assert!(!error.message.contains("one"), "{}", error.message);
+    }
+}
+
 #[test]
 fn managers_own_custom_fields() {
     let fixture = Fixture::new();
