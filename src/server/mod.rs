@@ -1,5 +1,6 @@
 //! The `knx server` process.
 
+mod aggregation;
 mod audit;
 mod discovery;
 mod http;
@@ -10,6 +11,7 @@ mod notify;
 mod openapi;
 mod protobuf;
 mod proxy;
+mod questions;
 mod resources;
 mod reviews;
 mod status;
@@ -47,14 +49,16 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use self::aggregation::Aggregator;
 use self::audit::{Audit, Peer};
+use self::questions::Questions;
 use crate::api::document::{format_time, name as name_of, text};
 use crate::api::{ApiError, NODES, Registry, is_dns_subdomain};
 use crate::auth::tokens::KeyError;
 use crate::auth::{Authority, Issuer};
 use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode, ResolvedConfig};
 use crate::datastore::{self, Recovery, Selector, Snapshots, Store, StoreError};
-use crate::pki::{self, Pki, PkiError};
+use crate::pki::{self, Front, Pki, PkiError};
 use crate::telemetry::Telemetry;
 use crate::upgrade::{self, Trial, Updates};
 use crate::usage::Meter;
@@ -171,6 +175,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
     };
     let registry = Arc::new(Registry::new(store.clone()).map_err(ServerError::Api)?);
     let (identity, current) = watch_channel::channel(Certificates::new(&pki)?);
+    let (front_sender, front_ca) = watch_channel::channel(pki.front.ca_certificate.as_str().into());
     let address = renewal.address;
     let runtime = tokio::runtime::Runtime::new().map_err(ServerError::Runtime)?;
     let result = runtime.block_on(async {
@@ -196,28 +201,40 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
             config.datastore.snapshot_retention as usize,
             telemetry.clone(),
         ));
-        let renewing = tokio::spawn(renew_regularly(renewal, pki, identity, telemetry.clone()));
+        let renewing = tokio::spawn(renew_regularly(
+            renewal,
+            pki,
+            (identity, front_sender),
+            telemetry.clone(),
+        ));
         let stopping = watch_channel::Sender::new(false);
         let meter = Arc::new(Meter::default());
         let settings = agent_settings(config, node_name, meter.clone(), telemetry.clone());
         // They run in Pods.
         let addons = settings.is_some().then_some(config.addons);
         let manager = |name| Arc::new(registry.for_manager(name));
+        let access = settings.as_ref().map(agent::Access::new);
+        let aggregator =
+            Aggregator::new(manager("kube-apiserver"), access.clone(), current.clone());
+        let aggregator = Arc::new(aggregator);
+        let questions = Arc::new(Questions::new(aggregator.clone()));
+        let autoscaling = controllers::Autoscaling::new(meter.clone()).with_source(questions);
         let controllers = tokio::spawn(controllers::run(
             manager("kube-controller-manager"),
             controllers::Settings {
                 authority: authority.clone(),
+                front_ca,
                 api_port: config.api.port,
                 addons,
-                autoscaling: controllers::Autoscaling::new(meter.clone()),
+                autoscaling,
                 telemetry: telemetry.clone(),
             },
         ));
-        let access = settings.as_ref().map(agent::Access::new);
         registry.set_caller(Arc::new(webhook::HttpCaller {
             access: access.clone(),
             runtime: tokio::runtime::Handle::current(),
         }));
+        let aggregating = tokio::spawn(aggregator.clone().run());
         let (halt, halting) = oneshot::channel();
         let (sockets, incoming) = mpsc::channel(1);
         let listeners = Listeners {
@@ -257,6 +274,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
             has_update_source: config.updates.source.is_some(),
             updates,
             audit,
+            aggregator,
         };
         let failure = watch_for_failures(damage, trial, state.clone());
         let router = http::router(state);
@@ -271,6 +289,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
         )
         .await;
         checking.abort();
+        aggregating.abort();
         cleaning.abort();
         saving.abort();
         renewing.abort();
@@ -457,6 +476,8 @@ impl Listeners {
 #[derive(Clone)]
 struct Certificates {
     tls: TlsAcceptor,
+    /// For servers that extend the API.
+    front: Arc<Front>,
     authority_expires: OffsetDateTime,
     expires: OffsetDateTime,
 }
@@ -465,6 +486,7 @@ impl Certificates {
     fn new(pki: &Pki) -> Result<Self, rustls::Error> {
         Ok(Self {
             tls: TlsAcceptor::from(Arc::new(tls::server_config(pki)?)),
+            front: Arc::new(pki.front.clone()),
             authority_expires: pki.authority_expires,
             expires: pki.expires,
         })
@@ -500,7 +522,9 @@ impl Renewal {
         if pki.ca_certificate != current.ca_certificate {
             return Err(ServerError::AuthorityChanged);
         }
-        let is_same = pki.server == current.server && pki.admin == current.admin;
+        let is_same = pki.server == current.server
+            && pki.admin == current.admin
+            && pki.front == current.front;
         if is_same {
             return Ok(None);
         }
@@ -513,7 +537,10 @@ impl Renewal {
 async fn renew_regularly(
     renewal: Renewal,
     mut current: Pki,
-    identity: watch_channel::Sender<Certificates>,
+    (identity, front_ca): (
+        watch_channel::Sender<Certificates>,
+        watch_channel::Sender<Arc<str>>,
+    ),
     telemetry: Arc<Telemetry>,
 ) {
     let renewal = Arc::new(renewal);
@@ -534,6 +561,7 @@ async fn renew_regularly(
         let state = match result {
             Ok(Some((pki, certificates))) => {
                 info!("renewed certificates: {}", pki.issued.join(", "));
+                front_ca.send_replace(pki.front.ca_certificate.as_str().into());
                 current = pki;
                 identity.send_replace(certificates);
                 Ok(())

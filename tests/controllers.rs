@@ -1,6 +1,6 @@
 //! Controllers and scheduler, run pass by pass with a simulated node.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use konex::api::{
     CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS, DAEMON_SETS, DEPLOYMENTS,
@@ -12,7 +12,7 @@ use konex::api::{
 };
 use konex::auth::{Authority, Issuer};
 use konex::config::AddonsConfig;
-use konex::controllers::{Autoscaling, Settings, reconcile};
+use konex::controllers::{Autoscaling, MetricSource, Settings, reconcile};
 use konex::datastore::Store;
 use konex::pki;
 use konex::usage::{ContainerCounter, Counter, Meter, Reading};
@@ -82,6 +82,7 @@ impl Cluster {
                     ca_certificate: "authority".into(),
                     tokens: Issuer::from_pem(&key).expect("create issuer").into(),
                 },
+                front_ca: tokio::sync::watch::channel("front".into()).1,
                 api_port: 6443,
                 addons: None,
                 autoscaling: Autoscaling::new(meter.clone()),
@@ -2814,6 +2815,164 @@ fn autoscalers_follow_the_usage_of_pods() {
     is_condition(&cluster, "AbleToScale", "True", "ScaleDownStabilized");
     measure(&mut cluster, 6, 1);
     assert_eq!(size(&cluster), 1);
+}
+
+type Answer = Option<Result<Value, String>>;
+
+/// Answers like another server.
+#[derive(Default)]
+struct Metrics {
+    answer: Mutex<Answer>,
+    questions: Mutex<Vec<String>>,
+}
+
+impl Metrics {
+    fn set(&self, answer: Answer) {
+        *self.answer.lock().expect("lock") = answer;
+    }
+}
+
+impl MetricSource for Metrics {
+    fn ask(&self, group: &str, path: &str) -> Answer {
+        let mut questions = self.questions.lock().expect("lock");
+        questions.push(format!("{group}/{path}"));
+        self.answer.lock().expect("lock").clone()
+    }
+}
+
+#[test]
+fn autoscalers_use_metrics_of_other_servers() {
+    let size = |cluster: &Cluster| cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"].clone();
+    let values = |values: &[&str]| {
+        let items = values.iter().map(|value| json!({"value": value}));
+        Some(Ok(json!({"items": items.collect::<Vec<_>>()})))
+    };
+    let queue = |target: Value| {
+        json!([{"type": "External", "external": {
+            "metric": {"name": "queue/length", "selector": {"matchLabels": {"queue": "a b"}}},
+            "target": target,
+        }}])
+    };
+    let object = json!([{"type": "Object", "object": {
+        "describedObject": {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "Ingress",
+            "name": "main",
+        },
+        "metric": {"name": "requests"},
+        "target": {"type": "Value", "value": "2k"},
+    }}]);
+    let average = queue(json!({"type": "AverageValue", "averageValue": "30"}));
+    for (metrics, answer, question, expected, current) in [
+        (
+            average.clone(),
+            values(&["100", "20"]),
+            "external.metrics.k8s.io/namespaces/default/queue%2Flength?labelSelector=queue%3Da%20b",
+            4,
+            json!({"averageValue": "60"}),
+        ),
+        // Within the tolerance.
+        (
+            average,
+            values(&["65"]),
+            "external.metrics.k8s.io/namespaces/default/queue%2Flength?labelSelector=queue%3Da%20b",
+            2,
+            json!({"averageValue": "32500m"}),
+        ),
+        (
+            queue(json!({"type": "Value", "value": "10"})),
+            values(&["15"]),
+            "external.metrics.k8s.io/namespaces/default/queue%2Flength?labelSelector=queue%3Da%20b",
+            3,
+            json!({"value": "15"}),
+        ),
+        (
+            object,
+            values(&["4000"]),
+            "custom.metrics.k8s.io/namespaces/default/ingresses.networking.k8s.io/main/requests?",
+            4,
+            json!({"value": "4000"}),
+        ),
+    ] {
+        let mut cluster = Cluster::new();
+        cluster.create(&DEPLOYMENTS, deployment(2, "nginx:1"));
+        cluster.run(|_| {});
+        let source = Arc::new(Metrics::default());
+        let autoscaling = cluster.settings.autoscaling.clone();
+        cluster.settings.autoscaling = autoscaling.with_source(source.clone());
+        cluster.create(
+            &HORIZONTAL_POD_AUTOSCALERS,
+            json!({
+                "metadata": {"name": "web"},
+                "spec": {
+                    "maxReplicas": 7,
+                    "scaleTargetRef": {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "web",
+                    },
+                    "metrics": metrics,
+                },
+            }),
+        );
+        // Nothing happens before there is an answer.
+        cluster.run(|_| {});
+        let status =
+            |cluster: &Cluster| cluster.get(&HORIZONTAL_POD_AUTOSCALERS, "web")["status"].clone();
+        assert!(status(&cluster)["conditions"].is_null());
+        assert_eq!(source.questions.lock().expect("lock")[0], question);
+        source.set(answer);
+        cluster.now += Duration::seconds(1);
+        cluster.run(|_| {});
+        assert_eq!(size(&cluster), expected, "{question}");
+        is_condition(&cluster, "ScalingActive", "True", "ValidMetricFound");
+        let shown = &status(&cluster)["currentMetrics"][0];
+        let shown = [&shown["external"], &shown["object"]];
+        let shown = shown.into_iter().find(|status| !status.is_null());
+        assert_eq!(shown.expect("status")["current"], current);
+        // A failure changes nothing.
+        source.set(Some(Err("broken".to_owned())));
+        cluster.now += Duration::seconds(15);
+        cluster.run(|_| {});
+        assert_eq!(size(&cluster), expected);
+        assert_eq!(autoscaler_condition(&cluster, "ScalingActive").0, "False");
+    }
+}
+
+#[test]
+fn autoscalers_use_metrics_of_single_pods() {
+    let mut cluster = Cluster::new();
+    cluster.create(&DEPLOYMENTS, deployment(2, "nginx:1"));
+    cluster.run(|_| {});
+    let pods = cluster.list(&PODS);
+    let entry = |(pod, value): (&Value, &str)| json!({"describedObject": {"name": pod["metadata"]["name"]}, "value": value});
+    let entries: Vec<_> = pods.iter().zip(["900m", "300m"]).map(entry).collect();
+    let source = Arc::new(Metrics::default());
+    source.set(Some(Ok(json!({"items": entries}))));
+    let autoscaling = cluster.settings.autoscaling.clone();
+    cluster.settings.autoscaling = autoscaling.with_source(source.clone());
+    let metric = json!({"type": "Pods", "pods": {
+        "metric": {"name": "requests"},
+        "target": {"type": "AverageValue", "averageValue": "200m"},
+    }});
+    let reference = json!({"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"});
+    cluster.create(
+        &HORIZONTAL_POD_AUTOSCALERS,
+        json!({
+            "metadata": {"name": "web"},
+            "spec": {"maxReplicas": 9, "scaleTargetRef": reference, "metrics": [metric]},
+        }),
+    );
+    cluster.run(|_| {});
+    assert_eq!(
+        source.questions.lock().expect("lock")[0],
+        "custom.metrics.k8s.io/namespaces/default/pods/*/requests?labelSelector=app%3Dweb"
+    );
+    assert_eq!(cluster.get(&DEPLOYMENTS, "web")["spec"]["replicas"], 6);
+    let status = cluster.get(&HORIZONTAL_POD_AUTOSCALERS, "web")["status"].clone();
+    let shown = &status["currentMetrics"][0]["pods"];
+    assert_eq!(shown["current"]["averageValue"], "600m");
+    assert_eq!(shown["metric"]["name"], "requests");
 }
 
 #[test]

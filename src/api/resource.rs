@@ -16,6 +16,7 @@ use k8s_openapi::api::core::v1::{
     ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::flowcontrol::v1::{FlowSchema, PriorityLevelConfiguration};
 use k8s_openapi::api::networking::v1::{
     IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR,
 };
@@ -27,6 +28,7 @@ use k8s_openapi::api::storage::v1::{
     CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment, VolumeAttributesClass,
 };
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+use k8s_openapi::kube_aggregator::pkg::apis::apiregistration::v1::APIService;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -34,9 +36,9 @@ use serde_json::{Value, json};
 use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
-    autoscaling, batch, configuration, disruption, event, helm, lease, limits, namespace,
-    networking, node, pod, policies, priority, quota, rbac, registration, runtime_class, service,
-    storage, workload,
+    aggregation, autoscaling, batch, configuration, disruption, event, flow_control, helm, lease,
+    limits, namespace, networking, node, pod, policies, priority, quota, rbac, registration,
+    runtime_class, service, storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -822,8 +824,48 @@ pub static VALIDATING_POLICY_BINDINGS: Resource = Resource {
     ..BASE
 };
 
+pub static API_SERVICES: Resource = Resource {
+    group: aggregation::GROUP,
+    kind: "APIService",
+    plural: "apiservices",
+    singular: "apiservice",
+    categories: &["api-extensions"],
+    namespaced: false,
+    decode: decode::<APIService>,
+    prepare: aggregation::prepare,
+    set_defaults: aggregation::set_defaults,
+    validate: aggregation::validate,
+    ..BASE
+};
+
+pub static FLOW_SCHEMAS: Resource = Resource {
+    group: flow_control::GROUP,
+    kind: "FlowSchema",
+    plural: "flowschemas",
+    singular: "flowschema",
+    namespaced: false,
+    decode: decode::<FlowSchema>,
+    set_defaults: flow_control::set_schema_defaults,
+    validate: flow_control::validate_schema,
+    has_generation: true,
+    ..BASE
+};
+
+pub static PRIORITY_LEVELS: Resource = Resource {
+    group: flow_control::GROUP,
+    kind: "PriorityLevelConfiguration",
+    plural: "prioritylevelconfigurations",
+    singular: "prioritylevelconfiguration",
+    namespaced: false,
+    decode: decode::<PriorityLevelConfiguration>,
+    set_defaults: flow_control::set_level_defaults,
+    validate: flow_control::validate_level,
+    has_generation: true,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 51] = [
+pub static RESOURCES: [&Resource; 54] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -846,6 +888,7 @@ pub static RESOURCES: [&Resource; 51] = [
     &VALIDATING_POLICY_BINDINGS,
     &VALIDATING_WEBHOOKS,
     &CUSTOM_RESOURCE_DEFINITIONS,
+    &API_SERVICES,
     &CONTROLLER_REVISIONS,
     &DAEMON_SETS,
     &DEPLOYMENTS,
@@ -856,6 +899,8 @@ pub static RESOURCES: [&Resource; 51] = [
     &JOBS,
     &LEASES,
     &ENDPOINT_SLICES,
+    &FLOW_SCHEMAS,
+    &PRIORITY_LEVELS,
     &HELM_CHARTS,
     &INGRESSES,
     &INGRESS_CLASSES,

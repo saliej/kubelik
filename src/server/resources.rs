@@ -14,7 +14,7 @@ use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 use super::http::{AppState, blocking};
-use super::{json, protobuf, proxy, reviews, streams, usage, watch};
+use super::{aggregation, json, protobuf, proxy, reviews, streams, usage, watch};
 use crate::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, NAMESPACES, PODS, Page,
     Part, PatchType, Propagation, Registry, Requester, Resource, RowObject, SERVICE_ACCOUNTS,
@@ -84,6 +84,9 @@ pub(super) async fn handle(
 
 /// What a request does, as far as permissions are concerned.
 pub(super) fn action(types: &Types, method: &Method, uri: &Uri) -> Action {
+    if let Some(action) = aggregation::action(types, method, uri) {
+        return action;
+    }
     let path = uri.path();
     let lower = method.as_str().to_ascii_lowercase();
     if let Some((review, namespace)) = reviews::find(path) {
@@ -552,6 +555,9 @@ fn parse_path(types: &Types, path: &str) -> Option<Target> {
 
 /// The type that a path refers to.
 pub(super) fn shown(types: &Types, path: &str) -> Option<&'static Resource> {
+    if aggregation::remote(types, path).is_some() {
+        return None;
+    }
     parse_path(types, path).map(|target| target.shown)
 }
 

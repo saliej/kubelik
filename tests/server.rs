@@ -409,31 +409,33 @@ fn discovery_lists_the_resources() {
     let pod = &get("/openapi/v2")["definitions"]["io.k8s.core.v1.Pod"];
     assert_eq!(pod["x-kubernetes-group-version-kind"][0]["kind"], "Pod");
     let groups = get("/apis")["groups"].clone();
-    assert_eq!(groups[2]["preferredVersion"]["groupVersion"], "apps/v1");
+    assert_eq!(groups[1]["preferredVersion"]["groupVersion"], "apps/v1");
     let names = groups.as_array().expect("groups").iter();
     let names: Vec<_> = names.map(|group| group["name"].as_str()).collect();
     let names: Vec<_> = names.into_iter().flatten().collect();
     assert_eq!(
         names,
         [
-            "admissionregistration.k8s.io",
-            "apiextensions.k8s.io",
+            "apiregistration.k8s.io",
             "apps",
+            "events.k8s.io",
             "authentication.k8s.io",
             "authorization.k8s.io",
             "autoscaling",
             "batch",
-            "coordination.k8s.io",
-            "discovery.k8s.io",
-            "events.k8s.io",
-            "helm.konex.dev",
-            "metrics.k8s.io",
             "networking.k8s.io",
-            "node.k8s.io",
             "policy",
             "rbac.authorization.k8s.io",
-            "scheduling.k8s.io",
             "storage.k8s.io",
+            "admissionregistration.k8s.io",
+            "apiextensions.k8s.io",
+            "scheduling.k8s.io",
+            "coordination.k8s.io",
+            "node.k8s.io",
+            "discovery.k8s.io",
+            "flowcontrol.apiserver.k8s.io",
+            "helm.konex.dev",
+            "metrics.k8s.io",
         ]
     );
     let usage = "/apis/metrics.k8s.io/v1beta1";
@@ -948,6 +950,66 @@ fn users_define_types() {
     assert_eq!(event["type"], "DELETED");
     assert_eq!(server.get(Some("admin"), widgets).status, 404);
     assert_eq!(server.get(Some("admin"), "/apis/example.org").status, 404);
+}
+
+#[test]
+fn other_servers_can_add_groups() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let services = "/apis/apiregistration.k8s.io/v1/apiservices";
+    let get = |path: &str| server.get(Some("admin"), path).json();
+    // The controllers write these.
+    let started = Instant::now();
+    while get(&format!("{services}/v1.apps"))["spec"]["group"] != "apps" {
+        assert!(started.elapsed() < LIMIT, "no entry for a group");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let own = get(&format!("{services}/v1."));
+    assert_eq!(own["status"]["conditions"][0]["reason"], "Local");
+    let configuration =
+        "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
+    let configuration = get(configuration)["data"].clone();
+    assert_eq!(
+        configuration["requestheader-allowed-names"],
+        "[\"front-proxy-client\"]"
+    );
+    assert_ne!(
+        configuration["requestheader-client-ca-file"],
+        configuration["client-ca-file"]
+    );
+
+    let entry = json!({
+        "metadata": {"name": "v1.example.org"},
+        "spec": {
+            "group": "example.org",
+            "version": "v1",
+            "groupPriorityMinimum": 1000,
+            "versionPriority": 10,
+            "service": {"namespace": "default", "name": "missing"},
+        },
+    });
+    server.create(services, &entry);
+    assert_eq!(get("/apis/example.org")["versions"][0]["version"], "v1");
+    let widgets = "/apis/example.org/v1/namespaces/default/widgets";
+    assert_eq!(server.get(Some("admin"), widgets).status, 503);
+    assert_eq!(server.get(None, widgets).status, 401);
+    // The permissions are checked first.
+    assert_eq!(server.get(Some("node"), widgets).status, 403);
+    let path = format!("{services}/v1.example.org");
+    let started = Instant::now();
+    while get(&path)["status"]["conditions"][0]["reason"] != "ServiceNotFound" {
+        assert!(started.elapsed() < LIMIT, "no condition");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let accept = "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList\r\n";
+    let all = server
+        .send(Some("admin"), "GET", "/apis", accept, "")
+        .json();
+    let mut groups = all["items"].as_array().expect("groups").iter();
+    let group = groups.find(|group| group["metadata"]["name"] == "example.org");
+    assert_eq!(group.expect("group")["versions"][0]["freshness"], "Stale");
+    assert_eq!(server.request(Some("admin"), "DELETE", &path).status, 200);
+    assert_eq!(server.get(Some("admin"), widgets).status, 404);
 }
 
 #[test]

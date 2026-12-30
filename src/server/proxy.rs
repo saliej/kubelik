@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use futures_util::stream::unfold;
-use hyper::client::conn::http1;
+use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -25,6 +25,7 @@ use super::http::{AppState, blocking};
 use super::links::Rewriter;
 use super::resources::client;
 use super::streams::splice;
+use crate::agent::Connection;
 use crate::api::document::{at, items, text};
 use crate::api::{ApiError, ENDPOINTS, PODS, Registry, SERVICES, Scope};
 
@@ -223,12 +224,12 @@ pub(super) async fn respond(
         .clone()
         .ok_or_else(|| ApiError::new(503, "ServiceUnavailable", "this server does not run pods"))?;
 
-    let upgrade = request.headers().get(UPGRADE).cloned();
+    let is_upgrade = request.headers().contains_key(UPGRADE);
     let own_path = request.uri().path().to_owned();
     let query = request.uri().query();
     let query = query.map_or_else(String::new, |query| format!("?{query}"));
     let is_read = [Method::GET, Method::HEAD].contains(request.method());
-    if rest.is_none() && is_read && upgrade.is_none() {
+    if rest.is_none() && is_read && !is_upgrade {
         // Relative links only work below a directory.
         let location = format!("{own_path}/{query}");
         return Ok((StatusCode::MOVED_PERMANENTLY, [(LOCATION, location)]).into_response());
@@ -237,37 +238,15 @@ pub(super) async fn respond(
     let prefix = own_path.strip_suffix(&path).unwrap_or(&own_path).to_owned();
 
     let authority = request.uri().authority().map(ToString::to_string);
-    let mut forwarded = Request::builder()
-        .method(request.method())
-        .uri(format!("{path}{query}"))
-        .body(Body::empty())
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let mut forwarded = copy(&mut request, &format!("{path}{query}"))?;
     let headers = forwarded.headers_mut();
-    *headers = request.headers().clone();
-    remove_connection_headers(headers);
-    // The credentials are for this server.
-    headers.remove(AUTHORIZATION);
     // Links in compressed pages cannot be changed.
     headers.remove(ACCEPT_ENCODING);
-    let impersonation: Vec<_> = headers
-        .keys()
-        .filter(|name| name.as_str().starts_with("impersonate-"))
-        .cloned()
-        .collect();
-    for name in impersonation {
-        headers.remove(name);
-    }
     if !headers.contains_key(HOST) {
         // HTTP/2 has no such header.
         let host = authority.unwrap_or_else(|| address.to_string());
         let host = HeaderValue::from_str(&host);
         headers.insert(HOST, host.map_err(|error| ApiError::internal(&error))?);
-    }
-    if let Some(upgrade) = upgrade {
-        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-        headers.insert(UPGRADE, upgrade);
-    } else {
-        *forwarded.body_mut() = std::mem::take(request.body_mut());
     }
 
     let failed = |error: &dyn std::error::Error| {
@@ -278,22 +257,15 @@ pub(super) async fn respond(
     let connection = connection
         .map_err(|error| failed(&error))?
         .map_err(|error| failed(&error))?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(connection))
+    let mut sender = handshake(connection)
         .await
         .map_err(|error| failed(&error))?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.with_upgrades().await {
-            debug!("connection to a pod failed: {error}");
-        }
-    });
-    let response = sender.send_request(forwarded).await;
+    let response = exchange(&mut sender, forwarded, &mut request).await;
     let mut response = response.map_err(|error| failed(&error))?;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        splice(&mut request, &mut response);
-        return Ok(response.map(|_| Body::empty()));
+        return Ok(response);
     }
     let headers = response.headers_mut();
-    remove_connection_headers(headers);
     if let Some(location) = headers.get(LOCATION).and_then(|value| value.to_str().ok())
         && let Some(location) = relocate(location, &prefix)
         && let Ok(location) = HeaderValue::from_str(&location)
@@ -304,11 +276,68 @@ pub(super) async fn respond(
         .get(CONTENT_TYPE)
         .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
     if !is_page || headers.contains_key(CONTENT_ENCODING) {
-        return Ok(response.map(Body::new));
+        return Ok(response);
     }
     headers.remove(CONTENT_LENGTH);
     let rewriter = Rewriter::new(prefix);
-    Ok(response.map(|body| rewrite(Body::new(body), rewriter)))
+    Ok(response.map(|body| rewrite(body, rewriter)))
+}
+
+/// The same request for another server and without credentials, which are for this one. The body
+/// moves, unless the connection itself is needed.
+pub(super) fn copy(request: &mut Request, uri: &str) -> Result<Request, ApiError> {
+    let upgrade = request.headers().get(UPGRADE).cloned();
+    let mut forwarded = Request::builder()
+        .method(request.method())
+        .uri(uri)
+        .body(Body::empty())
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let headers = forwarded.headers_mut();
+    *headers = request.headers().clone();
+    remove_connection_headers(headers);
+    headers.remove(AUTHORIZATION);
+    let impersonation: Vec<_> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("impersonate-"))
+        .cloned()
+        .collect();
+    for name in impersonation {
+        headers.remove(name);
+    }
+    if let Some(upgrade) = upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(UPGRADE, upgrade);
+    } else {
+        *forwarded.body_mut() = std::mem::take(request.body_mut());
+    }
+    Ok(forwarded)
+}
+
+pub(super) async fn handshake(
+    connection: impl Connection + 'static,
+) -> hyper::Result<SendRequest<Body>> {
+    let (sender, connection) = http1::handshake(TokioIo::new(connection)).await?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.with_upgrades().await {
+            debug!("connection to a pod failed: {error}");
+        }
+    });
+    Ok(sender)
+}
+
+/// Send a request on, and connect the client directly to the server if both want that.
+pub(super) async fn exchange(
+    sender: &mut SendRequest<Body>,
+    forwarded: Request,
+    request: &mut Request,
+) -> hyper::Result<Response> {
+    let mut response = sender.send_request(forwarded).await?;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        splice(request, &mut response);
+        return Ok(response.map(|_| Body::empty()));
+    }
+    remove_connection_headers(response.headers_mut());
+    Ok(response.map(Body::new))
 }
 
 /// Change the links in a page while it arrives.

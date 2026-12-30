@@ -27,8 +27,7 @@ kubelet API and no aggregation yet, and its one node is part of the same process
 - There is no history. Programs like Prometheus have to collect it.
 - `watch` is not supported, as in the metrics-server.
 - The API of the kubelet, for example `/stats/summary` and `/metrics/cadvisor`, does not exist.
-- When API aggregation follows (Phase 8), somebody can still install another server for the same group.
-  Then Konex must stop serving its own.
+- Somebody can still install another server for the same group (ADR 0049). Then Konex stops serving its own.
 
 ## Alternatives considered
 

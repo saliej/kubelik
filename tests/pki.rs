@@ -11,7 +11,14 @@ use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
 use x509_parser::pem::parse_x509_pem;
 
-const ALL: [&str; 4] = ["ca", "apiserver", "admin", "node"];
+const ALL: [&str; 6] = [
+    "ca",
+    "apiserver",
+    "admin",
+    "node",
+    "front-proxy-ca",
+    "front-proxy-client",
+];
 const LOOPBACK: &str = "127.0.0.1";
 
 fn tempdir() -> TempDir {
@@ -126,7 +133,10 @@ fn certificates_are_renewed_before_they_expire() {
     let first = ensure_at(dir.path(), start());
     let later = start() + Duration::days(340);
     let second = ensure_at(dir.path(), later);
-    assert_eq!(second.issued, ["apiserver", "admin", "node"]);
+    assert_eq!(
+        second.issued,
+        ["apiserver", "admin", "node", "front-proxy-client"]
+    );
     assert_eq!(second.ca_certificate, first.ca_certificate);
     assert_ne!(second.server.key, first.server.key);
     let server = details(&second.server.certificate, &second.ca_certificate);

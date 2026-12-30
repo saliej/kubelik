@@ -23,9 +23,11 @@ use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use tokio_rustls::rustls::client::{WebPkiServerVerifier, verify_server_name};
-use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
+use tokio_rustls::rustls::crypto::{
+    CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
+};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::server::ParsedCertificate;
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
@@ -36,11 +38,12 @@ use super::proxy;
 use crate::agent::{Access, Connection};
 use crate::api::document::text;
 use crate::api::{Caller, Registry, registration};
+use crate::pki::Credentials;
 
 /// The largest answer that the server reads.
 const MAX_ANSWER: usize = 3 * 1024 * 1024 * 2;
 
-type Failure = Box<dyn StdError + Send + Sync>;
+pub(super) type Failure = Box<dyn StdError + Send + Sync>;
 
 pub(super) struct HttpCaller {
     /// Missing if this server does not run Pods.
@@ -108,7 +111,7 @@ impl Caller for HttpCaller {
         let destination = Destination::find(registry, client, limit)?;
         let url = destination.url();
         let failed = move |error: &dyn std::fmt::Display| format!("Post {url:?}: {error}");
-        let tls = tls(text(client, &["caBundle"])).map_err(|error| failed(&error))?;
+        let tls = tls(text(client, &["caBundle"]), false, None).map_err(|error| failed(&error))?;
         let access = self.access.clone();
         let body = question.to_string();
         // The registry works in threads that may block.
@@ -169,12 +172,19 @@ async fn send(
 }
 
 /// Prepare a connection to a server whose certificate has to come from an authority. Without a
-/// bundle, these are the ones that the system trusts.
-fn tls(bundle: &str) -> Result<TlsConnector, Failure> {
+/// bundle, these are the ones that the system trusts. With `identity`, this server also shows a
+/// certificate.
+pub(super) fn tls(
+    bundle: &str,
+    is_insecure: bool,
+    identity: Option<&Credentials>,
+) -> Result<TlsConnector, Failure> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     let mut own = Vec::new();
-    if bundle.is_empty() {
+    if is_insecure {
+        // Nothing is compared.
+    } else if bundle.is_empty() {
         for certificate in rustls_native_certs::load_native_certs().certs {
             // Some systems contain certificates that nobody can use.
             let _ = roots.add(certificate);
@@ -187,9 +197,13 @@ fn tls(bundle: &str) -> Result<TlsConnector, Failure> {
             own.push(certificate);
         }
     }
-    let usual = WebPkiServerVerifier::builder_with_provider(roots.into(), provider.clone())
-        .build()
-        .map_err(|error| format!("caBundle: {error}"))?;
+    let usual = if is_insecure {
+        None
+    } else {
+        let usual = WebPkiServerVerifier::builder_with_provider(roots.into(), provider.clone());
+        let usual = usual.build();
+        Some(usual.map_err(|error| format!("caBundle: {error}"))?)
+    };
     let verifier = Verifier {
         usual,
         own,
@@ -198,8 +212,15 @@ fn tls(bundle: &str) -> Result<TlsConnector, Failure> {
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(Arc::new(verifier));
+    let config = match identity {
+        None => config.with_no_client_auth(),
+        Some(Credentials { certificate, key }) => {
+            let certificate = CertificateDer::from_pem_slice(certificate.as_bytes())?;
+            let key = PrivateKeyDer::from_pem_slice(key.as_bytes())?;
+            config.with_client_auth_cert(vec![certificate], key)?
+        }
+    };
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
@@ -207,7 +228,8 @@ fn tls(bundle: &str) -> Result<TlsConnector, Failure> {
 /// itself, which the usual verification refuses because it is an authority.
 #[derive(Debug)]
 struct Verifier {
-    usual: Arc<WebPkiServerVerifier>,
+    /// Missing if any certificate is right.
+    usual: Option<Arc<WebPkiServerVerifier>>,
     own: Vec<CertificateDer<'static>>,
     provider: Arc<CryptoProvider>,
 }
@@ -221,10 +243,11 @@ impl ServerCertVerifier for Verifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
+        let Some(usual) = &self.usual else {
+            return Ok(ServerCertVerified::assertion());
+        };
         if !self.own.contains(certificate) {
-            return self
-                .usual
-                .verify_server_cert(certificate, others, name, ocsp, now);
+            return usual.verify_server_cert(certificate, others, name, ocsp, now);
         }
         verify_server_name(&ParsedCertificate::try_from(certificate)?, name)?;
         let is_valid = parse_x509_certificate(certificate).is_ok_and(|(_, certificate)| {
@@ -245,8 +268,8 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.usual
-            .verify_tls12_signature(message, certificate, signed)
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls12_signature(message, certificate, signed, algorithms)
     }
 
     fn verify_tls13_signature(
@@ -255,8 +278,8 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.usual
-            .verify_tls13_signature(message, certificate, signed)
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls13_signature(message, certificate, signed, algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

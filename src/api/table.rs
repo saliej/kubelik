@@ -321,6 +321,28 @@ pub fn table(
             ("Webhooks", "integer", 0),
             ("Age", "string", 0),
         ],
+        "FlowSchema" => &[
+            ("Name", "string", 0),
+            ("PriorityLevel", "string", 0),
+            ("MatchingPrecedence", "string", 0),
+            ("DistinguisherMethod", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "PriorityLevelConfiguration" => &[
+            ("Name", "string", 0),
+            ("Type", "string", 0),
+            ("NominalConcurrencyShares", "string", 0),
+            ("Queues", "string", 0),
+            ("HandSize", "string", 0),
+            ("QueueLengthLimit", "string", 0),
+            ("Age", "string", 0),
+        ],
+        "APIService" => &[
+            ("Name", "string", 0),
+            ("Service", "string", 0),
+            ("Available", "string", 0),
+            ("Age", "string", 0),
+        ],
         "RuntimeClass" => &[
             ("Name", "string", 0),
             ("Handler", "string", 0),
@@ -515,6 +537,35 @@ pub fn table(
                 "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => {
                     json!([name(object), items(&object["webhooks"]).len(), age])
                 }
+                "FlowSchema" => {
+                    let spec = &object["spec"];
+                    let method = &spec["distinguisherMethod"]["type"];
+                    json!([
+                        name(object),
+                        spec["priorityLevelConfiguration"]["name"],
+                        spec["matchingPrecedence"].to_string(),
+                        method.as_str().unwrap_or("<none>"),
+                        age,
+                    ])
+                }
+                "PriorityLevelConfiguration" => {
+                    let limited = &object["spec"]["limited"];
+                    let queuing = &limited["limitResponse"]["queuing"];
+                    let number = |value: &Value| match value.as_i64() {
+                        Some(number) => number.to_string(),
+                        None => "<none>".to_owned(),
+                    };
+                    json!([
+                        name(object),
+                        object["spec"]["type"],
+                        number(&limited["nominalConcurrencyShares"]),
+                        number(&queuing["queues"]),
+                        number(&queuing["handSize"]),
+                        number(&queuing["queueLengthLimit"]),
+                        age,
+                    ])
+                }
+                "APIService" => api_service_cells(object, age),
                 "RuntimeClass" => json!([name(object), object["handler"], age]),
                 "ClusterRole" | "Role" | "LimitRange" | "CustomResourceDefinition" => {
                     json!([name(object), object["metadata"]["creationTimestamp"]])
@@ -545,6 +596,29 @@ pub fn table(
         "columnDefinitions": columns,
         "rows": rows,
     })
+}
+
+fn api_service_cells(object: &Value, age: String) -> Value {
+    let service = &object["spec"]["service"];
+    let service = if service.is_null() {
+        "Local".to_owned()
+    } else {
+        format!(
+            "{}/{}",
+            text(service, &["namespace"]),
+            text(service, &["name"])
+        )
+    };
+    let mut conditions = items(at(object, &["status", "conditions"])).iter();
+    let condition = conditions.find(|condition| condition["type"] == "Available");
+    let available = condition.map_or_else(
+        || "Unknown".to_owned(),
+        |condition| match (text(condition, &["status"]), text(condition, &["reason"])) {
+            ("True", _) => "True".to_owned(),
+            (status, reason) => format!("{status} ({reason})"),
+        },
+    );
+    json!([name(object), service, available, age])
 }
 
 fn binding_cells(binding: &Value, age: String) -> Value {

@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
+use super::aggregation::{self, Aggregator};
 use super::audit::{Audit, Entry, Failure};
 use super::{Certificates, discovery, metrics, openapi, resources, status};
 use crate::agent::Access;
@@ -56,6 +57,7 @@ pub(super) struct AppState {
     pub(super) updates: Arc<Updates>,
     pub(super) has_update_source: bool,
     pub(super) audit: Option<Arc<Audit>>,
+    pub(super) aggregator: Arc<Aggregator>,
 }
 
 pub(super) fn router(state: AppState) -> Router {
@@ -87,6 +89,7 @@ pub(super) fn router(state: AppState) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(from_fn_with_state(state.clone(), aggregation::route))
         .layer(from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
@@ -211,7 +214,10 @@ fn kind_of(types: &Types, method: &Method, uri: &Uri) -> RequestKind {
         kind.group = groups.find(|name| name == group).unwrap_or_default();
         // For reviews and usage as well, which are not in the list of types.
         kind.version = Resource::version_of(kind.group);
-        if let Some(found) = resources::shown(types, uri.path()) {
+        if let Some(remote) = aggregation::remote(types, uri.path()) {
+            // The server does not know which types exist there.
+            kind.version = remote.version;
+        } else if let Some(found) = resources::shown(types, uri.path()) {
             (kind.resource, kind.version) = (found.plural, found.version());
         } else {
             let reviews = REVIEWS.iter().map(|review| review.plural);

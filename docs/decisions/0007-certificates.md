@@ -11,15 +11,17 @@ calls for a certificate authority, component certificates, and a kubeconfig.
 ## Decision
 
 - One certificate authority per cluster signs all certificates. It is valid for ten years.
-- The files are in `$dataDir/pki/`: `ca`, `apiserver`, `admin`, and `node`, each as `.crt` and
-  `.key`. Keys are ECDSA P-256.
+- The files are in `$dataDir/pki/`: `ca` and the ones below, each as `.crt` and `.key`. Keys are ECDSA P-256.
 
   | Certificate | Subject | Use |
   | --- | --- | --- |
   | `apiserver` | `CN=kube-apiserver` | TLS server |
   | `admin` | `CN=konex-admin, O=system:masters` | Client with full access |
   | `node` | `CN=system:node:NAME, O=system:nodes` | Client for the agent |
+  | `front-proxy-client` | `CN=front-proxy-client` | Client for servers that extend the API |
 
+- The last one comes from an authority of its own, `front-proxy-ca` (ADR 0049). This one is replaced before it
+  expires, because the server tells the others about it.
 - The scheduler and controllers run inside the server process and need no certificates.
 - These certificates are valid for one year. At startup, and every ten seconds while the server runs,
   they are issued again if they expire within 30 days, are damaged or missing, or no longer match the

@@ -16,9 +16,9 @@ the objects have to be accepted even if a single machine rarely needs them.
   (ADR 0032), and immediately after a change of its `spec`. It uses the calculation of upstream: the
   tolerance of 10 percent, Pods that are not ready or not measured, and limits for each direction.
 - **Metrics of the types `Resource` and `ContainerResource` work,** for `cpu` and `memory`, with a share
-  of the request or an average amount. The other types need servers for custom metrics. An HPA can contain
-  them, but its condition `ScalingActive` says that they are not known. If other metrics of the same HPA
-  work, it can still grow, but not shrink.
+  of the request or an average amount. The other types need another server that extends the API (ADR 0049). Without
+  one, the condition `ScalingActive` says so. If other metrics of the same HPA work, it can still grow, but not
+  shrink.
 - **One set of rules.** Without `behavior`, upstream uses an older calculation. Konex always uses the
   documented defaults: add up to 4 Pods or 100 percent in 15 seconds, and remove Pods only if the last
   5 minutes allow it.

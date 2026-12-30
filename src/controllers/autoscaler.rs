@@ -1,11 +1,13 @@
 //! Changes the size of workloads depending on what their Pods use.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
+use super::custom_metrics::{self, Answers, Source};
 use super::recorder::{EventKind, record, record_once};
 use super::{Pass, condition, namespace, number, uid};
 use crate::api::document::{at, format_time, is_deleting, items, name, parse_timestamp, text};
@@ -19,6 +21,8 @@ use crate::usage::{Measurement, Meter};
 const COMPONENT: &str = "horizontal-pod-autoscaler";
 /// As often as there are new measurements.
 const INTERVAL: Duration = Duration::seconds(15);
+/// How long to wait for answers from other servers.
+const ANSWER_PAUSE: Duration = Duration::seconds(1);
 /// Evaluations are never this late while the server works.
 const MAX_PAUSE: Duration = Duration::minutes(1);
 /// Smaller differences to the target are ignored, unless an object has its own value.
@@ -55,6 +59,7 @@ impl History {
 pub struct Autoscaling {
     meter: Arc<Meter>,
     history: Arc<Mutex<HashMap<String, History>>>,
+    source: Option<Arc<dyn Source>>,
 }
 
 impl Autoscaling {
@@ -62,6 +67,15 @@ impl Autoscaling {
         Self {
             meter,
             history: Arc::default(),
+            source: None,
+        }
+    }
+
+    /// Also use metrics from other servers.
+    pub fn with_source(self, source: Arc<dyn Source>) -> Self {
+        Self {
+            source: Some(source),
+            ..self
         }
     }
 }
@@ -129,6 +143,22 @@ pub(super) fn reconcile(pass: &mut Pass, state: &Autoscaling) -> Result<(), ApiE
                 added: Vec::new(),
                 removed: Vec::new(),
             });
+        let selector = autoscalers
+            .iter()
+            .position(|other| uid(other) == uid(autoscaler));
+        let selector = selector.and_then(|index| selectors[index].as_ref());
+        let answers = custom_metrics::collect(
+            state.source.as_deref(),
+            &pass.registry.types(),
+            autoscaler,
+            selector.unwrap_or(&Value::Null),
+        );
+        let Some(answers) = answers else {
+            own.next = pass.now + ANSWER_PAUSE;
+            own.generation = number(autoscaler, &["metadata", "generation"]);
+            pass.wake_at(own.next);
+            continue;
+        };
         own.next = pass.now + INTERVAL;
         own.generation = number(autoscaler, &["metadata", "generation"]);
         pass.wake_at(own.next);
@@ -138,7 +168,11 @@ pub(super) fn reconcile(pass: &mut Pass, state: &Autoscaling) -> Result<(), ApiE
         let others: Vec<_> = others
             .filter_map(|(other, selector)| Some((name(other), selector.as_ref()?)))
             .collect();
-        let result = reconcile_one(pass, autoscaler, &pods, &others, latest.as_deref(), own);
+        let numbers = Numbers {
+            latest: latest.as_deref(),
+            answers,
+        };
+        let result = reconcile_one(pass, autoscaler, &pods, &others, &numbers, own);
         pass.check(autoscaler, result);
     }
     Ok(())
@@ -184,7 +218,7 @@ fn reconcile_one(
     autoscaler: &Value,
     pods: &[Value],
     others: &[(&str, &Value)],
-    latest: Option<&Measurement>,
+    numbers: &Numbers,
     history: &mut History,
 ) -> Result<(), ApiError> {
     let warn = |reason: &str, message: &str| {
@@ -205,7 +239,8 @@ fn reconcile_one(
             return write(pass, autoscaler, status);
         }
     };
-    let [current, _] = replicas(scope.resource, &target);
+    let sizes = replicas(scope.resource, &target);
+    let [current, _] = sizes;
     if history.recommendations.is_empty() {
         // After a start, the size should not shrink before there are enough measurements.
         history.recommendations.push((pass.now, current));
@@ -260,7 +295,7 @@ fn reconcile_one(
                 )],
             }
         } else {
-            let mut outcome = evaluate(autoscaler, current, &own, latest, pass.now, &warn);
+            let mut outcome = evaluate(autoscaler, sizes, &own, numbers, pass.now, &warn);
             if let Some(wanted) = outcome.replicas {
                 let limits = (current, least, most);
                 let (replicas, mut conditions) =
@@ -376,39 +411,75 @@ fn conditions(autoscaler: &Value, new: Vec<[String; 4]>, now: OffsetDateTime) ->
     all.into()
 }
 
+/// What is known about the metrics.
+struct Numbers<'a> {
+    /// What this server measured.
+    latest: Option<&'a Measurement>,
+    /// What other servers said.
+    answers: Answers,
+}
+
 /// Calculate the size that fits to all metrics.
 fn evaluate(
     autoscaler: &Value,
-    current: i64,
+    sizes: [i64; 2],
     pods: &[&Value],
-    latest: Option<&Measurement>,
+    numbers: &Numbers,
     now: OffsetDateTime,
     warn: &dyn Fn(&str, &str),
 ) -> Outcome {
     let mut best: Option<(i64, String)> = None;
     let mut failure = None;
     let mut statuses = Vec::new();
-    for metric in items(at(autoscaler, &["spec", "metrics"])) {
+    let [current, _] = sizes;
+    let range = tolerated(autoscaler);
+    let metrics = items(at(autoscaler, &["spec", "metrics"]));
+    for (index, metric) in metrics.iter().enumerate() {
         let kind = text(metric, &["type"]);
-        let result = match kind {
-            "Resource" => {
-                evaluate_metric(autoscaler, &metric["resource"], current, pods, latest, now)
+        let result = match (kind, numbers.answers.get(&index)) {
+            ("Resource", _) => {
+                let metric = &metric["resource"];
+                evaluate_resource(autoscaler, metric, current, pods, numbers.latest, now)
             }
-            "ContainerResource" => {
+            ("ContainerResource", _) => {
                 let metric = &metric["containerResource"];
-                evaluate_metric(autoscaler, metric, current, pods, latest, now)
+                evaluate_resource(autoscaler, metric, current, pods, numbers.latest, now)
             }
-            _ => Err(
-                "this server only knows metrics of the types Resource and ContainerResource"
-                    .to_owned(),
-            ),
+            ("Pods", Some(Ok(answer))) => {
+                let found = custom_metrics::of_pods(answer);
+                let usage = pods.iter();
+                let usage = usage.filter_map(|pod| Some((uid(pod), *found.get(name(pod))?)));
+                let target = &metric["pods"]["target"];
+                propose(autoscaler, target, current, pods, usage.collect(), None)
+            }
+            ("External" | "Object", Some(Ok(answer))) => {
+                let is_tolerated = |ratio: f64| range.contains(&ratio);
+                custom_metrics::evaluate(metric, answer, sizes, pods, is_tolerated)
+            }
+            (_, Some(Err(error))) => Err(error.clone()),
+            _ => Err("the metric is not known".to_owned()),
         };
+        let is_own = kind.ends_with("Resource");
+        let result = result.map_err(|error| match is_own {
+            true => error,
+            false => format!(
+                "unable to get {}: {error}",
+                custom_metrics::describe(metric)
+            ),
+        });
         match result {
             Ok((replicas, value)) => {
                 let mut key = kind.to_owned();
                 key[..1].make_ascii_lowercase();
                 let source = &metric[&key];
-                let mut status = json!({"name": source["name"], "current": value});
+                let mut status = if is_own {
+                    json!({"name": source["name"], "current": value})
+                } else {
+                    json!({"metric": source["metric"], "current": value})
+                };
+                if kind == "Object" {
+                    status["describedObject"] = source["describedObject"].clone();
+                }
                 if kind == "ContainerResource" {
                     status["container"] = source["container"].clone();
                 }
@@ -416,6 +487,7 @@ fn evaluate(
                 if best.as_ref().is_none_or(|(best, _)| replicas > *best) {
                     let name = text(source, &["name"]);
                     let description = match (&value["averageUtilization"], kind) {
+                        _ if !is_own => custom_metrics::describe(metric),
                         (Value::Null, _) => format!("{name} resource"),
                         (_, "Resource") => {
                             format!("{name} resource utilization (percentage of request)")
@@ -471,9 +543,26 @@ fn evaluate(
     }
 }
 
-/// Calculate the size for one metric. Also returns the current value.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn evaluate_metric(
+/// Which changes of a ratio do not matter.
+fn tolerated(autoscaler: &Value) -> RangeInclusive<f64> {
+    let tolerance = |direction: &str| {
+        let own = at(autoscaler, &["spec", "behavior", direction, "tolerance"]);
+        quantity(own).unwrap_or(TOLERANCE)
+    };
+    1.0 - tolerance("scaleDown")..=1.0 + tolerance("scaleUp")
+}
+
+/// A resource that containers use.
+struct Used<'a> {
+    resource: &'a str,
+    container: Option<&'a str>,
+    latest: Option<&'a Measurement>,
+    now: OffsetDateTime,
+}
+
+/// Calculate the size for one resource. Also returns the current value.
+#[allow(clippy::cast_precision_loss)]
+fn evaluate_resource(
     autoscaler: &Value,
     metric: &Value,
     current: i64,
@@ -492,7 +581,7 @@ fn evaluate_metric(
         return fail("no pods returned by selector while calculating replica count");
     }
     let mut usage: BTreeMap<&str, f64> = BTreeMap::new();
-    for pod in pods {
+    for &pod in pods {
         let measured = latest.and_then(|latest| latest.pods.get(uid(pod)));
         let mut own = measured
             .into_iter()
@@ -513,7 +602,34 @@ fn evaluate_metric(
     if usage.is_empty() {
         return fail("no metrics returned from resource metrics API");
     }
+    let used = Used {
+        resource,
+        container,
+        latest,
+        now,
+    };
+    let target = &metric["target"];
+    propose(autoscaler, target, current, pods, usage, Some(&used))
+}
 
+/// Calculate the size from the values of the Pods, by their UID.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn propose<'a>(
+    autoscaler: &Value,
+    target: &Value,
+    current: i64,
+    pods: &[&'a Value],
+    mut usage: BTreeMap<&'a str, f64>,
+    used: Option<&Used>,
+) -> Result<(i64, Value), String> {
+    let resource = used.map_or("", |used| used.resource);
+    let is_starting = |pod: &Value| {
+        let cpu = used.filter(|used| used.resource == "cpu");
+        cpu.is_some_and(|used| {
+            let mut latest = used.latest.into_iter();
+            latest.any(|latest| is_starting(pod, latest, used.now))
+        })
+    };
     let mut ready = 0;
     let (mut unready, mut missing) = (Vec::new(), Vec::new());
     for pod in pods {
@@ -526,7 +642,7 @@ fn evaluate_metric(
             unready.push(id);
         } else if !usage.contains_key(id) {
             missing.push(id);
-        } else if resource == "cpu" && latest.is_some_and(|latest| is_starting(pod, latest, now)) {
+        } else if is_starting(pod) {
             usage.remove(id);
             unready.push(id);
         } else {
@@ -537,7 +653,6 @@ fn evaluate_metric(
         return Err("did not receive metrics for targeted pods (pods might be unready)".to_owned());
     }
 
-    let target = &metric["target"];
     // Either a share of what the Pods request, or an amount for each.
     let share = target["averageUtilization"].as_f64();
     let goal = share
@@ -545,9 +660,9 @@ fn evaluate_metric(
         .filter(|goal| *goal > 0.0)
         .ok_or("neither an average utilization nor an average value is set as a target")?;
     let mut requests = BTreeMap::new();
-    if share.is_some() {
-        for pod in pods {
-            requests.insert(uid(pod), requested(pod, resource, container)?);
+    if let Some(used) = used.filter(|_| share.is_some()) {
+        for &pod in pods {
+            requests.insert(uid(pod), requested(pod, resource, used.container)?);
         }
     }
     let measure = |usage: &BTreeMap<&str, f64>| {
@@ -564,7 +679,7 @@ fn evaluate_metric(
     };
     let found = measure(&usage)?;
     let average = usage.values().sum::<f64>() / usage.len() as f64;
-    let amount = if resource == "cpu" {
+    let amount = if resource != "memory" {
         quantity_text(resource, (average * 1000.0).floor() / 1000.0)
     } else {
         quantity_text(resource, average.floor())
@@ -574,11 +689,7 @@ fn evaluate_metric(
         value["averageUtilization"] = (found as i64).into();
     }
 
-    let tolerance = |direction: &str| {
-        let own = at(autoscaler, &["spec", "behavior", direction, "tolerance"]);
-        quantity(own).unwrap_or(TOLERANCE)
-    };
-    let range = 1.0 - tolerance("scaleDown")..=1.0 + tolerance("scaleUp");
+    let range = tolerated(autoscaler);
     let ratio = found / goal;
     let grows_unready = !unready.is_empty() && ratio > 1.0;
     if missing.is_empty() && !grows_unready {

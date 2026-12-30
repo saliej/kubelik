@@ -3,6 +3,7 @@
 //! All calls block, like those of the datastore.
 
 mod admission;
+pub(crate) mod aggregation;
 mod autoscaling;
 mod batch;
 mod conditions;
@@ -16,6 +17,7 @@ mod enforcement;
 mod error;
 pub(crate) mod event;
 mod fields;
+mod flow_control;
 pub(crate) mod format;
 mod helm;
 mod json_path;
@@ -68,20 +70,21 @@ pub use page::{Listed, Page};
 pub(crate) use pod::totals;
 pub(crate) use quota::describe as describe_usage;
 pub use resource::{
-    CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
-    CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS,
-    DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS,
-    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, MUTATING_POLICIES,
-    MUTATING_POLICY_BINDINGS, MUTATING_WEBHOOKS, NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES,
-    PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS,
-    PRIORITY_CLASSES, REPLICA_SETS, REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS,
-    ROLE_BINDINGS, ROLES, RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS,
-    SERVICE_CIDRS, SERVICES, STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VALIDATING_POLICIES,
-    VALIDATING_POLICY_BINDINGS, VALIDATING_WEBHOOKS, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
+    API_SERVICES, CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS,
+    CRON_JOBS, CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, CUSTOM_RESOURCE_DEFINITIONS,
+    DAEMON_SETS, DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, FLOW_SCHEMAS, HELM_CHARTS,
+    HORIZONTAL_POD_AUTOSCALERS, INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES,
+    LIMIT_RANGES, MUTATING_POLICIES, MUTATING_POLICY_BINDINGS, MUTATING_WEBHOOKS, NAMESPACES,
+    NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
+    POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES, PRIORITY_LEVELS, REPLICA_SETS,
+    REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
+    RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
+    STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VALIDATING_POLICIES, VALIDATING_POLICY_BINDINGS,
+    VALIDATING_WEBHOOKS, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
 };
 pub(crate) use scale::{Change as ScaleChange, replicas, selector};
 pub use selector::Filter;
-pub(crate) use selector::{matches_labels, parse_selector, selector_of};
+pub(crate) use selector::{format_selector, matches_labels, parse_selector, selector_of};
 pub(crate) use table::short_duration;
 pub use table::{RowObject, table};
 pub(crate) use validation::{check_sub_path, is_dns_subdomain, quantity, quantity_text};
@@ -290,6 +293,18 @@ impl Registry {
                 _ => {}
             }
         }
+        let levels = flow_control::levels().map(|level| (&PRIORITY_LEVELS, level));
+        let schemas = flow_control::schemas().map(|schema| (&FLOW_SCHEMAS, schema));
+        for (resource, object) in levels.into_iter().chain(schemas) {
+            let scope = Scope {
+                resource,
+                namespace: None,
+            };
+            match registry.create(&scope, object, FieldValidation::Strict) {
+                Err(error) if error.reason != "AlreadyExists" => return Err(error),
+                _ => {}
+            }
+        }
         let networks = Scope {
             resource: &SERVICE_CIDRS,
             namespace: None,
@@ -425,7 +440,13 @@ impl Registry {
                 object = latest;
             }
         }
-        let types = Arc::new(Types::new(&all, &self.types()));
+        let services = Scope {
+            resource: &API_SERVICES,
+            namespace: None,
+        };
+        let services = self.store.list(&services.selector())?.items.into_iter();
+        let services: Vec<_> = services.map(|object| object.value).collect();
+        let types = Arc::new(Types::new(&all, &services, &self.types()));
         *self
             .locks
             .types
@@ -807,7 +828,7 @@ impl Registry {
             match self.store.create(&scope.key(&name), stored) {
                 Ok(object) => {
                     self.requester.notes.set_name(&name);
-                    if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
+                    if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) || resource.is(&API_SERVICES) {
                         self.settle_definitions()?;
                     } else if is_configuration(resource) {
                         self.settle_hooks()?;
@@ -1055,6 +1076,8 @@ impl Registry {
             self.finish_namespace(name)?;
         } else if scope.resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
             self.finish_definition(name)?;
+        } else if scope.resource.is(&API_SERVICES) {
+            self.settle_definitions()?;
         } else if is_configuration(scope.resource) {
             self.settle_hooks()?;
         } else if matches!(deleted, Deleted::Removed(_)) {
@@ -1463,6 +1486,8 @@ impl Registry {
                     } else if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
                         self.settle_definitions()?;
                         self.finish_definition(name)?;
+                    } else if resource.is(&API_SERVICES) {
+                        self.settle_definitions()?;
                     } else if is_configuration(resource) {
                         self.settle_hooks()?;
                     } else if is_done {

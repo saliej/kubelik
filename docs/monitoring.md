@@ -66,7 +66,9 @@ An object with the same name that is not from Konex stays as it is. The status o
 
 `kubectl top node` and `kubectl top pod` work without another program, about 30 seconds after the start. The
 same numbers control HorizontalPodAutoscalers
-([ADR 0032](decisions/0032-metrics.md), [ADR 0033](decisions/0033-autoscaling.md)).
+([ADR 0032](decisions/0032-metrics.md), [ADR 0033](decisions/0033-autoscaling.md)). Autoscalers can also use
+other values, such as the length of a queue, if a server for them is installed, for example KEDA
+([ADR 0049](decisions/0049-api-aggregation.md)).
 
 ## Metrics for Prometheus
 

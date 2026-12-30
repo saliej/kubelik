@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
+use super::aggregation::{self, Remote};
 use super::document::{at, is_deleting, items, name, now_timestamp, object_mut, set_default, text};
 use super::error::Cause;
 use super::json_path::JsonPath;
@@ -64,7 +65,7 @@ pub(super) struct ScalePaths {
 }
 
 /// Keep one copy of each text forever.
-fn intern(text: &str) -> &'static str {
+pub(super) fn intern(text: &str) -> &'static str {
     static TEXTS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
     let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(known) = texts.get(text) {
@@ -326,11 +327,13 @@ pub(crate) fn has_condition(definition: &Value, kind: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct Types {
     custom: Vec<Arc<Definition>>,
+    /// What servers in Pods answer for.
+    remotes: Arc<[Remote]>,
 }
 
 impl Types {
     /// Read all definitions. Those that did not change since the last time stay the same.
-    pub(super) fn new(definitions: &[Value], last: &Self) -> Self {
+    pub(super) fn new(definitions: &[Value], services: &[Value], last: &Self) -> Self {
         let custom = definitions.iter().filter_map(|definition| {
             let revision = revision(definition);
             let mut last = last.custom.iter();
@@ -341,7 +344,23 @@ impl Types {
         });
         Self {
             custom: custom.collect(),
+            remotes: Remote::all(services).into(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_remotes(services: &[Value]) -> Self {
+        Self::new(&[], services, &Self::default())
+    }
+
+    pub(crate) fn remotes(&self) -> &Arc<[Remote]> {
+        &self.remotes
+    }
+
+    /// Who answers for a version of a group instead of this server.
+    pub(crate) fn remote(&self, group: &str, version: &str) -> Option<&Remote> {
+        let is_same = |remote: &&Remote| (remote.group, remote.version) == (group, version);
+        self.remotes.iter().find(is_same)
     }
 
     pub(crate) fn definitions(&self) -> &[Arc<Definition>] {
@@ -394,6 +413,19 @@ impl Types {
 
     /// The versions of a group, the best one first. Empty if the group does not exist.
     pub fn versions(&self, group: &str) -> Vec<&'static str> {
+        let local = self.local_versions(group).into_iter();
+        let mut versions: Vec<_> = local
+            .filter(|version| self.remote(group, version).is_none())
+            .map(|version| (aggregation::priority(group).1, version))
+            .collect();
+        let remotes = self.remotes.iter().filter(|remote| remote.group == group);
+        versions.extend(remotes.map(|remote| (remote.priority().1, remote.version)));
+        versions.sort_by_key(|(own, version)| std::cmp::Reverse((*own, priority(version))));
+        versions.into_iter().map(|(_, version)| version).collect()
+    }
+
+    /// The versions of a group that this server can answer for.
+    pub(super) fn local_versions(&self, group: &str) -> Vec<&'static str> {
         // The core group is not found by its empty name.
         if Resource::groups().contains(&group) {
             return vec![Resource::version_of(group)];
@@ -410,17 +442,27 @@ impl Types {
         versions
     }
 
-    /// The names of all groups except the core group.
+    /// The names of all groups except the core group, the most important one first.
     pub fn groups(&self) -> Vec<&'static str> {
         let custom = self
             .custom
             .iter()
             .map(|definition| definition.stored().group);
-        let mut groups: Vec<_> = Resource::groups().into_iter().chain(custom).collect();
-        groups.sort_unstable();
+        let remotes = self.remotes.iter().map(|remote| remote.group);
+        let groups = Resource::groups().into_iter().chain(custom).chain(remotes);
+        let mut groups: Vec<_> = groups.collect();
+        groups.sort_by_cached_key(|group| (std::cmp::Reverse(self.priority(group)), *group));
         groups.dedup();
         groups.retain(|group| !self.versions(group).is_empty());
         groups
+    }
+
+    fn priority(&self, group: &str) -> i64 {
+        let remotes = self.remotes.iter().filter(|remote| remote.group == group);
+        let remotes = remotes.map(|remote| remote.priority().0);
+        let is_local = !self.local_versions(group).is_empty();
+        let local = is_local.then(|| aggregation::priority(group).0);
+        remotes.chain(local).max().unwrap_or_default()
     }
 
     /// The schema of a custom type for clients.

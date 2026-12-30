@@ -27,6 +27,12 @@ use crate::auth::tokens::new_key;
 use crate::files::write_atomically;
 
 const CA_NAME: &str = "konex-ca";
+/// Another authority, which only servers in Pods trust that extend the API.
+const FRONT_CA: &str = "front-proxy-ca";
+/// The name that these servers accept.
+pub(crate) const FRONT_CLIENT: &str = "front-proxy-client";
+/// All certificates that can be issued again at any time.
+const ISSUED: [&str; 4] = ["apiserver", "admin", "node", FRONT_CLIENT];
 const CA_VALIDITY: Duration = Duration::days(3650);
 const VALIDITY: Duration = Duration::days(365);
 /// Certificates are reissued when less than this remains.
@@ -84,12 +90,21 @@ pub struct Pki {
     pub admin: Credentials,
     /// Client certificate of the agent on this node.
     pub node: Credentials,
+    /// Proves to servers that extend the API that a request comes from this one.
+    pub front: Front,
     /// When the certificate authority expires, which only the user can replace.
     pub authority_expires: OffsetDateTime,
     /// When the first of the other certificates expires.
     pub expires: OffsetDateTime,
     /// Names of the certificates that this call created or reissued.
     pub issued: Vec<&'static str>,
+}
+
+/// The identity of this server for other servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Front {
+    pub ca_certificate: String,
+    pub client: Credentials,
 }
 
 /// What a certificate has to contain.
@@ -118,7 +133,7 @@ pub fn ensure(
         .map_err(io_error(directory))?;
 
     let mut issued = Vec::new();
-    let ca = Ca::ensure(directory, now, &mut issued)?;
+    let ca = Ca::ensure(directory, "ca", CA_NAME, now, &mut issued)?;
 
     let mut hosts: BTreeSet<String> = [
         "localhost",
@@ -161,7 +176,9 @@ pub fn ensure(
         usage: ExtendedKeyUsagePurpose::ClientAuth,
     })?;
 
-    let ends = [&server, &admin, &node].map(|credentials| {
+    let front = ensure_front(directory, now, &mut issued)?;
+
+    let ends = [&server, &admin, &node, &front.client].map(|credentials| {
         let certificate = &credentials.certificate;
         with_certificate(certificate, |parsed| {
             parsed.validity().not_after.to_datetime()
@@ -174,7 +191,43 @@ pub fn ensure(
         server,
         admin,
         node,
+        front,
         issued,
+    })
+}
+
+/// The authority for these certificates can be replaced, because the server tells the others about it.
+fn ensure_front(
+    directory: &Path,
+    now: OffsetDateTime,
+    issued: &mut Vec<&'static str>,
+) -> Result<Front, PkiError> {
+    let ends_soon = |ca: &Ca| ca.not_after < now + RENEW_BEFORE;
+    let ca = match Ca::ensure(directory, FRONT_CA, FRONT_CA, now, issued) {
+        Ok(ca) if !ends_soon(&ca) => ca,
+        Err(error)
+            if !matches!(
+                error,
+                PkiError::InvalidCa { .. } | PkiError::CaKeyMissing(_)
+            ) =>
+        {
+            return Err(error);
+        }
+        _ => {
+            remove(directory, FRONT_CA)?;
+            Ca::ensure(directory, FRONT_CA, FRONT_CA, now, issued)?
+        }
+    };
+    let profile = Profile {
+        name: FRONT_CLIENT,
+        common_name: FRONT_CLIENT.to_owned(),
+        organization: None,
+        hosts: BTreeSet::new(),
+        usage: ExtendedKeyUsagePurpose::ClientAuth,
+    };
+    Ok(Front {
+        client: ca.ensure_issued(directory, &profile, now, issued)?,
+        ca_certificate: ca.certificate,
     })
 }
 
@@ -233,7 +286,7 @@ pub(crate) fn expiry(directory: &Path) -> Result<Option<Expiry>, PkiError> {
         return Ok(None);
     };
     let mut issued = authority;
-    for name in ["apiserver", "admin", "node"] {
+    for name in ISSUED {
         issued = issued.min(end(name)?.unwrap_or(issued));
     }
     Ok(Some(Expiry { authority, issued }))
@@ -248,20 +301,25 @@ pub(crate) fn check(directory: &Path, now: OffsetDateTime) -> Result<(), PkiErro
             "it does not exist".to_owned(),
         ));
     }
-    Ca::ensure(directory, now, &mut Vec::new()).map(drop)
+    Ca::ensure(directory, "ca", CA_NAME, now, &mut Vec::new()).map(drop)
 }
 
 /// Delete the certificates that [`ensure`] can issue again.
 pub(crate) fn remove_issued(directory: &Path) -> Result<(), PkiError> {
-    for name in ["apiserver", "admin", "node"] {
-        let (certificate, key) = paths(directory, name);
-        for path in [certificate, key] {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(io_error(&path)(error));
-                }
-                _ => {}
+    ISSUED
+        .into_iter()
+        .try_for_each(|name| remove(directory, name))
+}
+
+/// Delete a certificate and its key.
+fn remove(directory: &Path, name: &str) -> Result<(), PkiError> {
+    let (certificate, key) = paths(directory, name);
+    for path in [certificate, key] {
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(io_error(&path)(error));
             }
+            _ => {}
         }
     }
     Ok(())
@@ -276,17 +334,19 @@ struct Ca {
 impl Ca {
     fn ensure(
         directory: &Path,
+        name: &'static str,
+        common_name: &str,
         now: OffsetDateTime,
         issued: &mut Vec<&'static str>,
     ) -> Result<Self, PkiError> {
-        let (certificate_path, key_path) = paths(directory, "ca");
+        let (certificate_path, key_path) = paths(directory, name);
         let certificate = read(&certificate_path)?;
         let key = match (read_key(&key_path)?, &certificate) {
             (Some(pem), _) => KeyPair::from_pem(&pem)
                 .map_err(|error| invalid_ca(&key_path, format!("cannot read key: {error}")))?,
             (None, Some(_)) => return Err(PkiError::CaKeyMissing(key_path)),
             (None, None) => {
-                let key = KeyPair::generate().map_err(issue_error("ca"))?;
+                let key = KeyPair::generate().map_err(issue_error(name))?;
                 write(&key_path, &key.serialize_pem(), 0o600)?;
                 key
             }
@@ -296,12 +356,12 @@ impl Ca {
             // The key is written first. If only the key exists, creating the certificate was
             // interrupted. Repeating it with the same key keeps issued certificates valid.
             None => {
-                let certificate = ca_params(now)
+                let certificate = ca_params(common_name, now)
                     .self_signed(&key)
-                    .map_err(issue_error("ca"))?
+                    .map_err(issue_error(name))?
                     .pem();
                 write(&certificate_path, &certificate, 0o644)?;
-                issued.push("ca");
+                issued.push(name);
                 certificate
             }
         };
@@ -412,10 +472,12 @@ impl Ca {
     }
 }
 
-fn ca_params(now: OffsetDateTime) -> CertificateParams {
+fn ca_params(common_name: &str, now: OffsetDateTime) -> CertificateParams {
     let mut params = CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(DnType::CommonName, CA_NAME);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name);
     params.not_before = now - CLOCK_SKEW;
     params.not_after = now + CA_VALIDITY;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));

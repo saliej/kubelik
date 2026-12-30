@@ -14,7 +14,7 @@ const AGGREGATED_GROUP: &str = "apidiscovery.k8s.io";
 
 pub(super) async fn core_versions(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(version) = aggregated(&headers) {
-        return respond_with_all(&state.registry.types(), version, &[""]);
+        return respond_with_all(&state, version, &[""]);
     }
     Json(json!({
         "kind": "APIVersions",
@@ -90,7 +90,7 @@ pub(super) fn check_version(types: &Types, group: &str, version: &str) -> Result
 pub(super) async fn groups(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let types = state.registry.types();
     if let Some(version) = aggregated(&headers) {
-        return respond_with_all(&types, version, &types.groups());
+        return respond_with_all(&state, version, &types.groups());
     }
     let groups = types.groups().into_iter();
     let groups: Vec<_> = groups.map(|group| describe_group(&types, group)).collect();
@@ -153,17 +153,22 @@ fn aggregated(headers: &HeaderMap) -> Option<&'static str> {
 }
 
 /// All types of the groups.
-fn respond_with_all(types: &Types, format: &str, groups: &[&str]) -> Response {
+fn respond_with_all(state: &AppState, format: &str, groups: &[&str]) -> Response {
+    let types = &state.registry.types();
     let items = groups.iter().map(|group| {
         let versions = match *group {
             "" => vec!["v1"],
             group => types.versions(group),
         };
         let versions = versions.into_iter().map(|version| {
+            let (entries, is_fresh) = match types.remote(group, version) {
+                Some(remote) => state.aggregator.resources(remote),
+                None => (entries(types, group, version), true),
+            };
             json!({
                 "version": version,
-                "resources": nested(group, version, entries(types, group, version)),
-                "freshness": "Current",
+                "resources": nested(group, version, entries),
+                "freshness": if is_fresh { "Current" } else { "Stale" },
             })
         });
         json!({

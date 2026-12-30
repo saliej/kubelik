@@ -161,7 +161,7 @@ pub(crate) fn matches_labels(selector: &Value, labels: &Value) -> Result<bool, S
 }
 
 /// Format a `LabelSelector` object like a selector on the command line.
-pub(super) fn format_selector(selector: &Value) -> String {
+pub(crate) fn format_selector(selector: &Value) -> String {
     let labels = selector["matchLabels"].as_object().into_iter().flatten();
     let labels = labels.map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or_default()));
     let expressions = items(&selector["matchExpressions"])

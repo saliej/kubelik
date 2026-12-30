@@ -91,8 +91,9 @@ struct Text {
 /// The document in version 2.
 pub(super) async fn v2(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let catalog = state.registry.types();
-    let types = all_versions(&catalog);
-    let types = types.into_iter().flat_map(|(group, version)| {
+    let types = all_versions(&catalog).into_iter();
+    let types = types.filter(|(group, version)| catalog.remote(group, version).is_none());
+    let types = types.flat_map(|(group, version)| {
         let resources: Vec<_> = catalog.in_version(group, version).collect();
         resources.into_iter().map(move |resource| {
             let identity = json!([{"group": group, "version": version, "kind": resource.kind}]);
@@ -325,6 +326,14 @@ pub(super) async fn index(State(state): State<AppState>) -> Json<Value> {
     let mut paths = Map::new();
     for (group, version) in all_versions(&types) {
         let path = path_of(group, version);
+        if let Some(remote) = types.remote(group, version) {
+            // Not every server describes its types.
+            if let Some(url) = state.aggregator.openapi(remote) {
+                let path = path.trim_start_matches('/').to_owned();
+                paths.insert(path, json!({"serverRelativeURL": url}));
+            }
+            continue;
+        }
         let mut url = format!("/openapi/v3{path}");
         // Clients keep documents until the URL changes.
         if types.in_version(group, version).any(Resource::is_custom) {

@@ -47,6 +47,11 @@ apiextensions.ServiceReference 1:namespace:always:one:string 2:name:always:one:s
 apiextensions.ValidationRule 1:rule:always:one:string 2:message:omitempty:one:string 3:messageExpression:omitempty:one:string 4:reason:pointer:one:string 5:fieldPath:omitempty:one:string 6:optionalOldSelf:pointer:one:bool
 apiextensions.WebhookClientConfig 3:url:pointer:one:string 1:service:pointer:one:apiextensions.ServiceReference 2:caBundle:omitempty:one:bytes
 apiextensions.WebhookConversion 2:clientConfig:pointer:one:apiextensions.WebhookClientConfig 3:conversionReviewVersions:always:list:string
+apiregistration.APIService 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:apiregistration.APIServiceSpec 3:status:omitempty:one:apiregistration.APIServiceStatus
+apiregistration.APIServiceCondition 1:type:always:one:string 2:status:always:one:string 3:lastTransitionTime:omitempty:one:time 4:reason:omitempty:one:string 5:message:omitempty:one:string
+apiregistration.APIServiceSpec 1:service:pointer:one:apiregistration.ServiceReference 2:group:omitempty:one:string 3:version:omitempty:one:string 4:insecureSkipTLSVerify:omitempty:one:bool 5:caBundle:omitempty:one:bytes:atomic 7:groupPriorityMinimum:always:one:int 8:versionPriority:always:one:int
+apiregistration.APIServiceStatus 1:conditions:omitempty:list:apiregistration.APIServiceCondition:by=type
+apiregistration.ServiceReference 1:namespace:omitempty:one:string 2:name:omitempty:one:string 3:port:pointer:one:int
 apps.ControllerRevision 1:metadata:omitempty:one:meta.ObjectMeta 2:data:always:one:raw 3:revision:always:one:int
 apps.DaemonSet 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:apps.DaemonSetSpec 3:status:omitempty:one:apps.DaemonSetStatus
 apps.DaemonSetCondition 1:type:always:one:string 2:status:always:one:string 3:lastTransitionTime:omitempty:one:time 4:reason:omitempty:one:string 5:message:omitempty:one:string
@@ -381,6 +386,27 @@ discovery.ForNode 1:name:always:one:string
 discovery.ForZone 1:name:always:one:string
 events.Event 1:metadata:always:one:meta.ObjectMeta 2:eventTime:always:one:microtime 3:series:pointer:one:events.EventSeries 4:reportingController:omitempty:one:string 5:reportingInstance:omitempty:one:string 6:action:omitempty:one:string 7:reason:omitempty:one:string 8:regarding:omitempty:one:core.ObjectReference:atomic 9:related:pointer:one:core.ObjectReference:atomic 10:note:omitempty:one:string 11:type:omitempty:one:string 12:deprecatedSource:omitempty:one:core.EventSource 13:deprecatedFirstTimestamp:omitempty:one:time 14:deprecatedLastTimestamp:omitempty:one:time 15:deprecatedCount:omitempty:one:int
 events.EventSeries 1:count:always:one:int 2:lastObservedTime:always:one:microtime
+flowcontrol.ExemptPriorityLevelConfiguration 1:nominalConcurrencyShares:pointer:one:int 2:lendablePercent:pointer:one:int
+flowcontrol.FlowDistinguisherMethod 1:type:always:one:string
+flowcontrol.FlowSchema 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:flowcontrol.FlowSchemaSpec 3:status:omitempty:one:flowcontrol.FlowSchemaStatus
+flowcontrol.FlowSchemaCondition 1:type:omitempty:one:string 2:status:omitempty:one:string 3:lastTransitionTime:omitempty:one:time 4:reason:omitempty:one:string 5:message:omitempty:one:string
+flowcontrol.FlowSchemaSpec 1:priorityLevelConfiguration:always:one:flowcontrol.PriorityLevelConfigurationReference 2:matchingPrecedence:always:one:int 3:distinguisherMethod:pointer:one:flowcontrol.FlowDistinguisherMethod 4:rules:omitempty:list:flowcontrol.PolicyRulesWithSubjects
+flowcontrol.FlowSchemaStatus 1:conditions:omitempty:list:flowcontrol.FlowSchemaCondition:by=type
+flowcontrol.GroupSubject 1:name:always:one:string
+flowcontrol.LimitResponse 1:type:always:one:string 2:queuing:pointer:one:flowcontrol.QueuingConfiguration
+flowcontrol.LimitedPriorityLevelConfiguration 1:nominalConcurrencyShares:pointer:one:int 2:limitResponse:omitempty:one:flowcontrol.LimitResponse 3:lendablePercent:pointer:one:int 4:borrowingLimitPercent:pointer:one:int
+flowcontrol.NonResourcePolicyRule 1:verbs:always:list:string:set 6:nonResourceURLs:always:list:string:set
+flowcontrol.PolicyRulesWithSubjects 1:subjects:always:list:flowcontrol.Subject 2:resourceRules:omitempty:list:flowcontrol.ResourcePolicyRule 3:nonResourceRules:omitempty:list:flowcontrol.NonResourcePolicyRule
+flowcontrol.PriorityLevelConfiguration 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:omitempty:one:flowcontrol.PriorityLevelConfigurationSpec 3:status:omitempty:one:flowcontrol.PriorityLevelConfigurationStatus
+flowcontrol.PriorityLevelConfigurationCondition 1:type:omitempty:one:string 2:status:omitempty:one:string 3:lastTransitionTime:omitempty:one:time 4:reason:omitempty:one:string 5:message:omitempty:one:string
+flowcontrol.PriorityLevelConfigurationReference 1:name:always:one:string
+flowcontrol.PriorityLevelConfigurationSpec 1:type:always:one:string 2:limited:pointer:one:flowcontrol.LimitedPriorityLevelConfiguration 3:exempt:pointer:one:flowcontrol.ExemptPriorityLevelConfiguration
+flowcontrol.PriorityLevelConfigurationStatus 1:conditions:omitempty:list:flowcontrol.PriorityLevelConfigurationCondition:by=type
+flowcontrol.QueuingConfiguration 1:queues:always:one:int 2:handSize:always:one:int 3:queueLengthLimit:always:one:int
+flowcontrol.ResourcePolicyRule 1:verbs:always:list:string:set 2:apiGroups:always:list:string:set 3:resources:always:list:string:set 4:clusterScope:omitempty:one:bool 5:namespaces:always:list:string:set
+flowcontrol.ServiceAccountSubject 1:namespace:always:one:string 2:name:always:one:string
+flowcontrol.Subject 1:kind:always:one:string 2:user:pointer:one:flowcontrol.UserSubject 3:group:pointer:one:flowcontrol.GroupSubject 4:serviceAccount:pointer:one:flowcontrol.ServiceAccountSubject
+flowcontrol.UserSubject 1:name:always:one:string
 meta.Condition 1:type:always:one:string 2:status:always:one:string 3:observedGeneration:omitempty:one:int 4:lastTransitionTime:always:one:time 5:reason:always:one:string 6:message:always:one:string
 meta.DeleteOptions 1:gracePeriodSeconds:pointer:one:int 2:preconditions:pointer:one:meta.Preconditions 3:orphanDependents:pointer:one:bool 4:propagationPolicy:pointer:one:string 5:dryRun:omitempty:list:string 6:ignoreStoreReadErrorWithClusterBreakingPotential:pointer:one:bool
 meta.FieldSelectorRequirement 1:key:always:one:string 2:operator:always:one:string 3:values:omitempty:list:string

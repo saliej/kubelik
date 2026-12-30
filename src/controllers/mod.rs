@@ -4,10 +4,12 @@
 //! Passes do not keep state, so that they can be repeated at any time. A pass that has nothing to
 //! do does not write, which ends the sequence of passes that a change causes.
 
+mod api_groups;
 mod api_service;
 mod autoscaler;
 mod cluster_role;
 mod cron_job;
+mod custom_metrics;
 mod daemon_set;
 mod deployment;
 mod disruption;
@@ -32,10 +34,12 @@ use std::time::{Duration as StdDuration, Instant};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::watch::Receiver;
 use tokio::time::sleep;
 use tracing::{error, warn};
 
 pub use autoscaler::Autoscaling;
+pub use custom_metrics::Source as MetricSource;
 pub(crate) use recorder::{EventKind, record, record_once};
 pub(crate) use revisions::short_hash;
 pub(crate) use scheduler::{host_ports, is_everywhere, is_tolerated};
@@ -73,6 +77,8 @@ fn watched(registry: &Registry) -> Vec<&'static Resource> {
 #[derive(Clone)]
 pub struct Settings {
     pub authority: Authority,
+    /// The certificate authority for servers that extend the API.
+    pub front_ca: Receiver<Arc<str>>,
     /// The port of the API server.
     pub api_port: u16,
     /// `None` if add-ons cannot run here. They stay as they are.
@@ -151,7 +157,7 @@ impl Pass<'_> {
 type Controller = fn(&mut Pass, &Settings) -> Result<(), ApiError>;
 
 /// All controllers, in the order in which they run.
-const CONTROLLERS: [(&str, Controller); 17] = [
+const CONTROLLERS: [(&str, Controller); 18] = [
     ("garbage", |pass, _| garbage::collect(pass)),
     // Before Pods can start, because they need the certificate authority.
     ("service accounts", |pass, settings| {
@@ -159,6 +165,10 @@ const CONTROLLERS: [(&str, Controller); 17] = [
     }),
     ("the API", |pass, settings| {
         api_service::reconcile(pass, settings.api_port)
+    }),
+    ("groups of the API", |pass, settings| {
+        let front_ca = settings.front_ca.borrow().clone();
+        api_groups::reconcile(pass, &settings.authority.ca_certificate, &front_ca)
     }),
     ("add-ons", |pass, settings| {
         if let Some(config) = &settings.addons {
