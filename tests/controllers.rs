@@ -3704,12 +3704,33 @@ fn approved_requests_get_certificates() {
             &[],
         ),
         ("other", "example.com/signer", &client, "jane", "dev", &[]),
+        (
+            "kubelet",
+            "kubernetes.io/kube-apiserver-client-kubelet",
+            &client,
+            "system:node:a",
+            "system:nodes",
+            &[],
+        ),
+        (
+            "denied",
+            "kubernetes.io/kube-apiserver-client",
+            &client,
+            "jane",
+            "dev",
+            &[],
+        ),
     ];
     for (name, signer, usages, common_name, organization, dns_names) in requests {
         let pem = certificate_request(common_name, organization, dns_names);
         let request = signing_request(name, signer, (*usages).clone(), &pem);
         cluster.create(&CERTIFICATE_SIGNING_REQUESTS, request);
-        if name != "pending" {
+        if name == "denied" {
+            let denied = json!({"status": {"conditions": [{
+                "type": "Denied", "status": "True", "reason": "Test",
+            }]}});
+            cluster.patch(&CERTIFICATE_SIGNING_REQUESTS, name, Part::Approval, denied);
+        } else if name != "pending" {
             let approved = json!({"status": {"conditions": [{
                 "type": "Approved", "status": "True", "reason": "Test",
             }]}});
@@ -3738,7 +3759,7 @@ fn approved_requests_get_certificates() {
             condition["type"] == "Failed" && condition["reason"] == "SignerValidationFailure"
         })
     };
-    for name in ["client", "serving"] {
+    for name in ["client", "serving", "kubelet"] {
         let pem = certificate(name);
         let (_, pem) = x509_parser::pem::parse_x509_pem(&pem).expect("pem");
         let parsed = pem.parse_x509().expect("certificate");
@@ -3750,14 +3771,15 @@ fn approved_requests_get_certificates() {
         assert!(failed(name), "{name} fails");
         assert!(certificate(name).is_empty(), "{name} has no certificate");
     }
-    for name in ["pending", "other"] {
+    for name in ["pending", "other", "denied"] {
         assert!(
             !failed(name) && certificate(name).is_empty(),
             "{name} waits"
         );
     }
 
-    // Decided requests go after an hour, the others after a day.
+    // Decided requests go after an hour, requests without conditions after a day, and approved
+    // ones wait for their signer.
     cluster.now += Duration::hours(2);
     cluster.settle();
     let names: Vec<_> = cluster
@@ -3765,8 +3787,13 @@ fn approved_requests_get_certificates() {
         .iter()
         .map(|request| name(request).to_owned())
         .collect();
-    assert_eq!(names, ["pending"]);
+    assert_eq!(names, ["other", "pending"]);
     cluster.now += Duration::days(1);
     assert_eq!(cluster.settle(), None);
-    assert!(cluster.list(&CERTIFICATE_SIGNING_REQUESTS).is_empty());
+    let names: Vec<_> = cluster
+        .list(&CERTIFICATE_SIGNING_REQUESTS)
+        .iter()
+        .map(|request| name(request).to_owned())
+        .collect();
+    assert_eq!(names, ["other"]);
 }

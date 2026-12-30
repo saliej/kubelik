@@ -52,29 +52,44 @@ fn needs_certificate(request: &Value) -> bool {
             .contains(&text(request, &["spec", "signerName"]))
 }
 
-/// When a request is removed: an hour after the decision, a day after it was made without one, or
-/// when its certificate expires.
+/// When a request is removed, as upstream does it: an hour after it was denied or failed, or
+/// issued and approved, when its certificate expires, or a day after it was made if it has no
+/// conditions. Approved requests wait for their signer, however long it takes.
 fn expiry(request: &Value) -> Option<time::OffsetDateTime> {
-    let decided = [APPROVED, DENIED, FAILED]
-        .into_iter()
-        .filter_map(|kind| condition(request, kind))
-        .filter_map(|condition| {
-            let time = text(condition, &["lastUpdateTime"]);
-            let time = if time.is_empty() {
-                text(condition, &["lastTransitionTime"])
-            } else {
-                time
-            };
-            parse_timestamp(time)
-        })
-        .max();
-    match decided {
-        Some(time) => Some(time + DECIDED),
-        None => {
-            let created = text(request, &["metadata", "creationTimestamp"]);
-            parse_timestamp(created).map(|time| time + PENDING)
+    let decided = |kind: &str| {
+        let condition = condition(request, kind)?;
+        if condition["status"] != "True" {
+            return None;
         }
+        let time = text(condition, &["lastUpdateTime"]);
+        let time = if time.is_empty() {
+            text(condition, &["lastTransitionTime"])
+        } else {
+            time
+        };
+        parse_timestamp(time).map(|time| time + DECIDED)
+    };
+    let certificate = text(request, &["status", "certificate"]);
+    let mut times = vec![decided(DENIED), decided(FAILED)];
+    if !certificate.is_empty() {
+        times.push(decided(APPROVED));
+        times.push(not_after(certificate));
     }
+    if items(at(request, &["status", "conditions"])).is_empty() {
+        let created = text(request, &["metadata", "creationTimestamp"]);
+        times.push(parse_timestamp(created).map(|time| time + PENDING));
+    }
+    times.into_iter().flatten().min()
+}
+
+/// When the first certificate expires.
+fn not_after(encoded: &str) -> Option<time::OffsetDateTime> {
+    let data = STANDARD.decode(encoded).ok()?;
+    let pem = x509_parser::pem::Pem::iter_from_buffer(&data)
+        .next()?
+        .ok()?;
+    let certificate = pem.parse_x509().ok()?;
+    Some(certificate.validity().not_after.to_datetime())
 }
 
 fn remove(pass: &Pass, request: &Value) -> Result<(), ApiError> {
@@ -122,22 +137,23 @@ fn check(spec: &Value, subject: &Subject) -> Result<Grant, String> {
         .filter_map(Value::as_str)
         .collect();
     let signer = text(spec, &["signerName"]);
-    let (needed, allowed): (&str, &[&str]) = match signer {
-        KUBELET_SERVING_SIGNER => (
-            "server auth",
-            &["digital signature", "key encipherment", "server auth"],
-        ),
-        _ => (
-            "client auth",
-            &["digital signature", "key encipherment", "client auth"],
-        ),
+    let needed = match signer {
+        KUBELET_SERVING_SIGNER => "server auth",
+        _ => "client auth",
     };
+    let allowed = ["digital signature", "key encipherment", needed];
     if !usages.contains(&needed) {
         return Err(format!("usages must include {needed:?}"));
     }
     if let Some(usage) = usages.iter().find(|usage| !allowed.contains(usage)) {
         return Err(format!(
             "usage {usage:?} is not allowed for signer {signer}"
+        ));
+    }
+    // The signers of kubelets want exactly these usages, with or without key encipherment.
+    if signer != CLIENT_SIGNER && !usages.contains(&"digital signature") {
+        return Err(format!(
+            "usages must include \"digital signature\" for signer {signer}"
         ));
     }
     match signer {
@@ -181,6 +197,7 @@ fn check(spec: &Value, subject: &Subject) -> Result<Grant, String> {
 fn fail(pass: &Pass, request: &Value, reason: &str, message: &str) -> Result<(), ApiError> {
     let now = format_time(pass.now);
     let mut conditions = items(at(request, &["status", "conditions"])).to_vec();
+    conditions.retain(|condition| condition["type"] != FAILED);
     conditions.push(json!({
         "type": FAILED,
         "status": "True",

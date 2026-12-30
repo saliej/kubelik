@@ -350,14 +350,18 @@ impl Signer {
     /// A PEM certificate for a PEM request.
     pub(crate) fn sign(
         &self,
-        request: &str,
+        pem_request: &str,
         grant: &Grant,
         now: OffsetDateTime,
     ) -> Result<String, String> {
         let mut issued = Vec::new();
         let ca = Ca::load(&self.directory, now, &mut issued).map_err(|error| error.to_string())?;
-        let mut request = rcgen::CertificateSigningRequestParams::from_pem(request)
+        let mut request = rcgen::CertificateSigningRequestParams::from_pem(pem_request)
             .map_err(|error| format!("cannot read the request: {error}"))?;
+        check_unique_attributes(
+            request.params.distinguished_name.iter().count(),
+            pem_request,
+        )?;
         let params = &mut request.params;
         params.is_ca = rcgen::IsCa::ExplicitNoCa;
         params.not_before = now - CLOCK_SKEW;
@@ -385,6 +389,30 @@ impl Signer {
             .map_err(|error| format!("cannot sign: {error}"))?;
         Ok(certificate.pem())
     }
+}
+
+/// The certificate has one value for each type of attribute in its subject, so a request with
+/// several, for example several organizations, would lose some of them.
+fn check_unique_attributes(kept: usize, pem_request: &str) -> Result<(), String> {
+    use x509_parser::prelude::FromDer;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem_request.as_bytes())
+        .map_err(|error| format!("cannot read the request: {error}"))?;
+    let (_, request) =
+        x509_parser::certification_request::X509CertificationRequest::from_der(&pem.contents)
+            .map_err(|error| format!("cannot read the request: {error}"))?;
+    let count = request
+        .certification_request_info
+        .subject
+        .iter_attributes()
+        .count();
+    if count != kept {
+        return Err(
+            "subjects with an attribute type more than once, such as several \
+                    organizations, are not supported"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// A positive random serial number, as RFC 5280 asks for.

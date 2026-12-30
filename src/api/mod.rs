@@ -2015,6 +2015,11 @@ fn combine(rules: &Rules, part: Part, old: &Value, mut changed: Value) -> Value 
         }
         return new;
     }
+    // As upstream, a request keeps its spec on updates, which clients may send without the fields
+    // that the server set.
+    if resource.is(&CERTIFICATE_SIGNING_REQUESTS) && part == Part::Main {
+        changed["spec"] = old["spec"].clone();
+    }
     if part == Part::Status {
         let mut new = old.clone();
         new["status"] = changed["status"].take();

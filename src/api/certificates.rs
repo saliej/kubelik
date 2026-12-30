@@ -65,6 +65,34 @@ pub(crate) struct Subject {
     pub uris: Vec<String>,
 }
 
+/// Names that every reader understands in the same way, so that what signers check is what the
+/// certificate says: one attribute in each part, one common name, and text values.
+fn check_names(subject: &x509_parser::x509::X509Name) -> Result<(), String> {
+    if subject.iter().any(|part| part.iter().count() != 1) {
+        return Err("the subject must have one attribute in each part".to_owned());
+    }
+    if subject.iter_common_name().count() > 1 {
+        return Err("the subject must have at most one common name".to_owned());
+    }
+    if subject.iter_attributes().any(|attribute| {
+        attribute.as_str().is_err()
+            || !matches!(
+                attribute.attr_value().tag(),
+                der_tag::PRINTABLE_STRING | der_tag::UTF8_STRING | der_tag::IA5_STRING
+            )
+    }) {
+        return Err("the values of the subject must be printable or UTF-8 strings".to_owned());
+    }
+    Ok(())
+}
+
+mod der_tag {
+    use x509_parser::der_parser::asn1_rs::Tag;
+    pub(super) const PRINTABLE_STRING: Tag = Tag::PrintableString;
+    pub(super) const UTF8_STRING: Tag = Tag::Utf8String;
+    pub(super) const IA5_STRING: Tag = Tag::Ia5String;
+}
+
 /// Read the PEM request in `spec.request`, which JSON has in base64.
 pub(crate) fn parse_request(request: &Value) -> Result<Subject, String> {
     use base64::Engine;
@@ -74,7 +102,7 @@ pub(crate) fn parse_request(request: &Value) -> Result<Subject, String> {
         .map_err(|_| "must be base64".to_owned())?;
     let (_, pem) =
         parse_x509_pem(&pem).map_err(|_| "PEM block type must be CERTIFICATE REQUEST")?;
-    if pem.label != "CERTIFICATE REQUEST" && pem.label != "NEW CERTIFICATE REQUEST" {
+    if pem.label != "CERTIFICATE REQUEST" {
         return Err("PEM block type must be CERTIFICATE REQUEST".to_owned());
     }
     let (_, csr) = X509CertificationRequest::from_der(&pem.contents)
@@ -82,6 +110,7 @@ pub(crate) fn parse_request(request: &Value) -> Result<Subject, String> {
     csr.verify_signature()
         .map_err(|_| "the signature of the request is not valid".to_owned())?;
     let info = &csr.certification_request_info;
+    check_names(&info.subject)?;
     let names = |values: Vec<String>| values;
     let mut subject = Subject {
         common_name: info
@@ -258,6 +287,13 @@ fn conditions(request: &Value, causes: &mut Vec<Cause>) {
     }
     let certificate = text(request, &["status", "certificate"]);
     if !certificate.is_empty() {
+        if let Err(detail) = check_certificates(certificate) {
+            causes.push(Cause::invalid(
+                "status.certificate",
+                &json!("<certificate data>"),
+                &detail,
+            ));
+        }
         if has_condition(request, DENIED) {
             let detail = "a certificate cannot be issued for a denied request";
             causes.push(Cause::forbidden("status.certificate", detail));
@@ -267,6 +303,31 @@ fn conditions(request: &Value, causes: &mut Vec<Cause>) {
             causes.push(Cause::forbidden("status.certificate", detail));
         }
     }
+}
+
+/// One or more PEM certificates and nothing else, as upstream requires.
+fn check_certificates(encoded: &str) -> Result<(), String> {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "must be base64".to_owned())?;
+    let mut count = 0;
+    for pem in x509_parser::pem::Pem::iter_from_buffer(&data) {
+        let pem = pem.map_err(|error| format!("cannot read PEM: {error}"))?;
+        if pem.label != "CERTIFICATE" {
+            return Err(format!(
+                "only CERTIFICATE PEM blocks are allowed, found {:?}",
+                pem.label
+            ));
+        }
+        pem.parse_x509()
+            .map_err(|error| format!("cannot read the certificate: {error}"))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err("must contain at least one CERTIFICATE PEM block".to_owned());
+    }
+    Ok(())
 }
 
 pub(crate) fn has_condition(request: &Value, kind: &str) -> bool {
@@ -294,7 +355,14 @@ pub(super) fn combine_status(old: &Value, changed: &Value, is_approval: bool) ->
         if status.is_null() {
             status = json!({});
         }
-        status["conditions"] = changed["status"]["conditions"].clone();
+        match &changed["status"]["conditions"] {
+            Value::Null => {
+                if let Some(fields) = status.as_object_mut() {
+                    fields.remove("conditions");
+                }
+            }
+            conditions => status["conditions"] = conditions.clone(),
+        }
         status
     } else {
         let mut status = changed["status"].clone();
@@ -367,7 +435,12 @@ impl Registry {
     ) -> Result<(), ApiError> {
         let verb = match part {
             Part::Approval => "approve",
-            Part::Status if new["status"]["certificate"] != old["status"]["certificate"] => "sign",
+            Part::Status
+                if new["status"]["certificate"] != old["status"]["certificate"]
+                    || new["status"]["conditions"] != old["status"]["conditions"] =>
+            {
+                "sign"
+            }
             _ => return Ok(()),
         };
         let signer = signer_name(new);
@@ -487,5 +560,152 @@ mod tests {
         let mut causes = Vec::new();
         conditions(&request, &mut causes);
         assert_eq!(causes.len(), 1);
+    }
+
+    fn request_pem(names: &[(rcgen::DnType, rcgen::DnValue)]) -> String {
+        use base64::Engine;
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        for (kind, value) in names {
+            params.distinguished_name.push(kind.clone(), value.clone());
+        }
+        let key = rcgen::KeyPair::generate().expect("key");
+        let pem = params.serialize_request(&key).expect("request").pem();
+        base64::engine::general_purpose::STANDARD.encode(pem.expect("pem"))
+    }
+
+    #[test]
+    fn subjects_are_read_in_one_way() {
+        let both = request_pem(&[
+            (rcgen::DnType::CommonName, "jane".into()),
+            (rcgen::DnType::OrganizationName, "dev".into()),
+        ]);
+        let subject = parse_request(&both.into()).expect("valid");
+        assert_eq!(subject.common_name, "jane");
+        assert_eq!(subject.organizations, ["dev"]);
+        // Readers that skip other string types would see another subject than readers that do not.
+        let teletex = rcgen::string::TeletexString::try_from(MASTERS).expect("text");
+        let teletex = request_pem(&[
+            (rcgen::DnType::OrganizationName, "dev".into()),
+            (
+                rcgen::DnType::CustomDnType(vec![2, 5, 4, 11]),
+                rcgen::DnValue::TeletexString(teletex),
+            ),
+        ]);
+        assert!(parse_request(&teletex.into()).is_err());
+    }
+
+    struct Cluster {
+        registry: Registry,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Cluster {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("create temp directory");
+            let path = dir.path().join("kubelik.db");
+            let store = crate::datastore::Store::open(&path).expect("open datastore");
+            let registry = Registry::new(store).expect("create registry");
+            Self {
+                registry,
+                _dir: dir,
+            }
+        }
+
+        fn as_user(&self, user: &str) -> Registry {
+            let requester = super::super::Requester {
+                identity: std::sync::Arc::new(crate::auth::Identity::new(
+                    user.to_owned(),
+                    Vec::new(),
+                )),
+                authorizer: std::sync::Arc::default(),
+                notes: crate::audit::Notes::default(),
+                is_internal: false,
+            };
+            self.registry.for_client("test", requester)
+        }
+
+        fn grant(&self, user: &str, verb: &str) {
+            let scope = |resource| super::super::Scope {
+                resource,
+                namespace: None,
+            };
+            let role = json!({"metadata": {"name": verb}, "rules": [{
+                "apiGroups": [GROUP], "resources": ["signers"], "verbs": [verb],
+                "resourceNames": ["kubernetes.io/*"],
+            }]});
+            let binding = json!({"metadata": {"name": verb},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": verb},
+                "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": user}]});
+            let strict = super::super::FieldValidation::Strict;
+            let roles = scope(&super::super::CLUSTER_ROLES);
+            self.registry.create(&roles, role, strict).expect("role");
+            let bindings = scope(&super::super::CLUSTER_ROLE_BINDINGS);
+            self.registry
+                .create(&bindings, binding, strict)
+                .expect("binding");
+        }
+    }
+
+    fn write(registry: &Registry, part: Part, patch: Value) -> Result<Value, ApiError> {
+        let scope = super::super::Scope {
+            resource: &CERTIFICATE_SIGNING_REQUESTS,
+            namespace: None,
+        };
+        let merge = super::super::PatchType::Merge;
+        let strict = super::super::FieldValidation::Strict;
+        registry
+            .patch(&scope, "a", part, merge, &patch, strict)
+            .map(|written| written.object)
+    }
+
+    #[test]
+    fn signers_decide_and_sign_with_permission() {
+        let cluster = Cluster::new();
+        let jane = cluster.as_user("jane");
+        let scope = super::super::Scope {
+            resource: &CERTIFICATE_SIGNING_REQUESTS,
+            namespace: None,
+        };
+        let strict = super::super::FieldValidation::Strict;
+        let request = |names: &[(rcgen::DnType, rcgen::DnValue)]| {
+            json!({"metadata": {"name": "a"}, "spec": {
+                "request": request_pem(names), "signerName": CLIENT_SIGNER,
+                "usages": ["client auth"], "username": "root", "groups": ["system:masters"],
+            }})
+        };
+        let masters = request(&[
+            (rcgen::DnType::CommonName, "jane".into()),
+            (rcgen::DnType::OrganizationName, MASTERS.into()),
+        ]);
+        let error = jane.create(&scope, masters, strict).expect_err("masters");
+        assert_eq!(error.code, 403);
+        let plain = request(&[(rcgen::DnType::CommonName, "jane".into())]);
+        let created = jane.create(&scope, plain, strict).expect("create").object;
+        assert_eq!(created["spec"]["username"], "jane");
+        assert_eq!(created["spec"]["groups"], json!([]));
+
+        // Updates keep the spec that the server set.
+        let changed = json!({"spec": {"username": "root"}});
+        let updated = write(&jane, Part::Main, changed).expect("update");
+        assert_eq!(updated["spec"]["username"], "jane");
+
+        let approve = json!({"status": {"conditions": [condition(APPROVED)]}});
+        let error = write(&jane, Part::Approval, approve.clone()).expect_err("approve");
+        assert_eq!(error.code, 403);
+        cluster.grant("jane", "approve");
+        let approved = write(&jane, Part::Approval, approve).expect("approve");
+        assert!(has_condition(&approved, APPROVED));
+
+        // Approval cannot issue, and status needs the right to sign.
+        let issue = json!({"status": {"certificate": "Y2VydA=="}});
+        let kept = write(&jane, Part::Approval, issue.clone()).expect("approval");
+        assert!(kept["status"]["certificate"].is_null());
+        let failed = json!({"status": {"conditions": [condition(APPROVED), condition(FAILED)]}});
+        let error = write(&jane, Part::Status, failed).expect_err("sign");
+        assert_eq!(error.code, 403);
+        cluster.grant("jane", "sign");
+        let error = write(&jane, Part::Status, issue).expect_err("not a certificate");
+        assert_eq!(error.code, 422);
     }
 }
