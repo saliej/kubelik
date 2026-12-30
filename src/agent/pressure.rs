@@ -392,8 +392,15 @@ async fn check(node: &Arc<Node>, state: &mut State) -> Result<(), Error> {
         }
         node.evicting.notify_one();
     }
-    // Also remembers which images are used.
-    let unused = unused_images(node, &mut state.images).await?;
+    // Also remembers which images are used. Without knowing them, everything stays, but the
+    // conditions are still reported.
+    let unused = match unused_images(node, &mut state.images).await {
+        Ok(unused) => unused,
+        Err(error) => {
+            warn!("cannot find unused images: {error}");
+            Vec::new()
+        }
+    };
     if is_low_disk && !unused.is_empty() {
         let is_removed;
         (space, is_removed) = collect(node, &unused, limits).await?;
