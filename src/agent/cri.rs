@@ -1,5 +1,6 @@
 //! Client for the container runtime interface (CRI).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -172,6 +173,50 @@ impl Client {
             })
         });
         Ok(counters.collect())
+    }
+
+    /// How much the containers changed in the files of their images, in bytes, by the UID of the Pod
+    /// and the name of the container.
+    pub(super) async fn changed_files(&self) -> Result<HashMap<(String, String), u64>, Status> {
+        let request = with_timeout(v1::ListContainerStatsRequest::default());
+        let response = self.runtime.clone().list_container_stats(request).await?;
+        let mut sizes: HashMap<_, u64> = HashMap::new();
+        for stats in response.into_inner().stats {
+            let mut labels = stats.attributes.unwrap_or_default().labels;
+            let layer = stats.writable_layer.and_then(|layer| layer.used_bytes);
+            if let Some(uid) = labels.remove(POD_UID)
+                && let Some(name) = labels.remove(CONTAINER_NAME)
+            {
+                *sizes.entry((uid, name)).or_default() += layer.map_or(0, |size| size.value);
+            }
+        }
+        Ok(sizes)
+    }
+
+    pub(super) async fn images(&self) -> Result<Vec<v1::Image>, Status> {
+        let request = with_timeout(v1::ListImagesRequest::default());
+        let response = self.images.clone().list_images(request).await?;
+        Ok(response.into_inner().images)
+    }
+
+    /// The names and IDs of the images of all containers.
+    pub(super) async fn used_images(&self) -> Result<Vec<String>, Status> {
+        let request = with_timeout(v1::ListContainersRequest::default());
+        let response = self.runtime.clone().list_containers(request).await?;
+        let containers = response.into_inner().containers.into_iter();
+        Ok(containers
+            .flat_map(|container| {
+                let name = container.image.unwrap_or_default().image;
+                [name, container.image_ref, container.image_id]
+            })
+            .collect())
+    }
+
+    pub(super) async fn remove_image(&self, image: &str) -> Result<(), Status> {
+        let request = with_timeout(v1::RemoveImageRequest {
+            image: image_spec(image),
+        });
+        ignore_missing(self.images.clone().remove_image(request).await)
     }
 
     /// The status of a container. `None` if it does not exist anymore.

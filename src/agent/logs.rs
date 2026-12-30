@@ -33,11 +33,14 @@ pub struct LogOptions {
     pub limit_bytes: Option<u64>,
 }
 
+/// The directory with the output of a container.
+pub(super) fn directory(pod: &Path, container: &str) -> PathBuf {
+    pod.join("logs").join(container)
+}
+
 /// The file with the output of a container.
 pub(super) fn file(pod: &Path, container: &str, attempt: u32) -> PathBuf {
-    pod.join("logs")
-        .join(container)
-        .join(format!("{attempt}.log"))
+    directory(pod, container).join(format!("{attempt}.log"))
 }
 
 /// The name of an older file. Higher numbers are older.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio::time::{sleep, timeout};
@@ -20,6 +20,7 @@ use tracing::{error, info, warn};
 use super::cri::Client;
 use super::namespace::Namespace;
 use super::{Error, Settings, node, stopped};
+use crate::api::document::items;
 use crate::datastore::Revision;
 use crate::files;
 
@@ -27,6 +28,8 @@ use crate::files;
 const PAUSE_IMAGE: &str = "registry.k8s.io/pause:3.10.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The description of the images in an archive is much smaller.
+const MAX_INDEX: u64 = 1024 * 1024;
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// Addresses of the Pods. This cannot be configured yet.
 pub(super) const POD_NETWORK: &str = "10.42.0.0/24";
@@ -272,8 +275,10 @@ disable = true
         })
     }
 
-    /// Load images from archives: the one in the payload, and those that the user provides.
-    pub(super) async fn import_images(&self, provided: &Path) -> io::Result<()> {
+    /// Load images from archives: the one in the payload, and those that the user provides. Returns
+    /// their names.
+    pub(super) async fn import_images(&self, provided: &Path) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
         for directory in [&self.programs.join("images"), provided] {
             let entries = match fs::read_dir(directory) {
                 Ok(entries) => entries,
@@ -284,6 +289,10 @@ disable = true
                 let path = entry?.path();
                 if path.extension().is_none_or(|extension| extension != "tar") {
                     continue;
+                }
+                match image_names(&path) {
+                    Ok(found) => names.extend(found),
+                    Err(error) => warn!("cannot read {}: {error}", path.display()),
                 }
                 let output = self
                     .command("ctr")
@@ -301,8 +310,36 @@ disable = true
                 }
             }
         }
-        Ok(())
+        Ok(names)
     }
+}
+
+/// Read the names of the images in an archive, which has the format of OCI or Docker.
+fn image_names(path: &Path) -> io::Result<Vec<String>> {
+    let mut archive = tar::Archive::new(fs::File::open(path)?);
+    let mut names = Vec::new();
+    for entry in archive.entries_with_seek()? {
+        let entry = entry?;
+        let file = entry.path()?.into_owned();
+        if entry.size() > MAX_INDEX {
+            continue;
+        }
+        if file == Path::new("index.json") {
+            let index: Value = serde_json::from_reader(entry)?;
+            let images = items(&index["manifests"]).iter();
+            names.extend(images.filter_map(|image| {
+                let name = image["annotations"]["io.containerd.image.name"].as_str()?;
+                Some(name.to_owned())
+            }));
+        } else if file == Path::new("manifest.json") {
+            let manifest: Value = serde_json::from_reader(entry)?;
+            let tags = items(&manifest)
+                .iter()
+                .flat_map(|image| items(&image["RepoTags"]));
+            names.extend(tags.filter_map(|tag| Some(tag.as_str()?.to_owned())));
+        }
+    }
+    Ok(names)
 }
 
 async fn stop(mut child: Child) {

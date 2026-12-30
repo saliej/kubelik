@@ -11,6 +11,7 @@ mod netlink;
 mod node;
 pub mod payload;
 mod policy;
+mod pressure;
 mod probes;
 mod proxy;
 mod reset;
@@ -26,7 +27,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -55,6 +56,7 @@ pub use logs::LogOptions;
 use namespace::Namespace;
 pub(crate) use node::STARTING;
 use payload::Payload;
+use pressure::Eviction;
 use proxy::Proxy;
 pub use reset::reset;
 use worker::{Identity, Worker};
@@ -113,6 +115,12 @@ struct Node {
     host_ports: tokio::sync::Mutex<()>,
     /// See [`Runtime::protected`].
     protected: watch::Receiver<Revision>,
+    /// Images that are never removed, because the machine may have no other source.
+    kept_images: Vec<String>,
+    /// Why Pods have to end, by their UID.
+    evictions: Mutex<HashMap<String, Eviction>>,
+    /// Tells that there are new ones.
+    evicting: Notify,
 }
 
 impl Node {
@@ -121,6 +129,7 @@ impl Node {
         tokens: &Arc<Issuer>,
         settings: &Settings,
         runtime: &Runtime,
+        kept_images: Vec<String>,
     ) -> Self {
         Self {
             name: settings.node_name.clone(),
@@ -135,7 +144,16 @@ impl Node {
             namespace: runtime.namespace.clone(),
             host_ports: tokio::sync::Mutex::default(),
             protected: runtime.protected.subscribe(),
+            kept_images,
+            evictions: Mutex::default(),
+            evicting: Notify::new(),
         }
+    }
+
+    fn evictions(&self) -> MutexGuard<'_, HashMap<String, Eviction>> {
+        self.evictions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn address(&self) -> IpAddr {
@@ -224,7 +242,8 @@ async fn halt_pods(
     settings: &Settings,
     runtime: &Runtime,
 ) -> Result<(), Error> {
-    let node = Arc::new(Node::new(registry, tokens, settings, runtime));
+    let node = Node::new(registry, tokens, settings, runtime, Vec::new());
+    let node = Arc::new(node);
     {
         let (registry, name) = (registry.clone(), settings.node_name.clone());
         let reason = "the node is shutting down";
@@ -283,10 +302,10 @@ async fn work(
     let name = settings.node_name.clone();
     let client = Client::new(&runtime.socket());
     let version = runtime.wait_until_ready(&client).await?;
-    runtime
+    let images = runtime
         .import_images(&settings.data_dir.join("images"))
         .await?;
-    let node = Arc::new(Node::new(&registry, &tokens, settings, runtime));
+    let node = Arc::new(Node::new(&registry, &tokens, settings, runtime, images));
     describe(&node, &name, &version).await?;
     info!("node {name} runs pods with {version}");
 
@@ -322,6 +341,7 @@ async fn work(
         result = charts::run(helm) => result,
         result = storage::provide(node.clone()) => result,
         result = storage::measure(node.clone()) => result,
+        result = pressure::watch(node.clone()) => result,
         result = manage(node, name, containers) => result,
     }
 }
@@ -458,6 +478,9 @@ async fn manage(
             }
             // Statuses and variables of containers contain it.
             Ok(()) = address.changed() => {
+                workers.values().for_each(|changes| changes.notify_one());
+            }
+            () = node.evicting.notified() => {
                 workers.values().for_each(|changes| changes.notify_one());
             }
             Some(uid) = containers.recv() => {

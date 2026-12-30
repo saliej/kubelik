@@ -102,7 +102,7 @@ pub(super) fn set_ready(
     patch_status(registry, name, &patch)
 }
 
-fn patch_status(registry: &Registry, name: &str, patch: &Value) -> Result<(), ApiError> {
+pub(super) fn patch_status(registry: &Registry, name: &str, patch: &Value) -> Result<(), ApiError> {
     registry.patch(
         &scope(),
         name,

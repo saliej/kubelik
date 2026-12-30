@@ -195,7 +195,14 @@ fn describe_node(node: Option<&Value>) -> Component {
     let ready = items(conditions)
         .iter()
         .find(|condition| condition["type"] == "Ready");
+    let pressure = items(conditions).iter().find(|condition| {
+        ["DiskPressure", "MemoryPressure"].contains(&text(condition, &["type"]))
+            && condition["status"] == "True"
+    });
     let (state, message) = match (node, ready) {
+        _ if let Some(pressure) = pressure => {
+            (State::Failed, text(pressure, &["message"]).to_owned())
+        }
         (Some(node), Some(ready)) if ready["status"] == "True" => (
             State::Ok,
             text(node, &["status", "nodeInfo", "containerRuntimeVersion"]).to_owned(),

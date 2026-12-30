@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 use super::cri::v1::{self, ContainerState};
 use super::cri::{Container, Observed};
 use super::namespace::Port;
+use super::pressure::{self, Eviction};
 use super::probes::{self, HealthMap, Monitor, Target};
 use super::spec::{self, Context};
 use super::state::{self, Backoff, Facts, Step};
@@ -41,6 +42,8 @@ const HOOK_LIMIT: StdDuration = StdDuration::from_secs(3600);
 const CONFIGURATION_ERROR: &str = "CreateContainerConfigError";
 /// Workers check their Pod this often even if no change was reported.
 const RESYNC: StdDuration = StdDuration::from_secs(60);
+/// The most seconds that Pods get to stop when they use too much.
+const EVICTION_GRACE: i64 = 10;
 /// The largest part of a termination message that is kept, as in upstream Kubernetes.
 const MAX_MESSAGE: u64 = 4096;
 
@@ -307,14 +310,20 @@ impl Worker {
             // Deleted without waiting for the agent, or before the agent started.
             self.stop(None).await?;
             self.clean_up().await?;
+            pressure::forget(&self.node, &self.identity);
             return Ok(Next::Stop);
         };
         if is_deleting(&pod) {
             return self.delete(&pod).await;
         }
         if ["Succeeded", "Failed"].contains(&text(&pod, &["status", "phase"])) {
+            pressure::forget(&self.node, &self.identity);
             self.stop(None).await?;
             return Ok(Next::Wait(None));
+        }
+        let eviction = self.node.evictions().get(&self.identity.uid).cloned();
+        if let Some(eviction) = eviction {
+            return self.evict(&pod, &eviction).await;
         }
         let client = &self.node.client;
         let observed = client.observe(&self.identity.uid).await?;
@@ -548,6 +557,28 @@ impl Worker {
         }
         let end = json!({"phase": "Failed", "reason": "DeadlineExceeded", "message": message});
         self.report_with(pod, Some(&end)).await?;
+        Ok(Next::Wait(None))
+    }
+
+    /// End a Pod that uses too much.
+    async fn evict(&mut self, pod: &Value, eviction: &Eviction) -> Result<Next, Error> {
+        self.monitors.clear();
+        self.waiting.clear();
+        pressure::announce(&self.node, pod, eviction).await;
+        let grace = grace_period(pod).min(EVICTION_GRACE);
+        self.stop_containers(Some(pod), grace).await?;
+        self.stop(None).await?;
+        let end = json!({"phase": "Failed", "reason": "Evicted", "message": eviction.message});
+        let mut result = self.report_with(pod, Some(&end)).await;
+        if eviction.frees_disk {
+            // Without this, the datastore can be unable to store the end.
+            self.clean_up().await?;
+            if result.is_err() {
+                result = self.report_with(pod, Some(&end)).await;
+            }
+        }
+        result?;
+        pressure::forget(&self.node, &self.identity);
         Ok(Next::Wait(None))
     }
 
