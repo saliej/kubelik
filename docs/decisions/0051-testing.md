@@ -39,6 +39,11 @@ mounts that stay.
 **Benchmarks are tests.** `tests/vm/benchmark.py` measures in a machine with 2 CPUs and 2 GB of memory, and fails if a
 budget is not kept. It uses nothing but Python, so that it can also run elsewhere.
 
+While 100 Pods start at once, both CPUs are overloaded. No budget applies to this, so it is only reported. A higher
+priority for the server would halve the slowest reads there (measured with `renice -n -10`), but then the Pods need a
+quarter longer to start, and every program that the server starts would have to give the priority back. The allocator
+mimalloc makes the server faster as well, but nearly triples its memory after such a load. Konex uses neither.
+
 ## Alternatives considered
 
 - **cargo-fuzz (libFuzzer).** It finds deeper cases, because it follows the branches of the program, but it needs a

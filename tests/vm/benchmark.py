@@ -25,6 +25,8 @@ CLIENTS = 4
 CHANGES = 200
 # Pods that start one after another.
 STARTS = 20
+# How long the reads are measured while many Pods start, in seconds.
+BURST = 12
 
 failures = []
 
@@ -153,12 +155,35 @@ def is_ready(event):
     return pod["metadata"]["name"] if ready else None
 
 
+MAPS = f"/api/v1/namespaces/{NAMESPACE}/configmaps"
+
+
+def get(index):
+    return lambda client: client.send("GET", f"{MAPS}/map-{index % OBJECTS}")[1]
+
+
+def get_page(_):
+    return lambda client: client.send("GET", f"{MAPS}?limit=100")[1]
+
+
 def measure_reads(clients, title):
-    maps = f"/api/v1/namespaces/{NAMESPACE}/configmaps"
-    get = lambda index: lambda client: client.send("GET", f"{maps}/map-{index % OBJECTS}")[1]
     report(f"get an object{title}", parallel(clients, map(get, range(READS))), p99=20)
-    pages = lambda _: lambda client: client.send("GET", f"{maps}?limit=100")[1]
-    report(f"list 100 objects{title}", parallel(clients, map(pages, range(READS // 10))), p99=100)
+    pages = parallel(clients, map(get_page, range(READS // 10)))
+    report(f"list 100 objects{title}", pages, p99=100)
+
+
+def measure_burst(clients, title):
+    """Measure for a fixed time, so that a faster server does not measure another part of the burst.
+
+    The new Pods keep all processors busy. No target applies to that, so this only reports.
+    """
+    objects, pages = [], []
+    end = time.perf_counter() + BURST
+    while time.perf_counter() < end:
+        objects += parallel(clients, map(get, range(100)))
+        pages += parallel(clients, map(get_page, range(10)))
+    report(f"get an object{title}", objects)
+    report(f"list 100 objects{title}", pages)
 
 
 def main():
@@ -190,23 +215,22 @@ def main():
 
 def run(options, new_client, clients, space):
     client = clients[0]
-    maps = f"{space}/configmaps"
 
     def create_map(index):
         document = {"metadata": {"name": f"map-{index}"}, "data": {"text": "a" * 1024}}
-        return lambda client: client.send("POST", maps, document)[1]
+        return lambda client: client.send("POST", MAPS, document)[1]
 
     report("create an object", parallel(clients, map(create_map, range(OBJECTS))))
     measure_reads(clients, "")
 
     revision = lambda event: event["object"].get("data", {}).get("change")
-    watch = Watch(new_client(), maps, revision)
+    watch = Watch(new_client(), MAPS, revision)
     kind = "application/merge-patch+json"
     durations, starts = [], []
     for index in range(CHANGES):
         starts.append(time.perf_counter())
         patch = {"data": {"change": str(index)}}
-        durations.append(client.send("PATCH", f"{maps}/map-{index}", patch, kind)[1])
+        durations.append(client.send("PATCH", f"{MAPS}/map-{index}", patch, kind)[1])
     ends = watch.wait([str(index) for index in range(CHANGES)], 60)
     report("change an object", durations)
     delays = [(end - start) * 1000 for start, end in zip(starts, ends)]
@@ -240,7 +264,7 @@ def run(options, new_client, clients, space):
                 "template": {"metadata": {"labels": labels}, "spec": pod_spec(options.image)},
             },
         })
-    measure_reads(clients, ", while pods start")
+    measure_burst(clients, ", while pods start")
     wanted = options.pods // 10 * 10
     while True:
         items = client.send("GET", pods)[0]["items"]
