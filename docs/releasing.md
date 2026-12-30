@@ -41,12 +41,26 @@ VM_TESTS=benchmark tests/vm/run.sh
 CI looks for known vulnerabilities every day, and runs `tests/vm/run.sh` for each change. See also the
 [conformance tests](conformance.md) and [ADR 0051](decisions/0051-testing.md).
 
+## Create the key
+
+This is necessary once, before the first release:
+
+```sh
+minisign -G -p packaging/konex.pub -s ~/.minisign/konex.key
+```
+
+It asks for a password, which encrypts the secret key. Commit `packaging/konex.pub`. The secret key and its password
+must never be in the repository or in CI. Keep a copy of both in different places, one of them offline.
+
+Programs accept upgrades from one key only. If the key is lost or stolen, create another one, and publish it through a
+channel that users trust. They have to pass it once with `--update-public-key`, or install the new version by hand.
+
 ## Sign
 
 Compare `SHA256SUMS` with the one built by CI for the same commit, then:
 
 ```sh
-MINISIGN_SECRET_KEY=/path/to/konex.key scripts/build-release.sh
+MINISIGN_SECRET_KEY=~/.minisign/konex.key scripts/build-release.sh
 ```
 
 The public key belongs in `packaging/konex.pub`. The build adds it to the programs, which then only accept

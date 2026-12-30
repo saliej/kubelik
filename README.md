@@ -73,3 +73,8 @@ cargo fmt --check
 
 `cargo build` creates a server without a container runtime, which is enough for the API: `cargo run -- server`.
 `scripts/build-release.sh` builds the complete program, and [`tests/vm`](tests/vm) tests it on whole machines.
+
+## License
+
+Konex has the [Apache License 2.0](LICENSE). The programs that it contains, such as containerd and slirp4netns, have
+their own licenses. `knx` unpacks them next to these programs, in the directory `licenses`.

@@ -19,3 +19,5 @@ coverage.*
 .idea/
 .vscode/
 *.swp
+# Secret keys never belong in the repository.
+*.key

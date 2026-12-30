@@ -41,4 +41,5 @@ Phase 0 includes a spike to show how they are built and signed.
 
 - Generate the release key and put its public half in `packaging/konex.pub` before the first public release.
   `knx upgrade` checks signatures since ADR 0040.
-- Choose a license and include it in the archives.
+- Done: the license is Apache-2.0, as for Kubernetes and containerd. It is part of the archives and images. Bundled
+  programs keep their own licenses.

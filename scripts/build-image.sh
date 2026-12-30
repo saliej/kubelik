@@ -65,9 +65,11 @@ for arch in "$@"; do
     install -d -m 0755 "$root" "$root"/{etc,etc/ssl,etc/ssl/certs,usr,usr/local,usr/local/bin,run,var,var/lib}
     install -d -m 0700 "$root/var/lib/konex"
     install -d -m 1777 "$root/tmp"
-    tar --extract --gzip --file "$archive" --directory "$stage" "$name/knx" "$name/licenses"
+    tar --extract --gzip --file "$archive" --directory "$stage" "$name/knx" "$name/LICENSE" \
+        "$name/licenses"
     install -m 0755 "$stage/$name/knx" "$root/usr/local/bin/knx"
     cp -R "$stage/$name/licenses" "$root/licenses"
+    cp "$stage/$name/LICENSE" "$root/licenses/konex-LICENSE"
     install -m 0644 "target/tools/$authorities" "$root/etc/ssl/certs/ca-certificates.crt"
 
     pack "$root" "$stage/layer.tar"

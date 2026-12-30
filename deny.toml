@@ -8,8 +8,6 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-# Konex has no license yet (docs/implementation-plan.md).
-private = { ignore = true }
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 
 [bans]

@@ -97,7 +97,7 @@ for arch in "$@"; do
     name=knx-$version-linux-$arch
     install -d -m 0755 "$stage/$name"
     install -m 0755 "$binary" "$stage/$name/knx"
-    install -m 0644 README.md config.example.json "$stage/$name/"
+    install -m 0644 LICENSE README.md config.example.json "$stage/$name/"
     install -m 0755 packaging/install.sh packaging/uninstall.sh "$stage/$name/"
     cp -R packaging/systemd "$stage/$name/"
     install -d -m 0755 "$stage/$name/licenses"
