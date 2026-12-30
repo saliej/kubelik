@@ -16,6 +16,7 @@ mod streams;
 mod tls;
 mod usage;
 mod watch;
+mod webhook;
 mod websocket;
 
 use std::fs::{self, DirBuilder};
@@ -209,6 +210,10 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
             },
         ));
         let access = settings.as_ref().map(agent::Access::new);
+        registry.set_caller(Arc::new(webhook::HttpCaller {
+            access: access.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        }));
         let (halt, halting) = oneshot::channel();
         let (sockets, incoming) = mpsc::channel(1);
         let listeners = Listeners {

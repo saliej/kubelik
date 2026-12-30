@@ -50,7 +50,7 @@ use crate::datastore::{Revision, StoreError};
 use crate::kubeconfig;
 use crate::telemetry::Telemetry;
 use crate::usage::Meter;
-pub use access::{Access, Session, Streams};
+pub use access::{Access, Connection, Session, Streams};
 use charts::Helm;
 use containerd::Runtime;
 use cri::{Client, POD_NAME, POD_NAMESPACE, POD_UID};

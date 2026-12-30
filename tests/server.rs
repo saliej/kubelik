@@ -409,13 +409,14 @@ fn discovery_lists_the_resources() {
     let pod = &get("/openapi/v2")["definitions"]["io.k8s.core.v1.Pod"];
     assert_eq!(pod["x-kubernetes-group-version-kind"][0]["kind"], "Pod");
     let groups = get("/apis")["groups"].clone();
-    assert_eq!(groups[1]["preferredVersion"]["groupVersion"], "apps/v1");
+    assert_eq!(groups[2]["preferredVersion"]["groupVersion"], "apps/v1");
     let names = groups.as_array().expect("groups").iter();
     let names: Vec<_> = names.map(|group| group["name"].as_str()).collect();
     let names: Vec<_> = names.into_iter().flatten().collect();
     assert_eq!(
         names,
         [
+            "admissionregistration.k8s.io",
             "apiextensions.k8s.io",
             "apps",
             "authentication.k8s.io",

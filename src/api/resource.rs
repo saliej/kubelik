@@ -1,5 +1,8 @@
 //! The resource types that the API serves.
 
+use k8s_openapi::api::admissionregistration::v1::{
+    MutatingWebhookConfiguration, ValidatingWebhookConfiguration,
+};
 use k8s_openapi::api::apps::v1::{
     ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet,
 };
@@ -31,7 +34,8 @@ use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
     autoscaling, batch, configuration, disruption, event, helm, lease, limits, namespace,
-    networking, node, pod, priority, quota, rbac, runtime_class, service, storage, workload,
+    networking, node, pod, priority, quota, rbac, registration, runtime_class, service, storage,
+    workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -728,8 +732,38 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static MUTATING_WEBHOOKS: Resource = Resource {
+    group: registration::GROUP,
+    kind: "MutatingWebhookConfiguration",
+    plural: "mutatingwebhookconfigurations",
+    singular: "mutatingwebhookconfiguration",
+    categories: &["api-extensions"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<MutatingWebhookConfiguration>,
+    set_defaults: registration::set_mutating_defaults,
+    validate: registration::validate_mutating,
+    has_generation: true,
+    ..BASE
+};
+
+pub static VALIDATING_WEBHOOKS: Resource = Resource {
+    group: registration::GROUP,
+    kind: "ValidatingWebhookConfiguration",
+    plural: "validatingwebhookconfigurations",
+    singular: "validatingwebhookconfiguration",
+    categories: &["api-extensions"],
+    namespaced: false,
+    has_status: false,
+    decode: decode::<ValidatingWebhookConfiguration>,
+    set_defaults: registration::set_validating_defaults,
+    validate: registration::validate_validating,
+    has_generation: true,
+    ..BASE
+};
+
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 45] = [
+pub static RESOURCES: [&Resource; 47] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -745,6 +779,8 @@ pub static RESOURCES: [&Resource; 45] = [
     &SECRETS,
     &SERVICE_ACCOUNTS,
     &SERVICES,
+    &MUTATING_WEBHOOKS,
+    &VALIDATING_WEBHOOKS,
     &CUSTOM_RESOURCE_DEFINITIONS,
     &CONTROLLER_REVISIONS,
     &DAEMON_SETS,

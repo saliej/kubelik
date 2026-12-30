@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
-use super::types::UNKNOWN;
 use super::*;
 
 fn environment() -> Environment {

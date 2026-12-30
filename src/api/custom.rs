@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::document::{at, is_deleting, items, name, now_timestamp, object_mut, set_default, text};
 use super::error::Cause;
 use super::json_path::JsonPath;
+use super::registration;
 use super::resource::{NEW_EVENTS, RESOURCES, REVIEWS, Resource, USAGE_GROUP};
 use super::structural::{self, Kind, Schema};
 use super::validation::{is_dns_label, is_dns_subdomain};
@@ -201,6 +202,12 @@ impl Definition {
     /// The type in the version in which objects are stored.
     pub(crate) fn stored(&self) -> &'static Resource {
         self.versions[self.storage].resource
+    }
+
+    /// The type in all versions that clients can use.
+    pub(super) fn served(&self) -> Vec<&'static Resource> {
+        let versions = self.versions.iter().filter(|version| version.is_served);
+        versions.map(|version| version.resource).collect()
     }
 
     fn version(&self, name: &str) -> Option<&Version> {
@@ -609,17 +616,15 @@ fn validate_conversion(conversion: &Value, causes: &mut Vec<Cause>) {
             if client.is_null() {
                 let detail = "required when strategy is set to Webhook";
                 causes.push(Cause::required(field, detail));
-            } else if client["url"].is_null() == client["service"].is_null() {
-                let detail = "exactly one of url or service is required";
-                causes.push(Cause::required(field, detail));
+            } else {
+                registration::validate_client(client, field, causes);
             }
-            let versions = items(&webhook["conversionReviewVersions"]);
-            if !versions.iter().any(|version| version == "v1") {
-                let field = "spec.conversion.webhook.conversionReviewVersions";
-                let detail = "must include v1";
-                let versions = &webhook["conversionReviewVersions"];
-                causes.push(Cause::invalid(field, versions, detail));
-            }
+            registration::validate_versions(
+                &webhook["conversionReviewVersions"],
+                "spec.conversion.webhook.conversionReviewVersions",
+                &["v1", "v1beta1"],
+                causes,
+            );
         }
         other => {
             let strategies = ["None", "Webhook"];

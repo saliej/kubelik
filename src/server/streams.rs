@@ -14,12 +14,13 @@ use futures_util::stream::unfold;
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use tokio::io::copy_bidirectional;
 use tracing::debug;
 
 use super::http::{AppState, blocking};
+use super::resources::client;
 use super::websocket;
 use crate::agent::{Access, LogOptions, Session, Streams};
 use crate::api::document::parse_timestamp;
@@ -77,8 +78,17 @@ pub(super) async fn respond(
     let parameters = Query::<Vec<(String, String)>>::try_from_uri(request.uri());
     let parameters = parameters.map_err(|error| ApiError::bad_request(error.body_text()))?;
     let parameters = Parameters(parameters.0);
-    let registry = state.registry.clone();
-    let pod = blocking(move || registry.get(&scope, &name)).await?;
+    let registry = client(&state, &request);
+    let options = options(subresource, &parameters)?;
+    let part = subresource.to_owned();
+    let pod = blocking(move || {
+        let pod = registry.get(&scope, &name)?;
+        if let Some(options) = options {
+            registry.admit("CONNECT", &scope, &name, &part, options)?;
+        }
+        Ok(pod)
+    })
+    .await?;
     let access = state
         .access
         .clone()
@@ -113,6 +123,38 @@ pub(super) async fn respond(
         return Err(ApiError::bad_request("this request needs an upgrade"));
     }
     tunnel(&access, &pod, session, request).await
+}
+
+/// Describe a session for webhooks. Reading logs is not a connection.
+fn options(subresource: &str, parameters: &Parameters) -> Result<Option<Value>, ApiError> {
+    let kind = match subresource {
+        "exec" => "PodExecOptions",
+        "attach" => "PodAttachOptions",
+        "portforward" => "PodPortForwardOptions",
+        _ => return Ok(None),
+    };
+    let mut options = json!({"apiVersion": "v1", "kind": kind});
+    if subresource == "portforward" {
+        let ports = parameters.all("ports").flat_map(|ports| ports.split(','));
+        let ports = ports.map(|port| {
+            let message = || ApiError::bad_request(format!("{port:?} is not a valid port"));
+            port.parse::<u16>().map_err(|_| message())
+        });
+        options["ports"] = ports.collect::<Result<Vec<_>, _>>()?.into();
+        return Ok(Some(options));
+    }
+    for key in ["stdin", "stdout", "stderr", "tty"] {
+        if parameters.is_true(key) {
+            options[key] = true.into();
+        }
+    }
+    if !parameters.get("container").is_empty() {
+        options["container"] = parameters.get("container").into();
+    }
+    if subresource == "exec" {
+        options["command"] = parameters.all("command").collect();
+    }
+    Ok(Some(options))
 }
 
 async fn logs(

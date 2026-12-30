@@ -107,7 +107,11 @@ impl Rules {
     /// Whether the generation of an object has to increase.
     pub(super) fn is_new_generation(&self, new: &Value, old: &Value) -> bool {
         if self.definition.is_none() {
-            return self.resource.has_generation && new.get("spec") != old.get("spec");
+            // Configurations of webhooks have no specification.
+            let is_new = ["spec", "webhooks"]
+                .iter()
+                .any(|key| new.get(key) != old.get(key));
+            return self.resource.has_generation && is_new;
         }
         let is_counted = |key: &str| {
             !["metadata", "apiVersion", "kind"].contains(&key)

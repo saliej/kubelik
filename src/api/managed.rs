@@ -154,7 +154,7 @@ fn write(resource: &Resource, mut entries: Vec<Entry>) -> Value {
     entries.collect()
 }
 
-fn subresource(part: Part) -> &'static str {
+pub(super) fn subresource(part: Part) -> &'static str {
     match part {
         Part::Main => "",
         Part::Status => "status",

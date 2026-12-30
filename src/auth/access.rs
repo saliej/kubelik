@@ -15,7 +15,7 @@ use crate::controllers::changed_since;
 use crate::datastore::Revision;
 
 /// Members may do everything, so that nobody can lock out the administrator.
-const MASTERS: &str = "system:masters";
+pub(crate) const MASTERS: &str = "system:masters";
 const POLICY: [&Resource; 4] = [
     &CLUSTER_ROLES,
     &CLUSTER_ROLE_BINDINGS,
@@ -61,6 +61,16 @@ impl Action {
                 name: name.to_owned(),
             },
         }
+    }
+
+    /// The same action on a part of the object.
+    pub(crate) fn with_subresource(mut self, subresource: &str) -> Self {
+        if let Target::Resource { resource, .. } = &mut self.target
+            && !subresource.is_empty()
+        {
+            *resource = format!("{resource}/{subresource}");
+        }
+        self
     }
 
     fn namespace(&self) -> &str {

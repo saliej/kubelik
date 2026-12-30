@@ -62,6 +62,13 @@ impl Checker<'_> {
         self.variable(first).is_none()
     }
 
+    /// Whether a variable has this name, and no later one hides its first part.
+    fn is_variable_with_points(&self, name: &str) -> bool {
+        let find = |name: &str| self.scope.iter().rposition(|(own, _)| &**own == name);
+        let first = name.split('.').next().unwrap_or(name);
+        find(name).is_some_and(|position| find(first).is_none_or(|first| first < position))
+    }
+
     pub fn check(&mut self, expression: &mut Expr) -> Checked {
         let at = expression.at;
         if let Kind::Name(_) | Kind::Field { .. } = &expression.kind
@@ -70,6 +77,12 @@ impl Checker<'_> {
             && self.is_free(&name)
         {
             expression.kind = Kind::Literal(Value::Type(name.into()));
+        }
+        if let Kind::Field { .. } = &expression.kind
+            && let Some(name) = expression.qualified_name()
+            && self.is_variable_with_points(&name)
+        {
+            expression.kind = Kind::Name(name.into());
         }
         match &mut expression.kind {
             Kind::Literal(value) => Ok((type_of(value), 0)),

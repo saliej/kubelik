@@ -43,7 +43,6 @@ pub(crate) enum Value {
     Format(&'static Format),
     Version(Arc<semver::Version>),
     /// Something that only the caller knows.
-    #[expect(dead_code, reason = "admission policies need it")]
     Host(Arc<dyn Host>),
 }
 

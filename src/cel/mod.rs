@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use regex::Regex;
 
-pub(crate) use types::{Field, Item, Merge, Object, Type};
-pub(crate) use value::Value;
+pub(crate) use types::{Field, Item, Merge, Object, Type, UNKNOWN};
+pub(crate) use value::{Host, Value};
 
 /// Parts of an expression can be in each other this many times.
 const MAX_DEPTH: usize = 100;

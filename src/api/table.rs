@@ -298,6 +298,11 @@ pub fn table(
             ("Drivers", "integer", 0),
             ("Age", "string", 0),
         ],
+        "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => &[
+            ("Name", "string", 0),
+            ("Webhooks", "integer", 0),
+            ("Age", "string", 0),
+        ],
         "RuntimeClass" => &[
             ("Name", "string", 0),
             ("Handler", "string", 0),
@@ -476,6 +481,9 @@ pub fn table(
                 "CSINode" => {
                     let drivers = items(at(object, &["spec", "drivers"])).len();
                     json!([name(object), drivers, age])
+                }
+                "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => {
+                    json!([name(object), items(&object["webhooks"]).len(), age])
                 }
                 "RuntimeClass" => json!([name(object), object["handler"], age]),
                 "ClusterRole" | "Role" | "LimitRange" | "CustomResourceDefinition" => {

@@ -1,0 +1,866 @@
+//! Webhooks that decide about requests, and change new objects.
+//!
+//! The registry holds no lock while it waits for an answer, because webhooks can use the API.
+
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use tracing::warn;
+
+use super::conditions::{self, AUTHORIZER, Conditions, REQUEST_CHECK, Variables};
+use super::document::{at, items, name, new_uid, text};
+use super::selector::matches_labels;
+use super::{
+    ApiError, FieldValidation, Filter, MUTATING_WEBHOOKS, NAMESPACES, Registry, Resource, Scope,
+    VALIDATING_WEBHOOKS, patch, registration, set_identity,
+};
+use crate::auth::Identity;
+use crate::auth::access::{self, Action, Authorizer};
+use crate::cel;
+
+/// Sends questions to webhooks, and waits for the answers.
+pub trait Caller: Send + Sync {
+    /// `client` says how to reach the webhook. Fails if there is no valid answer in time.
+    fn call(
+        &self,
+        registry: &Registry,
+        client: &Value,
+        question: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String>;
+}
+
+/// Who sends a request.
+#[derive(Clone)]
+pub(crate) struct Requester {
+    pub identity: Arc<Identity>,
+    pub authorizer: Arc<Authorizer>,
+}
+
+impl Requester {
+    /// A part of the server itself.
+    pub(super) fn internal(manager: &str) -> Self {
+        let groups = vec![
+            access::MASTERS.to_owned(),
+            crate::auth::AUTHENTICATED.to_owned(),
+        ];
+        Self {
+            identity: Arc::new(Identity::new(format!("system:{manager}"), groups)),
+            authorizer: Arc::default(),
+        }
+    }
+}
+
+/// One webhook of a configuration.
+#[derive(Debug)]
+struct Hook {
+    name: String,
+    /// Everything that the configuration says about it.
+    source: Value,
+    conditions: Conditions,
+    can_fail: bool,
+    can_repeat: bool,
+}
+
+/// All webhooks, in the order in which they are called.
+#[derive(Debug, Default)]
+pub(super) struct Hooks {
+    mutating: Vec<Hook>,
+    validating: Vec<Hook>,
+}
+
+impl Hooks {
+    fn new(mutating: &[Value], validating: &[Value]) -> Self {
+        let read = |configurations: &[Value]| {
+            let mut configurations: Vec<_> = configurations.iter().collect();
+            configurations.sort_by_key(|configuration| name(configuration));
+            let hooks = configurations
+                .into_iter()
+                .flat_map(|configuration| items(&configuration["webhooks"]));
+            let environment = conditions::environment();
+            hooks
+                .map(|hook| Hook {
+                    name: text(hook, &["name"]).to_owned(),
+                    // Problems were found when the configuration was stored.
+                    conditions: Conditions::compile(
+                        &hook["matchConditions"],
+                        &environment,
+                        "",
+                        &mut Vec::new(),
+                    ),
+                    can_fail: hook["failurePolicy"] == "Ignore",
+                    can_repeat: hook["reinvocationPolicy"] == "IfNeeded",
+                    source: hook.clone(),
+                })
+                .collect()
+        };
+        Self {
+            mutating: read(mutating),
+            validating: read(validating),
+        }
+    }
+}
+
+/// What somebody wants to do.
+#[derive(Clone)]
+pub(super) struct Attributes<'a> {
+    pub operation: &'static str,
+    pub scope: &'a Scope,
+    pub name: &'a str,
+    /// Empty for the object itself.
+    pub subresource: &'a str,
+    /// The group, the version, and the kind of the object, if it is not of the resource type.
+    pub kind: Option<(&'a str, &'a str, &'a str)>,
+    pub old: Option<&'a Value>,
+}
+
+/// The resource type in the form in which a webhook wants to see it.
+struct Selected(&'static Resource);
+
+/// The answer of a webhook that allows a request.
+struct Allowed {
+    patch: Option<Value>,
+}
+
+/// Why a webhook did not allow a request.
+enum Refusal {
+    /// There is no valid answer.
+    Failed(String),
+    Denied(ApiError),
+}
+
+/// Reasons that clients know.
+const REASONS: [&str; 20] = [
+    "AlreadyExists",
+    "BadRequest",
+    "Conflict",
+    "Expired",
+    "Forbidden",
+    "Gone",
+    "InternalError",
+    "Invalid",
+    "MethodNotAllowed",
+    "NotAcceptable",
+    "NotFound",
+    "RequestEntityTooLarge",
+    "ServerTimeout",
+    "ServiceUnavailable",
+    "StoreReadError",
+    "Timeout",
+    "TooManyRequests",
+    "Unauthorized",
+    "UnsupportedMediaType",
+    "Unknown",
+];
+
+impl Attributes<'_> {
+    fn resource(&self) -> &'static Resource {
+        self.scope.resource
+    }
+
+    /// Requests about a namespace count as requests in it.
+    fn namespace(&self) -> &str {
+        if self.resource().is(&NAMESPACES) {
+            return self.name;
+        }
+        self.scope.namespace.as_deref().unwrap_or_default()
+    }
+
+    /// Configurations are exempt, so that a broken one can always be repaired.
+    fn is_exempt(&self) -> bool {
+        self.resource().group == registration::GROUP
+    }
+
+    /// Whether a rule is about this request, if its resource had another version.
+    fn matches(&self, rule: &Value, resource: &Resource) -> bool {
+        let contains = |key: &str, wanted: &str| {
+            let values = items(&rule[key]).iter();
+            let mut values = values.filter_map(Value::as_str);
+            values.any(|value| value == "*" || value == wanted)
+        };
+        let is_in_namespace = resource.namespaced && self.scope.namespace.is_some();
+        let has_scope = match text(rule, &["scope"]) {
+            "Namespaced" => is_in_namespace,
+            "Cluster" => !is_in_namespace,
+            _ => true,
+        };
+        let is_resource = |entry: &str| {
+            let (plural, subresource) = entry.split_once('/').unwrap_or((entry, ""));
+            (plural == "*" || plural == resource.plural)
+                && (subresource == "*" || subresource == self.subresource)
+        };
+        has_scope
+            && contains("operations", self.operation)
+            && contains("apiGroups", resource.group)
+            && contains("apiVersions", resource.version())
+            && items(&rule["resources"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(is_resource)
+    }
+
+    /// The first version of the resource for which there is a rule.
+    fn select(&self, registry: &Registry, rules: &Value, is_exact: bool) -> Option<Selected> {
+        let rules = items(rules);
+        let own = self.resource();
+        if rules.iter().any(|rule| self.matches(rule, own)) {
+            return Some(Selected(own));
+        }
+        if is_exact || !own.is_custom() {
+            return None;
+        }
+        let types = registry.types();
+        let versions = types.definition(own)?.served();
+        rules.iter().find_map(|rule| {
+            let found = versions.iter().find(|other| self.matches(rule, other));
+            found.map(|resource| Selected(resource))
+        })
+    }
+
+    fn selects_namespace(
+        &self,
+        registry: &Registry,
+        selector: &Value,
+        object: Option<&Value>,
+    ) -> Result<bool, ApiError> {
+        let namespace = self.namespace();
+        if namespace.is_empty() && !self.resource().is(&NAMESPACES) || is_empty(selector) {
+            return Ok(true);
+        }
+        let is_written = self.subresource.is_empty() && self.operation != "DELETE";
+        let stored;
+        let labels = match object {
+            Some(object) if self.resource().is(&NAMESPACES) && is_written => object,
+            _ => {
+                let scope = Scope {
+                    resource: &NAMESPACES,
+                    namespace: None,
+                };
+                stored = registry.get(&scope, namespace)?;
+                &stored
+            }
+        };
+        Ok(matches_labels(selector, at(labels, &["metadata", "labels"])).unwrap_or(false))
+    }
+
+    fn selects_object(&self, selector: &Value, object: Option<&Value>) -> bool {
+        let matches = |object: &Value| {
+            let labels = at(object, &["metadata", "labels"]);
+            matches_labels(selector, labels).unwrap_or(false)
+        };
+        is_empty(selector) || [object, self.old].into_iter().flatten().any(matches)
+    }
+
+    /// The question as the webhook gets it, without the objects.
+    fn describe(&self, registry: &Registry, resource: &Resource) -> Value {
+        let own = self.resource();
+        let kind = |resource: &Resource| match self.kind {
+            Some((group, version, kind)) => {
+                json!({"group": group, "version": version, "kind": kind})
+            }
+            None => json!({
+                "group": resource.group,
+                "version": resource.version(),
+                "kind": resource.kind,
+            }),
+        };
+        let plural = |resource: &Resource| {
+            json!({
+                "group": resource.group,
+                "version": resource.version(),
+                "resource": resource.plural,
+            })
+        };
+        let identity = &registry.requester.identity;
+        let is_dry_run = registry.store.is_dry_run();
+        let mut request = json!({
+            "uid": new_uid(),
+            "kind": kind(resource),
+            "resource": plural(resource),
+            "requestKind": kind(own),
+            "requestResource": plural(own),
+            "operation": self.operation,
+            "userInfo": {"username": identity.user, "groups": identity.groups},
+            "dryRun": is_dry_run,
+            "object": null,
+            "oldObject": null,
+            "options": null,
+        });
+        for (key, value) in [
+            ("subResource", self.subresource),
+            ("requestSubResource", self.subresource),
+            ("name", self.name),
+            ("namespace", self.namespace()),
+        ] {
+            if !value.is_empty() {
+                request[key] = value.into();
+            }
+        }
+        if !identity.uid.is_empty() {
+            request["userInfo"]["uid"] = identity.uid.as_str().into();
+        }
+        if identity
+            .extra
+            .as_object()
+            .is_some_and(|extra| !extra.is_empty())
+        {
+            request["userInfo"]["extra"] = identity.extra.clone();
+        }
+        let options = match self.operation {
+            "CREATE" => "CreateOptions",
+            "UPDATE" => "UpdateOptions",
+            "DELETE" => "DeleteOptions",
+            _ => return request,
+        };
+        request["options"] = json!({"kind": options, "apiVersion": "meta.k8s.io/v1"});
+        if self.operation != "DELETE" {
+            request["options"]["fieldManager"] = (&*registry.manager).into();
+        }
+        if is_dry_run {
+            request["options"]["dryRun"] = json!(["All"]);
+        }
+        request
+    }
+}
+
+fn is_empty(selector: &Value) -> bool {
+    items(&selector["matchExpressions"]).is_empty()
+        && selector["matchLabels"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+}
+
+/// Read the answer to a question.
+fn read_answer(
+    hook: &str,
+    question: &Value,
+    answer: &Value,
+    is_mutating: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Allowed, Refusal> {
+    let invalid =
+        |detail: &str| Refusal::Failed(format!("received invalid webhook response: {detail}"));
+    let response = &answer["response"];
+    if !response.is_object() {
+        return Err(invalid("webhook response was absent"));
+    }
+    let is_strict = question["apiVersion"] == "admission.k8s.io/v1";
+    if is_strict {
+        let uid = &question["request"]["uid"];
+        if response["uid"] != *uid {
+            let detail = format!("expected response.uid={uid}, got {}", response["uid"]);
+            return Err(invalid(&detail));
+        }
+        if answer["apiVersion"] != question["apiVersion"] || answer["kind"] != question["kind"] {
+            return Err(invalid(
+                "expected an AdmissionReview of admission.k8s.io/v1",
+            ));
+        }
+    }
+    let texts = items(&response["warnings"]).iter();
+    warnings.extend(texts.filter_map(Value::as_str).map(str::to_owned));
+    if response["allowed"] != true {
+        return Err(Refusal::Denied(denied(hook, &response["status"])));
+    }
+    let patch = text(response, &["patch"]);
+    let kind = &response["patchType"];
+    if !is_mutating {
+        if !patch.is_empty() || !kind.is_null() {
+            return Err(invalid("validating webhook may not return response.patch"));
+        }
+        return Ok(Allowed { patch: None });
+    }
+    if is_strict && patch.is_empty() == kind.is_string() {
+        return Err(invalid(
+            "response.patch and response.patchType belong together",
+        ));
+    }
+    if patch.is_empty() {
+        return Ok(Allowed { patch: None });
+    }
+    if is_strict && kind != "JSONPatch" {
+        return Err(invalid(&format!("unsupported patch type {kind}")));
+    }
+    let patch = STANDARD.decode(patch).ok();
+    let patch = patch.and_then(|patch| serde_json::from_slice::<Value>(&patch).ok());
+    let patch = patch.ok_or_else(|| invalid("received undecodable patch in webhook response"))?;
+    let is_change = patch.as_array().is_none_or(|steps| !steps.is_empty());
+    Ok(Allowed {
+        patch: is_change.then_some(patch),
+    })
+}
+
+/// The answer to a client whose request a webhook refused.
+fn denied(hook: &str, status: &Value) -> ApiError {
+    let prefix = format!("admission webhook {hook:?} denied the request");
+    let reason = text(status, &["reason"]);
+    let message = match text(status, &["message"]) {
+        "" if reason.is_empty() => format!("{prefix} without explanation"),
+        "" => format!("{prefix}: {reason}"),
+        message => format!("{prefix}: {message}"),
+    };
+    let code = status["code"]
+        .as_u64()
+        .and_then(|code| code.try_into().ok());
+    let code = code.filter(|code| (400..600).contains(code)).unwrap_or(400);
+    let known = REASONS.into_iter().find(|known| *known == reason);
+    let mut error = ApiError::new(code, known.unwrap_or_default(), message);
+    error.details = Some(status["details"].clone()).filter(Value::is_object);
+    error
+}
+
+impl Registry {
+    /// Let the registry reach webhooks. Until then, all calls fail.
+    pub fn set_caller(&self, caller: Arc<dyn Caller>) {
+        // There is only one server for a registry.
+        let _ = self.locks.caller.set(caller);
+    }
+
+    fn hooks(&self) -> Arc<Hooks> {
+        let hooks = self.locks.hooks.read();
+        hooks.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Read the configurations of webhooks again.
+    pub(super) fn settle_hooks(&self) -> Result<(), ApiError> {
+        if self.store.is_dry_run() {
+            return Ok(());
+        }
+        // Held from the beginning, so that an older state cannot replace a newer one.
+        let mut hooks = self
+            .locks
+            .hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let list = |resource| {
+            let scope = Scope {
+                resource,
+                namespace: None,
+            };
+            self.list(&scope, &Filter::default()).map(|(list, _)| list)
+        };
+        *hooks = Arc::new(Hooks::new(
+            &list(&MUTATING_WEBHOOKS)?,
+            &list(&VALIDATING_WEBHOOKS)?,
+        ));
+        Ok(())
+    }
+
+    /// Whether webhooks could change something about a request. This is cheap.
+    pub(super) fn has_mutating(&self, request: &Attributes) -> bool {
+        self.has_any(request, &self.hooks().mutating)
+    }
+
+    pub(super) fn has_validating(&self, request: &Attributes) -> bool {
+        self.has_any(request, &self.hooks().validating)
+    }
+
+    fn has_any(&self, request: &Attributes, hooks: &[Hook]) -> bool {
+        !request.is_exempt()
+            && hooks.iter().any(|hook| {
+                let is_exact = hook.source["matchPolicy"] == "Exact";
+                let rules = &hook.source["rules"];
+                request.select(self, rules, is_exact).is_some()
+            })
+    }
+
+    /// Let webhooks change an object. `finish` completes it after each change. Returns whether it
+    /// is different.
+    pub(super) fn mutate(
+        &self,
+        request: &Attributes,
+        object: &mut Option<Value>,
+        warnings: &mut Vec<String>,
+        finish: &dyn Fn(&mut Value) -> Result<(), ApiError>,
+    ) -> Result<bool, ApiError> {
+        if request.is_exempt() {
+            return Ok(false);
+        }
+        let hooks = self.hooks();
+        let mut is_changed = false;
+        // Those that want to see the changes of later ones.
+        let mut called = Vec::new();
+        let mut repeated = Vec::new();
+        for round in 0..2 {
+            for (index, hook) in hooks.mutating.iter().enumerate() {
+                if round == 1 && !repeated.contains(&index) {
+                    continue;
+                }
+                let answer = self.ask(hook, request, object.as_ref(), true, warnings)?;
+                let Some((resource, answer)) = answer else {
+                    continue;
+                };
+                if let Some(patch) = answer.patch
+                    && self.change(hook, request, (resource, &patch), object, finish)?
+                {
+                    is_changed = true;
+                    repeated.append(&mut called);
+                }
+                if hook.can_repeat {
+                    called.push(index);
+                }
+            }
+        }
+        Ok(is_changed)
+    }
+
+    /// Apply the patch of a webhook, which is for the version that it saw.
+    fn change(
+        &self,
+        hook: &Hook,
+        request: &Attributes,
+        (resource, patch): (&'static Resource, &Value),
+        object: &mut Option<Value>,
+        finish: &dyn Fn(&mut Value) -> Result<(), ApiError>,
+    ) -> Result<bool, ApiError> {
+        let internal = |detail: String| {
+            let message = format!("Internal error occurred: {detail}");
+            ApiError::new(500, "InternalError", message)
+        };
+        let Some(old) = object else {
+            return Err(internal(format!(
+                "admission webhook {:?} attempted to modify the object, which is not supported for \
+                 this operation",
+                hook.name
+            )));
+        };
+        let own = request.resource();
+        let mut new = self.convert(own, resource, old.clone())?;
+        patch::json(&mut new, patch).map_err(internal)?;
+        let mut new = self.convert(resource, own, new)?;
+        if request.kind.is_none() {
+            set_identity(request.scope, &mut new)?;
+            // They are for the changes of the client.
+            let managed = at(old, &["metadata", "managedFields"]).clone();
+            match managed {
+                Value::Null => super::remove_metadata(&mut new, "managedFields"),
+                managed => super::set_metadata(&mut new, "managedFields", managed),
+            }
+        }
+        finish(&mut new)?;
+        let is_changed = new != *old;
+        *old = new;
+        Ok(is_changed)
+    }
+
+    /// Bring an object of a custom type into another version.
+    fn convert(
+        &self,
+        from: &'static Resource,
+        to: &'static Resource,
+        object: Value,
+    ) -> Result<Value, ApiError> {
+        if std::ptr::eq(from, to) {
+            return Ok(object);
+        }
+        Ok(self.rules(to)?.present(object))
+    }
+
+    /// Ask webhooks whether they allow a request.
+    pub(super) fn validate_with_hooks(
+        &self,
+        request: &Attributes,
+        object: Option<&Value>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ApiError> {
+        if request.is_exempt() {
+            return Ok(());
+        }
+        let hooks = self.hooks();
+        let mut first = None;
+        // Upstream asks all of them, even if one refuses.
+        for hook in &hooks.validating {
+            if let Err(error) = self.ask(hook, request, object, false, warnings) {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Ask about something that is not stored, such as a connection to a Pod. Returns the object,
+    /// which webhooks can change.
+    pub(crate) fn admit(
+        &self,
+        operation: &'static str,
+        scope: &Scope,
+        name: &str,
+        subresource: &str,
+        object: Value,
+    ) -> Result<Value, ApiError> {
+        let (api_version, kind) = (
+            text(&object, &["apiVersion"]).to_owned(),
+            text(&object, &["kind"]).to_owned(),
+        );
+        let (group, version) = api_version.split_once('/').unwrap_or(("", &api_version));
+        let request = Attributes {
+            operation,
+            scope,
+            name,
+            subresource,
+            kind: Some((group, version, &kind)),
+            old: None,
+        };
+        let mut object = Some(object);
+        let mut warnings = Vec::new();
+        self.mutate(&request, &mut object, &mut warnings, &|_| Ok(()))?;
+        self.validate_with_hooks(&request, object.as_ref(), &mut warnings)?;
+        Ok(object.unwrap_or_default())
+    }
+
+    /// Ask one webhook. `None` if it does not want to know about the request, or does not answer
+    /// and does not have to.
+    fn ask(
+        &self,
+        hook: &Hook,
+        request: &Attributes,
+        object: Option<&Value>,
+        is_mutating: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<(&'static Resource, Allowed)>, ApiError> {
+        let source = &hook.source;
+        let is_exact = source["matchPolicy"] == "Exact";
+        let Some(Selected(resource)) = request.select(self, &source["rules"], is_exact) else {
+            return Ok(None);
+        };
+        let selector = &source["namespaceSelector"];
+        if !request.selects_object(&source["objectSelector"], object)
+            || !request.selects_namespace(self, selector, object)?
+        {
+            return Ok(None);
+        }
+        let own = request.resource();
+        let present = |object: Option<&Value>| {
+            let object = object.map(|object| self.convert(own, resource, object.clone()));
+            object.transpose().map(Option::unwrap_or_default)
+        };
+        let mut question = request.describe(self, resource);
+        let (new, old) = (present(object)?, present(request.old)?);
+        if !hook.conditions.is_empty() {
+            let variables = self.variables(request, &question, &new, &old);
+            match hook.conditions.match_all(&variables) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(_) if hook.can_fail => return Ok(None),
+                Err(error) => return Err(ApiError::forbidden(own, request.name, &error)),
+            }
+        }
+        question["object"] = new;
+        question["oldObject"] = old;
+        let versions = items(&source["admissionReviewVersions"]).iter();
+        let version = versions
+            .filter_map(Value::as_str)
+            .find(|version| ["v1", "v1beta1"].contains(version));
+        let question = json!({
+            "kind": "AdmissionReview",
+            "apiVersion": format!("admission.k8s.io/{}", version.unwrap_or("v1")),
+            "request": question,
+        });
+        let timeout = Duration::from_secs(source["timeoutSeconds"].as_u64().unwrap_or(10));
+        let answer = match self.locks.caller.get() {
+            Some(caller) => caller.call(self, &source["clientConfig"], &question, timeout),
+            None => Err("this server cannot reach webhooks".to_owned()),
+        };
+        let answer = match answer {
+            Ok(answer) => read_answer(&hook.name, &question, &answer, is_mutating, warnings),
+            Err(error) => Err(Refusal::Failed(format!("failed to call webhook: {error}"))),
+        };
+        match answer {
+            Ok(answer) => Ok(Some((resource, answer))),
+            Err(Refusal::Denied(error)) => Err(error),
+            Err(Refusal::Failed(error)) => {
+                warn!("failed calling webhook {:?}: {error}", hook.name);
+                if hook.can_fail {
+                    return Ok(None);
+                }
+                Err(ApiError::new(
+                    500,
+                    "InternalError",
+                    format!(
+                        "Internal error occurred: failed calling webhook {:?}: {error}",
+                        hook.name
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// The variables for expressions about a request.
+    fn variables(
+        &self,
+        request: &Attributes,
+        question: &Value,
+        new: &Value,
+        old: &Value,
+    ) -> Variables {
+        let mut described = question.clone();
+        if let Some(fields) = described.as_object_mut() {
+            for key in ["uid", "object", "oldObject"] {
+                fields.remove(key);
+            }
+        }
+        let authorizer = Permissions {
+            registry: Arc::new(self.share()),
+            requester: self.requester.clone(),
+        };
+        let check = Check {
+            permissions: authorizer.clone(),
+            action: Action::on("", request.resource(), request.namespace(), request.name)
+                .with_subresource(request.subresource),
+        };
+        vec![
+            ("object", cel::Value::from_json(new)),
+            ("oldObject", cel::Value::from_json(old)),
+            ("namespaceObject", cel::Value::Null),
+            (
+                "request",
+                cel::Value::typed(&described, &conditions::request_type()),
+            ),
+            (AUTHORIZER, cel::Value::Host(Arc::new(authorizer))),
+            (REQUEST_CHECK, cel::Value::Host(Arc::new(check))),
+        ]
+    }
+}
+
+/// Questions of expressions about the permissions of a user.
+#[derive(Clone)]
+struct Permissions {
+    registry: Arc<Registry>,
+    requester: Requester,
+}
+
+/// A question about one permission, without the verb.
+#[derive(Clone)]
+struct Check {
+    permissions: Permissions,
+    action: Action,
+}
+
+#[derive(Debug)]
+struct Decision(Result<bool, String>);
+
+impl std::fmt::Debug for Permissions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let user = &self.requester.identity.user;
+        formatter.debug_tuple("Permissions").field(user).finish()
+    }
+}
+
+impl std::fmt::Debug for Check {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("Check").field(&self.action).finish()
+    }
+}
+
+fn first_text(arguments: &[cel::Value]) -> &str {
+    match arguments.first() {
+        Some(cel::Value::Text(text, _)) => text,
+        _ => "",
+    }
+}
+
+impl cel::Host for Permissions {
+    fn type_name(&self) -> &'static str {
+        "kubernetes.authorization.Authorizer"
+    }
+
+    fn call(&self, function: &str, arguments: &[cel::Value]) -> Result<cel::Value, String> {
+        let argument = first_text(arguments);
+        let target = match function {
+            "path" => access::Target::Path(argument.to_owned()),
+            "group" => access::Target::Resource {
+                group: argument.to_owned(),
+                resource: String::new(),
+                namespace: String::new(),
+                name: String::new(),
+            },
+            "serviceAccount" => {
+                let account = first_text(arguments.get(1..).unwrap_or_default());
+                let user = crate::auth::service_account_user(argument, account);
+                let mut permissions = self.clone();
+                let (identity, _) = access::impersonate(&user, "", Vec::new());
+                permissions.requester.identity = Arc::new(identity);
+                return Ok(cel::Value::Host(Arc::new(permissions)));
+            }
+            _ => return Err(format!("no such overload: {function}")),
+        };
+        Ok(cel::Value::Host(Arc::new(Check {
+            permissions: self.clone(),
+            action: Action {
+                verb: String::new(),
+                target,
+            },
+        })))
+    }
+}
+
+impl cel::Host for Check {
+    fn type_name(&self) -> &'static str {
+        match &self.action.target {
+            access::Target::Path(_) => "kubernetes.authorization.PathCheck",
+            access::Target::Resource { .. } => "kubernetes.authorization.ResourceCheck",
+        }
+    }
+
+    fn call(&self, function: &str, arguments: &[cel::Value]) -> Result<cel::Value, String> {
+        let argument = first_text(arguments);
+        let mut check = self.clone();
+        if function == "check" {
+            argument.clone_into(&mut check.action.verb);
+            let Permissions {
+                registry,
+                requester,
+            } = &check.permissions;
+            let result =
+                requester
+                    .authorizer
+                    .is_allowed(registry, &requester.identity, &check.action);
+            let result = result.map_err(|error| error.message);
+            return Ok(cel::Value::Host(Arc::new(Decision(result))));
+        }
+        if let access::Target::Resource {
+            resource,
+            namespace,
+            name,
+            ..
+        } = &mut check.action.target
+        {
+            match function {
+                "resource" => argument.clone_into(resource),
+                "subresource" if !argument.is_empty() => {
+                    let plural = resource.split('/').next().unwrap_or_default();
+                    *resource = format!("{plural}/{argument}");
+                }
+                "namespace" => argument.clone_into(namespace),
+                "name" => argument.clone_into(name),
+                // Permissions cannot depend on them.
+                _ => {}
+            }
+        }
+        Ok(cel::Value::Host(Arc::new(check)))
+    }
+}
+
+impl cel::Host for Decision {
+    fn type_name(&self) -> &'static str {
+        "kubernetes.authorization.Decision"
+    }
+
+    fn call(&self, function: &str, _: &[cel::Value]) -> Result<cel::Value, String> {
+        Ok(match function {
+            "allowed" => cel::Value::Bool(self.0 == Ok(true)),
+            "errored" => cel::Value::Bool(self.0.is_err()),
+            "error" => cel::Value::text(self.0.as_ref().err().map_or("", String::as_str)),
+            _ => cel::Value::text(""),
+        })
+    }
+}
+
+/// Changes do not have to be complete.
+pub(super) fn complete_change(rules: &super::Rules, object: &mut Value) -> Result<(), ApiError> {
+    rules.check(object, None, FieldValidation::Ignore, &[])?;
+    rules.set_defaults(object);
+    Ok(())
+}

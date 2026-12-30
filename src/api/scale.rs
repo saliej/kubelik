@@ -43,8 +43,11 @@ pub(crate) fn selector(resource: &Resource, object: &Value) -> String {
     path.map_or(String::new(), |path| text(object, &borrow(path)).to_owned())
 }
 
+/// The group, the version, and the kind of the subresource.
+pub(super) const KIND: (&str, &str, &str) = ("autoscaling", "v1", "Scale");
+
 /// Describe the size of a workload.
-fn describe(resource: &Resource, object: &Value) -> Value {
+pub(super) fn describe(resource: &Resource, object: &Value) -> Value {
     let [wanted, present] = replicas(resource, object);
     let mut scale = json!({
         "kind": "Scale",
@@ -69,7 +72,7 @@ fn describe(resource: &Resource, object: &Value) -> Value {
 }
 
 /// Copy the size from a scale to a workload.
-fn apply(resource: &Resource, object: &Value, scale: &Value) -> Result<Value, ApiError> {
+pub(super) fn apply(resource: &Resource, object: &Value, scale: &Value) -> Result<Value, ApiError> {
     let name = text(object, &["metadata", "name"]);
     let replicas = match at(scale, &["spec", "replicas"]) {
         Value::Null => 0,

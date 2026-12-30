@@ -118,6 +118,12 @@ impl Registry {
         name: &str,
         options: &DeleteOptions,
     ) -> Result<(), ApiError> {
+        let eviction = json!({
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "metadata": {"name": name, "namespace": scope.namespace},
+        });
+        self.admit("CREATE", scope, name, "eviction", eviction)?;
         let pod = self.get(scope, name)?;
         let phase = text(&pod, &["status", "phase"]);
         // Nobody uses such Pods.

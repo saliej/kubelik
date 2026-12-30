@@ -17,8 +17,8 @@ use super::http::{AppState, blocking};
 use super::{json, protobuf, proxy, reviews, streams, usage, watch};
 use crate::api::{
     ApiError, DeleteOptions, Deleted, FieldValidation, Filter, Listed, NAMESPACES, PODS, Page,
-    Part, PatchType, Propagation, Registry, Resource, RowObject, SERVICE_ACCOUNTS, ScaleChange,
-    Scope, Types, Written, event, table,
+    Part, PatchType, Propagation, Registry, Requester, Resource, RowObject, SERVICE_ACCOUNTS,
+    ScaleChange, Scope, Types, Written, event, table,
 };
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
@@ -156,6 +156,16 @@ pub(super) fn action(types: &Types, method: &Method, uri: &Uri) -> Action {
     }
 }
 
+/// The registry for the user who sends a request.
+pub(super) fn client(state: &AppState, request: &Request) -> Arc<Registry> {
+    let identity = request.extensions().get::<Arc<Identity>>();
+    let requester = Requester {
+        identity: identity.map_or_else(|| Arc::new(Identity::anonymous()), Arc::clone),
+        authorizer: state.authorizer.clone(),
+    };
+    Arc::new(state.registry.for_client("", requester))
+}
+
 async fn handle_objects(
     State(mut state): State<AppState>,
     Extension(identity): Extension<Arc<Identity>>,
@@ -189,6 +199,12 @@ async fn handle_objects(
         subresource,
         rest: _,
     } = target;
+    let manager = field_manager(&headers, &parameters)?;
+    let requester = Requester {
+        identity: identity.clone(),
+        authorizer: state.authorizer.clone(),
+    };
+    state.registry = Arc::new(state.registry.for_client(&manager, requester));
     let part = match subresource.as_deref() {
         None => Part::Main,
         Some("status") if scope.resource.has_status => Part::Status,
@@ -224,9 +240,17 @@ async fn handle_objects(
             if method != Method::POST {
                 return Err(ApiError::method_not_allowed());
             }
-            let request = parse(&headers, &body, "TokenRequest")?;
+            let mut request = parse(&headers, &body, "TokenRequest")?;
+            request["apiVersion"] = "authentication.k8s.io/v1".into();
+            request["kind"] = "TokenRequest".into();
             let name = name.unwrap_or_default();
-            let answer = blocking(move || reviews::issue(&state, &scope, &name, &request)).await?;
+            let answer = blocking(move || {
+                let request = state
+                    .registry
+                    .admit("CREATE", &scope, &name, "token", request)?;
+                reviews::issue(&state, &scope, &name, &request)
+            })
+            .await?;
             return Ok((StatusCode::CREATED, Json(answer)).into_response());
         }
         Some("scale") if scope.resource.is_scalable() => Part::Main,
@@ -234,8 +258,7 @@ async fn handle_objects(
     };
     let is_scale = subresource.as_deref() == Some("scale");
 
-    let manager = field_manager(&headers, &parameters)?;
-    let registry = Arc::new(state.registry.for_manager(&manager));
+    let registry = state.registry.clone();
     let authorizer = state.authorizer.clone();
     let guard = {
         let registry = registry.clone();

@@ -2,8 +2,10 @@
 //!
 //! All calls block, like those of the datastore.
 
+mod admission;
 mod autoscaling;
 mod batch;
+mod conditions;
 pub(crate) mod configuration;
 pub(crate) mod cron;
 pub(crate) mod custom;
@@ -27,6 +29,7 @@ pub(crate) mod pod;
 mod priority;
 mod quota;
 pub(crate) mod rbac;
+pub(crate) mod registration;
 pub(crate) mod regular;
 mod resource;
 mod rules;
@@ -44,12 +47,14 @@ mod validations;
 mod workload;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use tracing::warn;
 
+pub use admission::Caller;
+pub(crate) use admission::Requester;
 pub(crate) use autoscaling::rules as scaling_rules;
 pub(crate) use custom::Types;
 pub(crate) use disruption::protects;
@@ -61,12 +66,13 @@ pub use resource::{
     CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES, CONFIG_MAPS, CONTROLLER_REVISIONS, CRON_JOBS,
     CSI_DRIVERS, CSI_NODES, CSI_STORAGE_CAPACITIES, CUSTOM_RESOURCE_DEFINITIONS, DAEMON_SETS,
     DEPLOYMENTS, ENDPOINT_SLICES, ENDPOINTS, EVENTS, HELM_CHARTS, HORIZONTAL_POD_AUTOSCALERS,
-    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, NAMESPACES,
-    NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
+    INGRESS_CLASSES, INGRESSES, IP_ADDRESSES, JOBS, LEASES, LIMIT_RANGES, MUTATING_WEBHOOKS,
+    NAMESPACES, NETWORK_POLICIES, NEW_EVENTS, NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES,
     POD_DISRUPTION_BUDGETS, POD_TEMPLATES, PODS, PRIORITY_CLASSES, REPLICA_SETS,
     REPLICATION_CONTROLLERS, RESOURCE_QUOTAS, RESOURCES, REVIEWS, ROLE_BINDINGS, ROLES,
     RUNTIME_CLASSES, Resource, Review, SECRETS, SERVICE_ACCOUNTS, SERVICE_CIDRS, SERVICES,
-    STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VOLUME_ATTACHMENTS, VOLUME_ATTRIBUTES_CLASSES,
+    STATEFUL_SETS, STORAGE_CLASSES, USAGE_GROUP, VALIDATING_WEBHOOKS, VOLUME_ATTACHMENTS,
+    VOLUME_ATTRIBUTES_CLASSES,
 };
 pub(crate) use scale::{Change as ScaleChange, replicas, selector};
 pub use selector::Filter;
@@ -82,6 +88,7 @@ use document::{
     random_suffix, remove_metadata, set_metadata, text, timestamp, unknown_fields,
 };
 
+use admission::{Attributes, Hooks};
 use managed::Writer;
 use rules::Rules;
 
@@ -221,6 +228,8 @@ pub struct Registry {
     locks: Arc<Locks>,
     /// Who makes the changes, for `managedFields`.
     manager: Arc<str>,
+    /// Who sends the requests, for webhooks.
+    requester: Requester,
     /// Fields that occur more than once in the request.
     duplicates: Arc<[String]>,
 }
@@ -238,6 +247,10 @@ struct Locks {
     definitions: Mutex<()>,
     /// All types. Changes together with their definitions.
     types: RwLock<Arc<Types>>,
+    /// All webhooks. Changes together with their configurations.
+    hooks: RwLock<Arc<Hooks>>,
+    /// Reaches webhooks. Missing until the server runs.
+    caller: OnceLock<Arc<dyn Caller>>,
 }
 
 impl Registry {
@@ -247,8 +260,10 @@ impl Registry {
             store,
             locks: Arc::default(),
             manager: "konex".into(),
+            requester: Requester::internal("konex"),
             duplicates: Arc::default(),
         };
+        registry.settle_hooks()?;
         let scope = Scope {
             resource: &NAMESPACES,
             namespace: None,
@@ -303,29 +318,44 @@ impl Registry {
     pub fn dry_run(&self) -> Self {
         Self {
             store: self.store.dry_run(),
+            ..self.share()
+        }
+    }
+
+    /// Another handle for the same registry.
+    fn share(&self) -> Self {
+        Self {
+            store: self.store.clone(),
             locks: self.locks.clone(),
             manager: self.manager.clone(),
+            requester: self.requester.clone(),
             duplicates: self.duplicates.clone(),
         }
     }
 
-    /// The same registry for the changes of somebody else.
+    /// The same registry for the changes of another part of the server.
     pub fn for_manager(&self, manager: &str) -> Self {
         Self {
-            store: self.store.clone(),
-            locks: self.locks.clone(),
             manager: manager.into(),
-            duplicates: self.duplicates.clone(),
+            requester: Requester::internal(manager),
+            ..self.share()
+        }
+    }
+
+    /// The same registry for the changes of a client.
+    pub(crate) fn for_client(&self, manager: &str, requester: Requester) -> Self {
+        Self {
+            manager: manager.into(),
+            requester,
+            ..self.share()
         }
     }
 
     /// The same registry for one request, in which these fields occur more than once.
     pub fn with_duplicates(&self, duplicates: Vec<String>) -> Self {
         Self {
-            store: self.store.clone(),
-            locks: self.locks.clone(),
-            manager: self.manager.clone(),
             duplicates: duplicates.into(),
+            ..self.share()
         }
     }
 
@@ -637,7 +667,7 @@ impl Registry {
                 "resourceVersion should not be set on objects to be created",
             ));
         }
-        let warnings = rules.check(&mut document, None, validation, &self.duplicates)?;
+        let mut warnings = rules.check(&mut document, None, validation, &self.duplicates)?;
 
         let prefix = text(&document, &["metadata", "generateName"]).to_owned();
         let generated = name(&document).is_empty() && !prefix.is_empty();
@@ -649,6 +679,27 @@ impl Registry {
             let managed = self.writer(&rules, Part::Main).after_creation(&complete);
             if !managed.is_null() {
                 set_metadata(&mut document, "managedFields", managed);
+            }
+        }
+        self.complete_new(scope, &mut document)?;
+        let requested = name(&document).to_owned();
+        let request = Attributes {
+            operation: "CREATE",
+            scope,
+            name: &requested,
+            subresource: "",
+            kind: None,
+            old: None,
+        };
+        if self.has_mutating(&request) {
+            rules.set_defaults(&mut document);
+            let mut object = Some(document);
+            let finish = |object: &mut Value| admission::complete_change(&rules, object);
+            let is_changed = self.mutate(&request, &mut object, &mut warnings, &finish)?;
+            document = object.unwrap_or_default();
+            if is_changed {
+                // For example, a webhook can choose another ServiceAccount.
+                self.complete_new(scope, &mut document)?;
             }
         }
         for key in [
@@ -666,73 +717,30 @@ impl Registry {
             set_metadata(&mut document, "generation", 1);
         }
 
-        if resource.is(&PODS) {
-            self.apply_service_account(scope, &mut document)?;
-            let classes = Scope {
-                resource: &PRIORITY_CLASSES,
-                namespace: None,
-            };
-            let (classes, _) = self.list(&classes, &Filter::default())?;
-            priority::apply(&mut document, &classes)
-                .map_err(|error| ApiError::forbidden(&PODS, name(&document), &error))?;
-            self.apply_runtime_class(&mut document)?;
-            let ranges = Scope {
-                resource: &LIMIT_RANGES,
-                namespace: scope.namespace.clone(),
-            };
-            let (ranges, _) = self.list(&ranges, &Filter::default())?;
-            if !ranges.is_empty() {
-                // What the Pod says itself takes precedence, including what follows from it.
-                (resource.set_defaults)(&mut document);
-                limits::apply(&mut document, &ranges);
-                limits::check(&document, &ranges)
-                    .map_err(|error| ApiError::forbidden(&PODS, name(&document), &error))?;
-            }
-        }
-
-        if resource.is(&INGRESSES) {
-            let classes = Scope {
-                resource: &INGRESS_CLASSES,
-                namespace: None,
-            };
-            let (classes, _) = self.list(&classes, &Filter::default())?;
-            networking::apply_class(&mut document, &classes);
-        }
-
-        if resource.is(&PERSISTENT_VOLUME_CLAIMS) {
-            if storage::wants_default_class(&document) && document["spec"].is_object() {
-                let classes = self.list(&CLASSES, &Filter::default())?.0;
-                if let Some(class) = storage::default_class(&classes) {
-                    document["spec"]["storageClassName"] = class.into();
+        let is_asking = self.has_validating(&request);
+        let mut is_admitted = false;
+        let mut attempt = 0;
+        loop {
+            // Held until the object is stored, so that the namespace cannot disappear in between.
+            let namespaces = self.lock_namespaces();
+            if resource.custom.is_some() {
+                let present = self.rules(resource)?.definition;
+                if present.is_some_and(|definition| definition.is_ending) {
+                    return Err(ApiError::new(
+                        405,
+                        "MethodNotAllowed",
+                        "create not allowed while custom resource definition is terminating",
+                    ));
+                }
+                if resource.has_status
+                    && let Some(fields) = document.as_object_mut()
+                {
+                    fields.remove("status");
                 }
             }
-            self.check_claim_limits(scope, &document)?;
-        }
-
-        // Held until the object is stored, so that the namespace cannot disappear in between.
-        let _guard = self
-            .locks
-            .namespaces
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        if resource.custom.is_some() {
-            let present = self.rules(resource)?.definition;
-            if present.is_some_and(|definition| definition.is_ending) {
-                return Err(ApiError::new(
-                    405,
-                    "MethodNotAllowed",
-                    "create not allowed while custom resource definition is terminating",
-                ));
-            }
-            if resource.has_status
-                && let Some(fields) = document.as_object_mut()
-            {
-                fields.remove("status");
-            }
-        }
-        let _services = self.lock_services(resource);
-        for attempt in 1.. {
-            if generated {
+            let services = self.lock_services(resource);
+            if generated && !is_admitted {
+                attempt += 1;
                 set_metadata(
                     &mut document,
                     "name",
@@ -758,6 +766,19 @@ impl Registry {
             }
             self.check_namespace(scope, if generated { &prefix } else { &name })?;
             guard(&document, None)?;
+            if is_asking && !is_admitted {
+                // Webhooks can use the API, so that they must not wait for this request. The checks
+                // are repeated afterwards.
+                drop(services);
+                drop(namespaces);
+                let request = Attributes {
+                    name: &name,
+                    ..request.clone()
+                };
+                self.validate_with_hooks(&request, Some(&document), &mut warnings)?;
+                is_admitted = true;
+                continue;
+            }
             let quotas = self.lock_quotas(scope)?;
             if quotas.is_some() {
                 self.check_quotas(scope, &document, None)?;
@@ -768,6 +789,8 @@ impl Registry {
                 Ok(object) => {
                     if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
                         self.settle_definitions()?;
+                    } else if is_configuration(resource) {
+                        self.settle_hooks()?;
                     }
                     return Ok(Written {
                         object: rules.present(to_document(object)),
@@ -775,14 +798,63 @@ impl Registry {
                         is_new: true,
                     });
                 }
-                Err(StoreError::AlreadyExists(_)) if generated && attempt < NAME_ATTEMPTS => {}
+                Err(StoreError::AlreadyExists(_)) if generated && attempt < NAME_ATTEMPTS => {
+                    is_admitted = false;
+                }
                 Err(StoreError::AlreadyExists(_)) => {
                     return Err(ApiError::already_exists(resource, &name));
                 }
                 Err(error) => return Err(error.into()),
             }
         }
-        unreachable!("the loop only ends by returning")
+    }
+
+    /// Add what other objects say about a new one.
+    fn complete_new(&self, scope: &Scope, document: &mut Value) -> Result<(), ApiError> {
+        let resource = scope.resource;
+        if resource.is(&PODS) {
+            self.apply_service_account(scope, document)?;
+            let classes = Scope {
+                resource: &PRIORITY_CLASSES,
+                namespace: None,
+            };
+            let (classes, _) = self.list(&classes, &Filter::default())?;
+            priority::apply(document, &classes)
+                .map_err(|error| ApiError::forbidden(&PODS, name(document), &error))?;
+            self.apply_runtime_class(document)?;
+            let ranges = Scope {
+                resource: &LIMIT_RANGES,
+                namespace: scope.namespace.clone(),
+            };
+            let (ranges, _) = self.list(&ranges, &Filter::default())?;
+            if !ranges.is_empty() {
+                // What the Pod says itself takes precedence, including what follows from it.
+                (resource.set_defaults)(document);
+                limits::apply(document, &ranges);
+                limits::check(document, &ranges)
+                    .map_err(|error| ApiError::forbidden(&PODS, name(document), &error))?;
+            }
+        }
+
+        if resource.is(&INGRESSES) {
+            let classes = Scope {
+                resource: &INGRESS_CLASSES,
+                namespace: None,
+            };
+            let (classes, _) = self.list(&classes, &Filter::default())?;
+            networking::apply_class(document, &classes);
+        }
+
+        if resource.is(&PERSISTENT_VOLUME_CLAIMS) {
+            if storage::wants_default_class(document) && document["spec"].is_object() {
+                let classes = self.list(&CLASSES, &Filter::default())?.0;
+                if let Some(class) = storage::default_class(&classes) {
+                    document["spec"]["storageClassName"] = class.into();
+                }
+            }
+            self.check_claim_limits(scope, document)?;
+        }
+        Ok(())
     }
 
     /// Replace an object. With a `resourceVersion`, only if it has not changed since then.
@@ -898,6 +970,11 @@ impl Registry {
 
     /// Assign a Pod to a node.
     pub fn bind(&self, scope: &Scope, name: &str, binding: &Value) -> Result<(), ApiError> {
+        let mut binding = binding.clone();
+        for (key, value) in [("apiVersion", "v1"), ("kind", "Binding")] {
+            binding[key] = value.into();
+        }
+        let binding = &self.admit("CREATE", scope, name, "binding", binding)?;
         let node = text(binding, &["target", "name"]);
         if node.is_empty() {
             let cause = Cause::required("target.name", "");
@@ -947,11 +1024,17 @@ impl Registry {
             return Err(ApiError::forbidden(scope.resource, name, detail));
         }
         let rules = self.rules(scope.resource)?;
-        let deleted = self.mark_or_remove(scope, name, options)?;
+        let deleted = if let Some(options) = self.admit_deletion(scope, name, options)? {
+            self.mark_or_remove(scope, name, &options)?
+        } else {
+            self.mark_or_remove(scope, name, options)?
+        };
         if scope.resource.is(&NAMESPACES) {
             self.finish_namespace(name)?;
         } else if scope.resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
             self.finish_definition(name)?;
+        } else if is_configuration(scope.resource) {
+            self.settle_hooks()?;
         } else if matches!(deleted, Deleted::Removed(_)) {
             self.finish_others(scope)?;
         }
@@ -959,6 +1042,37 @@ impl Registry {
             Deleted::Removed(document) => Deleted::Removed(rules.present(document)),
             Deleted::Terminating(document) => Deleted::Terminating(rules.present(document)),
         })
+    }
+
+    /// Ask webhooks about a deletion. If there are any, the result makes sure that the object is
+    /// still the one that they saw.
+    fn admit_deletion(
+        &self,
+        scope: &Scope,
+        name: &str,
+        options: &DeleteOptions,
+    ) -> Result<Option<DeleteOptions>, ApiError> {
+        let mut request = Attributes {
+            operation: "DELETE",
+            scope,
+            name,
+            subresource: "",
+            kind: None,
+            old: None,
+        };
+        let is_mutating = self.has_mutating(&request);
+        if !is_mutating && !self.has_validating(&request) {
+            return Ok(None);
+        }
+        let old = self.get(scope, name)?;
+        request.old = Some(&old);
+        let mut warnings = Vec::new();
+        self.mutate(&request, &mut None, &mut warnings, &|_| Ok(()))?;
+        self.validate_with_hooks(&request, None, &mut warnings)?;
+        let mut options = options.clone();
+        let uid = || text(&old, &["metadata", "uid"]).to_owned();
+        options.uid.get_or_insert_with(uid);
+        Ok(Some(options))
     }
 
     /// Delete all objects that match a filter. Returns them as they were before.
@@ -1213,7 +1327,8 @@ impl Registry {
             if !requested_name.is_empty() && requested_name != name {
                 return Err(wrong_name(name, requested_name));
             }
-            let warnings = rules.check(&mut changed, Some(&old), validation, &self.duplicates)?;
+            let mut warnings =
+                rules.check(&mut changed, Some(&old), validation, &self.duplicates)?;
 
             let requested = at(&changed, &["metadata", "managedFields"]).clone();
             let mut new = combine(&rules, part, &old, changed);
@@ -1227,6 +1342,19 @@ impl Registry {
                 remove_metadata(&mut new, "managedFields");
             } else {
                 set_metadata(&mut new, "managedFields", managed);
+            }
+            let request = Attributes {
+                operation: "UPDATE",
+                scope,
+                name,
+                subresource: managed::subresource(part),
+                kind: None,
+                old: Some(&old),
+            };
+            if self.has_mutating(&request) {
+                drop(services.take());
+                new = self.mutate_change(&rules, &request, part, new, &mut warnings)?;
+                services = self.lock_services(resource);
             }
             let mut causes = match part {
                 Part::Main | Part::Scale => self.allocate(resource, &mut new, Some(&old))?,
@@ -1253,6 +1381,19 @@ impl Registry {
                 });
             }
             guard(&new, Some(&old))?;
+            if self.has_validating(&request) {
+                drop(services.take());
+                self.validate_change(&request, part, &new, &mut warnings)?;
+                services = self.lock_services(resource);
+                // Somebody else can have the same port now.
+                let causes = match part {
+                    Part::Main => self.allocate(resource, &mut new, Some(&old))?,
+                    _ => Vec::new(),
+                };
+                if !causes.is_empty() {
+                    return Err(ApiError::invalid(resource, name, causes));
+                }
+            }
             let is_claim = resource.is(&PERSISTENT_VOLUME_CLAIMS) && part == Part::Main;
             if is_claim && storage::is_expansion(&new, &old) {
                 self.check_expansion(&new)?;
@@ -1289,6 +1430,8 @@ impl Registry {
                     } else if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
                         self.settle_definitions()?;
                         self.finish_definition(name)?;
+                    } else if is_configuration(resource) {
+                        self.settle_hooks()?;
                     } else if is_done {
                         self.finish_others(scope)?;
                     }
@@ -1302,6 +1445,65 @@ impl Registry {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Let webhooks change an update. They see the part that the request is about.
+    fn mutate_change(
+        &self,
+        rules: &Rules,
+        request: &Attributes,
+        part: Part,
+        new: Value,
+        warnings: &mut Vec<String>,
+    ) -> Result<Value, ApiError> {
+        let old = request.old.unwrap_or(&Value::Null);
+        if part == Part::Scale {
+            let old_scale = scale::describe(rules.resource, old);
+            let mut scale = Some(scale::describe(rules.resource, &new));
+            let request = Attributes {
+                kind: Some(scale::KIND),
+                old: Some(&old_scale),
+                ..request.clone()
+            };
+            if !self.mutate(&request, &mut scale, warnings, &|_| Ok(()))? {
+                return Ok(new);
+            }
+            return scale::apply(rules.resource, &new, &scale.unwrap_or_default());
+        }
+        let mut object = Some(new);
+        let finish = |object: &mut Value| admission::complete_change(rules, object);
+        let is_changed = self.mutate(request, &mut object, warnings, &finish)?;
+        let new = object.unwrap_or_default();
+        if !is_changed {
+            return Ok(new);
+        }
+        let managed = at(&new, &["metadata", "managedFields"]).clone();
+        let mut new = combine(rules, part, old, new);
+        if !managed.is_null() {
+            set_metadata(&mut new, "managedFields", managed);
+        }
+        Ok(new)
+    }
+
+    /// Ask webhooks whether they allow an update.
+    fn validate_change(
+        &self,
+        request: &Attributes,
+        part: Part,
+        new: &Value,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ApiError> {
+        if part != Part::Scale {
+            return self.validate_with_hooks(request, Some(new), warnings);
+        }
+        let resource = request.scope.resource;
+        let old = request.old.map(|old| scale::describe(resource, old));
+        let request = Attributes {
+            kind: Some(scale::KIND),
+            old: old.as_ref(),
+            ..request.clone()
+        };
+        self.validate_with_hooks(&request, Some(&scale::describe(resource, new)), warnings)
     }
 
     /// Give a new Pod the settings and the token of its ServiceAccount. Without it, the Pod is
@@ -1413,6 +1615,11 @@ impl Registry {
         Ok((!quotas.is_empty()).then_some(guard))
     }
 
+    fn lock_namespaces(&self) -> RwLockReadGuard<'_, ()> {
+        let guard = self.locks.namespaces.read();
+        guard.unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock_services(&self, resource: &Resource) -> Option<MutexGuard<'_, ()>> {
         let guard = || {
             self.locks
@@ -1491,6 +1698,11 @@ fn wrong_name(expected: &str, actual: &str) -> ApiError {
     ApiError::bad_request(format!(
         "the name of the object ({actual}) does not match the name on the URL ({expected})"
     ))
+}
+
+/// Whether objects of a type tell the server about webhooks.
+fn is_configuration(resource: &Resource) -> bool {
+    resource.is(&MUTATING_WEBHOOKS) || resource.is(&VALIDATING_WEBHOOKS)
 }
 
 /// Check that type and namespace fit the request, and fill them in.

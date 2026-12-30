@@ -16,13 +16,14 @@ use futures_util::StreamExt;
 use futures_util::stream::unfold;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::time::timeout;
 use tracing::debug;
 
 use super::http::{AppState, blocking};
 use super::links::Rewriter;
+use super::resources::client;
 use super::streams::splice;
 use crate::api::document::{at, items, text};
 use crate::api::{ApiError, ENDPOINTS, PODS, Registry, SERVICES, Scope};
@@ -90,6 +91,26 @@ impl<'a> Target<'a> {
         }
         Ok(SocketAddr::new(address, port))
     }
+}
+
+/// Find a server for the port of a Service.
+pub(super) fn find_server(
+    registry: &Registry,
+    namespace: &str,
+    name: &str,
+    port: u16,
+) -> Result<SocketAddr, ApiError> {
+    let scope = Scope {
+        resource: &SERVICES,
+        namespace: Some(namespace.to_owned()),
+    };
+    let port = port.to_string();
+    let target = Target {
+        tls: true,
+        name,
+        port: &port,
+    };
+    choose(registry, &scope, &target)
 }
 
 /// Find a ready Pod of a Service, and return its address.
@@ -177,11 +198,18 @@ pub(super) async fn respond(
     rest: Option<String>,
     mut request: Request,
 ) -> Result<Response, ApiError> {
-    let registry = state.registry.clone();
+    let registry = client(&state, &request);
+    let route = rest.clone().unwrap_or_default();
     let (address, tls) = blocking(move || {
         let kind = scope.resource.singular;
         let target = Target::parse(&name)
             .ok_or_else(|| ApiError::bad_request(format!("invalid {kind} request {name:?}")))?;
+        let options = json!({
+            "apiVersion": "v1",
+            "kind": format!("{}ProxyOptions", scope.resource.kind),
+            "path": route,
+        });
+        registry.admit("CONNECT", &scope, target.name, "proxy", options)?;
         let address = if scope.resource.is(&SERVICES) {
             choose(&registry, &scope, &target)?
         } else {

@@ -1,0 +1,39 @@
+# ADR 0043: Webhooks
+
+- **Status:** Accepted
+- **Date:** 2026-12-30
+
+## Context
+
+Operators and policy engines register webhooks, which the server asks before it stores an object, and which can change
+the object. They usually run in Pods of the same cluster and use the API themselves, also while they
+answer.
+
+## Decision
+
+**The registry asks**, and not the HTTP layer, because controllers of Konex create objects without HTTP. Pods
+of a Deployment go through webhooks like the ones that users create. The parts of the server appear as the users
+`system:kube-controller-manager` and `system:kubelet`.
+
+**No lock is held during a question.** A webhook that creates an object would otherwise wait for the request that
+waits for it. Checks that need locks are repeated after the answers, so that a webhook sees the values that the
+object really gets, for example the address of a Service.
+
+**Connections** go to a ready Pod of the Service, over the same way as the proxy of the API. The
+certificate must come from the authority in `caBundle`. A certificate that is in the bundle itself is also
+accepted, because many webhooks create one that signs itself.
+
+**Safety.** Configurations of webhooks and policies are exempt from them, so that a broken one can always be removed.
+
+## Consequences
+
+- Deleting a namespace or a definition does not ask webhooks about each object in it, unlike upstream. A
+  webhook that does not answer cannot keep a namespace forever. A webhook cannot protect single objects from the deletion of
+  their namespace, but it can refuse the deletion of the namespace.
+- An endpoint of the Service that is no Pod of the cluster cannot be a webhook. A webhook outside has to use a URL.
+- Webhooks are not asked about updates that change nothing.
+- Events are shown in the core group, also if a client uses `events.k8s.io`.
+
+## Alternatives considered
+
+- **Asking in the HTTP layer:** the controllers of Konex would bypass all policies.
