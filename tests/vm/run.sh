@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Boot a clean Debian VM and run tests/vm/guest.sh in it, as root and as a regular user.
+# Boot a clean VM and run tests/vm/guest.sh in it, as root and as a regular user.
 #
 # Usage: tests/vm/run.sh [ARCHIVE]    (default: dist/knx-VERSION-linux-amd64.tar.gz)
 #
 # The tests upgrade it to the archive of version 9.0.0, which build-next.sh creates.
 #
 # Uses QEMU from the host if it is installed, otherwise from a Docker image.
-# VM_TIMEOUT sets the time limit in seconds (default: 900).
+# VM_TIMEOUT sets the time limit in seconds (default: 900). VM_SYSTEM selects the distribution: debian
+# (default) for all tests, or ubuntu or fedora for a short test.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -14,10 +15,42 @@ root=$PWD
 work=$root/target/vm
 timeout=${VM_TIMEOUT:-900}
 
-image_build=20261217-2695
-image=debian-13-genericcloud-amd64-$image_build.qcow2
-image_url=https://cloud.debian.org/images/cloud/trixie/$image_build/$image
-image_sha512=95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
+system=${VM_SYSTEM:-debian}
+
+# Rootless pods need the packages in `packages`, if they are not in the image.
+packages=()
+case $system in
+    debian)
+        image_build=20261217-2695
+        image=debian-13-genericcloud-amd64-$image_build.qcow2
+        image_url=https://cloud.debian.org/images/cloud/trixie/$image_build/$image
+        image_sum=95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
+        packages_url=https://snapshot.debian.org/archive/debian/20261217T000000Z/pool/main/s/shadow
+        packages=(
+            "uidmap_4.17.4-2_amd64.deb a017182d42a32ca241cd830a59153488e1f65ae6e31a760014575878044a9d2d"
+            "libsubid5_4.17.4-2_amd64.deb 4d4faef8143c117a055a9041a7e99f8ba014c420a9b6e2fef5c693482581a204"
+        )
+        ;;
+    ubuntu)
+        image=ubuntu-26.04-server-cloudimg-amd64.img
+        image_url=https://cloud-images.ubuntu.com/releases/resolute/release-20261212/$image
+        image_sum=3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0
+        packages_url=http://archive.ubuntu.com/ubuntu/pool/main/s/shadow
+        packages=(
+            "uidmap_4.17.4-2ubuntu3_amd64.deb b4942df2976de17739887a170d51060c30ae5433fd7123b444c9ec5cef9490ff"
+            "libsubid5_4.17.4-2ubuntu3_amd64.deb d05f5f5bda0288dffa12f01f1edbc934c477e915f6cb6d85ee5f995c75947993"
+        )
+        ;;
+    fedora)
+        image=Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+        image_url=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/$image
+        image_sum=50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
+        ;;
+    *)
+        echo "error: unknown VM_SYSTEM $system" >&2
+        exit 2
+        ;;
+esac
 
 # The kubectl release that matches the API baseline (ADR 0004).
 kubectl="kubectl-1.37.4"
@@ -34,13 +67,6 @@ images=(
     "traefik-3.8.3.tar docker.io/library/traefik:v3.8.3
         sha256:dcd30d229a11fabc2294845349b5a5b12b9d7a7a7fba5fde72c799394e1de56d"
 )
-
-# Rootless pods need these packages, which are not in the image.
-debian_url=https://snapshot.debian.org/archive/debian/20261217T000000Z/pool/main/s/shadow
-uidmap=uidmap_4.17.4-2_amd64.deb
-uidmap_sha256=a017182d42a32ca241cd830a59153488e1f65ae6e31a760014575878044a9d2d
-libsubid=libsubid5_4.17.4-2_amd64.deb
-libsubid_sha256=4d4faef8143c117a055a9041a7e99f8ba014c420a9b6e2fef5c693482581a204
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 archive=${1:-dist/knx-$version-linux-amd64.tar.gz}
@@ -66,8 +92,11 @@ download() {
 }
 download "$image" "$image_url"
 download "$kubectl" "$kubectl_url"
-download "$uidmap" "$debian_url/$uidmap"
-download "$libsubid" "$debian_url/$libsubid"
+for entry in "${packages[@]}"; do
+    read -r file sum <<<"$entry"
+    download "$file" "$packages_url/$file"
+    echo "$sum  $work/images/$file" | sha256sum --check --quiet
+done
 archives=()
 for entry in "${images[@]}"; do
     read -r file image_name digest <<<"${entry//$'\n'/}"
@@ -79,9 +108,8 @@ for entry in "${images[@]}"; do
     archives+=("$work/images/$file")
 done
 echo "$kubectl_sha256  $work/images/$kubectl" | sha256sum --check --quiet
-echo "$uidmap_sha256  $work/images/$uidmap" | sha256sum --check --quiet
-echo "$libsubid_sha256  $work/images/$libsubid" | sha256sum --check --quiet
-echo "$image_sha512  $work/images/$image" | sha512sum --check --quiet
+# Debian publishes SHA-512, and the others SHA-256.
+echo "$image_sum  $work/images/$image" | "sha$((${#image_sum} * 4))sum" --check --quiet
 
 run=$(mktemp -d "$work/run.XXXXXX")
 trap 'rm -rf "$run"' EXIT
@@ -94,7 +122,11 @@ cp "$next" "$seed/"
 cp "$work/images/$kubectl" "$seed/kubectl"
 mkdir "$seed/images"
 cp "${archives[@]}" "$seed/images/"
-cp "$work/images/$uidmap" "$work/images/$libsubid" "$seed/"
+for entry in "${packages[@]}"; do
+    cp "$work/images/${entry%% *}" "$seed/"
+done
+echo "$system" >"$seed/system"
+cp docs/installation.md "$seed/"
 cp tests/vm/guest.sh tests/vm/registry.py tests/vm/publish.py "$seed/"
 # The archive can be from an earlier release.
 basename "$archive" | sed 's/^knx-\(.*\)-linux-.*/\1/' >"$seed/version"
@@ -119,11 +151,12 @@ cat >"$run/boot.sh" <<'BOOT'
 set -eu
 cd "$1"
 genisoimage -quiet -output seed.iso -volid cidata -joliet -rational-rock seed
-# The image stays read-only: snapshot=on sends writes to a temporary file in TMPDIR.
+# Writes go to a new file, so that the image stays the same. The system grows to the size of the disk.
+qemu-img create -q -f qcow2 -b "$2" -F qcow2 disk.qcow2 20G
 # restrict=on gives the guest a network link without access to the host or the internet.
-TMPDIR=$1 exec timeout "$3" qemu-system-x86_64 \
+exec timeout "$3" qemu-system-x86_64 \
     -accel kvm -accel tcg -cpu max -smp 2 -m 2048 \
-    -drive "file=$2,format=qcow2,if=virtio,snapshot=on" \
+    -drive file=disk.qcow2,format=qcow2,if=virtio \
     -drive file=seed.iso,format=raw,if=virtio,readonly=on \
     -nic user,model=virtio-net-pci,restrict=on \
     -display none -monitor none \
@@ -131,7 +164,8 @@ TMPDIR=$1 exec timeout "$3" qemu-system-x86_64 \
 BOOT
 
 status=0
-if command -v qemu-system-x86_64 >/dev/null && command -v genisoimage >/dev/null; then
+if command -v qemu-system-x86_64 >/dev/null && command -v qemu-img >/dev/null &&
+    command -v genisoimage >/dev/null; then
     sh "$run/boot.sh" "$run" "$work/images/$image" "$timeout" || status=$?
 else
     docker build --quiet --tag konex-vm-test tests/vm >/dev/null

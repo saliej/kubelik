@@ -24,6 +24,8 @@ jobs:
       - run: scripts/build-release.sh amd64
       - run: tests/vm/build-next.sh
       - run: tests/vm/run.sh
+      - run: VM_SYSTEM=ubuntu tests/vm/run.sh
+      - run: VM_SYSTEM=fedora tests/vm/run.sh
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

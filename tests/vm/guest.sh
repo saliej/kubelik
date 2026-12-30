@@ -1031,6 +1031,141 @@ MANIFEST
         ! admin get pods "$bot"
 }
 
+# extensions_work: add a type with a rule for its values, and a policy.
+extensions_work() {
+    admin apply -f - <<'MANIFEST' &&
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: boats.example.com
+spec:
+  group: example.com
+  scope: Namespaced
+  names: {kind: Boat, plural: boats, singular: boat, shortNames: [bo]}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources: {status: {}, scale: {specReplicasPath: .spec.crew, statusReplicasPath: .status.crew}}
+      additionalPrinterColumns: [{name: Crew, type: integer, jsonPath: .spec.crew}]
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties: {crew: {type: integer, default: 2}, seats: {type: integer}}
+              x-kubernetes-validations: [{rule: self.crew <= self.seats, message: too few seats}]
+            status:
+              type: object
+              properties: {crew: {type: integer}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: boats
+spec:
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [example.com], apiVersions: [v1], operations: [CREATE], resources: [boats]}
+  validations: [{expression: object.metadata.name != 'titanic', message: not this one}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: boats
+spec:
+  policyName: boats
+  validationActions: [Deny]
+MANIFEST
+        admin wait --for=condition=Established crd/boats.example.com --timeout 10s || return 1
+    sleep 1
+    boat small 4 && admin scale boat small --replicas 3 &&
+        [ "$(admin get bo small --no-headers | awk '{print $2}')" = 3 ] &&
+        refused 'too few seats' boat full 1 &&
+        refused 'not this one' boat titanic 9 &&
+        admin explain boat.spec.seats &&
+        admin delete crd/boats.example.com validatingadmissionpolicy/boats \
+            validatingadmissionpolicybinding/boats --timeout 30s &&
+        ! admin get boats
+}
+
+# boat NAME SEATS: create an object of the type from extensions_work.
+boat() {
+    admin create -f - <<<"{apiVersion: example.com/v1, kind: Boat, metadata: {name: $1}, spec: {seats: $2}}"
+}
+
+# refused TEXT COMMAND...: check that a command fails with the text.
+refused() {
+    local text=$1 output
+    shift
+    output=$("$@" 2>&1) && return 1
+    printf '%s\n' "$output"
+    grep -qF "$text" <<<"$output"
+}
+
+# secrets_are_encrypted: check that the files of the datastore do not contain the value of a Secret.
+secrets_are_encrypted() {
+    local value=correct-horse-battery-staple encoded
+    encoded=$(printf %s "$value" | base64)
+    admin create secret generic hidden --from-literal "word=$value" &&
+        admin create configmap visible --from-literal "word=visible-$value" &&
+        [ "$(admin get secret hidden --output 'jsonpath={.data.word}')" = "$encoded" ] || return 1
+    # The second search shows that the first one looks at the right files.
+    ! grep -F "$encoded" "$data_dir"/konex.db* &&
+        grep -F "visible-$value" "$data_dir"/konex.db* &&
+        admin delete secret/hidden configmap/visible
+}
+
+# pod_security_works: check that a namespace with limits refuses Pods with privileges.
+pod_security_works() {
+    local image=registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+    admin create namespace guarded &&
+        admin label namespace guarded pod-security.kubernetes.io/enforce=baseline &&
+        refused 'violates PodSecurity "baseline:latest"' \
+            admin run bad --namespace guarded --image "$image" --privileged &&
+        admin run good --namespace guarded --image "$image" -- sleep 1000 &&
+        admin delete namespace guarded --timeout 60s
+}
+
+# profiles_work: run a Pod with a profile that forbids to create directories, and one whose profile
+# is missing.
+profiles_work() {
+    local image=registry.k8s.io/e2e-test-images/busybox:1.36.1-1 name
+    install -d "$data_dir/agent/seccomp"
+    echo '{"defaultAction": "SCMP_ACT_ALLOW", "syscalls":
+        [{"names": ["mkdir", "mkdirat"], "action": "SCMP_ACT_ERRNO"}]}' \
+        >"$data_dir/agent/seccomp/no-mkdir.json"
+    chown -R --reference "$data_dir" "$data_dir/agent/seccomp"
+    for name in no-mkdir missing; do
+        admin create -f - <<<"{apiVersion: v1, kind: Pod, metadata: {name: $name}, spec: {
+            restartPolicy: Never, containers: [{name: main, image: '$image',
+            securityContext: {seccompProfile: {type: Localhost, localhostProfile: $name.json}},
+            command: [sh, -c, 'touch /file && ! mkdir /directory && grep Seccomp:.*2 /proc/self/status']}]}}" ||
+            return 1
+    done
+    admin wait pod/no-mkdir --for=jsonpath='{.status.phase}'=Succeeded --timeout 30s &&
+        admin wait pod/missing --timeout 30s \
+            --for=jsonpath='{.status.containerStatuses[0].state.waiting.reason}'=CreateContainerError &&
+        admin delete pod no-mkdir missing --timeout 30s && return
+    admin describe pod no-mkdir missing
+    return 1
+}
+
+# changes_are_audited: check that the audit log has a change with its user, but no contents.
+changes_are_audited() {
+    local log=$data_dir/audit/audit.log event
+    admin create secret generic noted --from-literal word=do-not-write-this &&
+        admin get secret noted &&
+        admin delete secret noted || return 1
+    sleep 1
+    event=$(grep '"name":"noted"' "$log" | grep '"verb":"delete"') && printf '%s\n' "$event" &&
+        grep -F '"username":"konex-admin"' <<<"$event" &&
+        ! grep '"name":"noted".*"verb":"get"\|"verb":"get".*"name":"noted"' "$log" &&
+        ! grep -F "$(printf %s do-not-write-this | base64)" "$log" &&
+        [ "$(stat --format %a "$log")" = 600 ]
+}
+
 # priorities_work: check that an important Pod replaces another one if the node is full.
 priorities_work() {
     local class pod
@@ -1522,6 +1657,77 @@ host_is_clean() {
 
 port_is_closed() { ! (exec 3<>/dev/tcp/127.0.0.1/6443) 2>/dev/null; }
 
+# confined_pod_runs: check that containers have the AppArmor profile of the runtime.
+confined_pod_runs() {
+    pod_succeeds confined 'grep "cri-containerd.*enforce" /proc/self/attr/current'
+}
+
+# profile_is_missing: check that the doctor explains why Pods cannot run, and add the profile from the
+# documentation.
+profile_is_missing() {
+    as_tester knx doctor | grep 'AppArmor blocks user namespaces' &&
+        sed -n '/^abi <abi/,/^}/p' "$seed/installation.md" >/etc/apparmor.d/knx &&
+        apparmor_parser --replace /etc/apparmor.d/knx
+}
+
+# pods_use_everything: the most important abilities of Pods, which need different parts of the host.
+pods_use_everything() {
+    check "pods run" pods_run
+    check "a pod answers at its host port" host_port_answers
+    check "memory limits work" pod_succeeds limits "grep 67108864 /sys/fs/cgroup/memory.max"
+    check "a pod can connect to the host" pod_succeeds client "wget -T 5 -O - http://\$HOST:8080"
+    check "pods use ConfigMaps and Secrets" configuration_works
+    check "containers use seccomp profiles" profiles_work
+    check "files survive their Pod" volumes_work
+    check "Services list their Pods" services_work
+    check "Services lead to their Pods" services_lead_to_pods
+    check "Pods find Services by name" names_resolve
+    check "Ingresses lead to Services" ingress_works "$1"
+    check "NetworkPolicies protect Pods" policies_work
+    check "logs, exec, and port-forward work" sessions_work
+}
+
+# other_system NAME: a short test for distributions that differ in security and in their programs.
+other_system() {
+    echo "# rootless on $1"
+    data_dir=/home/tester/.local/share/konex
+    check "user manager starts with lingering" loginctl enable-linger tester
+    sleep 2
+    as_tester mkdir -p "$data_dir/images"
+    install -o tester -m 0644 "$seed"/images/*.tar "$data_dir/images/"
+    if ls "$seed"/*.deb >/dev/null 2>&1; then
+        check "uidmap can be installed" dpkg --install "$seed"/*.deb
+    fi
+    check "installation as a user" as_tester /tmp/knx/install.sh
+    if [ "$1" = ubuntu ]; then
+        check "the doctor finds the missing profile" profile_is_missing
+        check "user unit restarts with the profile" as_tester systemctl --user restart konex.service
+    fi
+    wait_until_ready 0
+    pods_use_everything 10080
+    check "the status is ok" status_is_ok as_tester
+    check "the doctor finds no failure" as_tester knx doctor
+    check "uninstallation as a user" as_tester /tmp/knx/uninstall.sh --yes --delete-volumes
+    check "no leftovers are found" as_tester /tmp/knx/uninstall.sh --verify
+
+    echo "# rootful on $1"
+    data_dir=/var/lib/konex
+    install -d -m 0700 "$data_dir" "$data_dir/images"
+    cp "$seed"/images/*.tar "$data_dir/images/"
+    check "installation as root" /tmp/knx/install.sh
+    wait_until_ready 0
+    pods_use_everything 80
+    [ "$1" != ubuntu ] || check "containers have an AppArmor profile" confined_pod_runs
+    check "the status is ok" status_is_ok env KNX_MODE=rootful
+    check "the doctor finds no failure" knx doctor --mode rootful
+    if [ "$failures" -gt 0 ]; then
+        journalctl -o cat -u konex.service | tail -n 40
+        journalctl -o cat _TRANSPORT=audit _TRANSPORT=kernel | grep -i 'denied' | tail -n 20
+    fi
+    check "uninstallation as root" /tmp/knx/uninstall.sh --yes --delete-volumes
+    check "no leftovers are found" /tmp/knx/uninstall.sh --verify
+}
+
 # finish: report the result and end the test.
 finish() {
     if [ "$failures" -eq 0 ]; then
@@ -1542,6 +1748,11 @@ mkdir /tmp/knx
 tar -xzf "$seed/knx.tar.gz" -C /tmp/knx --strip-components 1
 install -m 0755 "$seed/kubectl" /usr/local/bin/
 PATH=/tmp/knx:$PATH
+system=$(cat "$seed/system")
+if [ "$system" != debian ]; then
+    other_system "$system"
+    finish
+fi
 
 echo "# host"
 check "cgroup v2 is in use" test -f /sys/fs/cgroup/cgroup.controllers
@@ -1611,6 +1822,10 @@ check "tokens identify Pods" tokens_work
 check "roles limit access" roles_work
 check "containers for debugging work" debugging_works
 check "important Pods replace others" priorities_work
+check "types and policies can be added" extensions_work
+check "Secrets are encrypted in the datastore" secrets_are_encrypted
+check "namespaces can limit the privileges of Pods" pod_security_works
+check "containers use seccomp profiles" profiles_work
 check "logs, exec, and port-forward work" sessions_work
 running=$(containers)
 check "system unit restarts" restarts_quickly systemctl restart konex.service
@@ -1639,6 +1854,7 @@ updates=/srv/updates
 key=$(python3 "$seed/publish.py" "$updates" 9.0.0 "$seed/knx-9.0.0-linux-amd64.tar.gz")
 cat >/etc/konex/config.json <<CONFIG
 {
+  "auditLog": "changes",
   "datastore": {"snapshotIntervalMinutes": 1},
   "updates": {"source": "$updates", "publicKey": "$key"}
 }
@@ -1650,6 +1866,7 @@ systemctl start konex.service || journalctl -u konex.service -o cat -n 20
 check "pods run again" pods_run
 check "a volume is in use" eval "keeper_runs && keep_file"
 running=$(containers)
+check "changes are in the audit log" changes_are_audited
 check "a backup brings back the state" backup_restores
 check "acknowledged changes survive the end of the server" changes_survive
 check "containers continue after a crash" same_containers "$running"
@@ -1739,6 +1956,9 @@ check "charts are installed in rootless mode" charts_work
 check "Services of rootless pods follow the address of the host" address_changes
 check "Ingresses lead to Services of rootless pods" ingress_works 10080
 check "NetworkPolicies protect rootless Pods" policies_work
+check "types and policies can be added in rootless mode" extensions_work
+check "namespaces can limit the privileges of rootless Pods" pod_security_works
+check "rootless containers use seccomp profiles" profiles_work
 check "logs, exec, and port-forward work in rootless pods" sessions_work
 running=$(containers)
 check "user unit restarts with pods" restarts_quickly as_tester systemctl --user restart konex.service
