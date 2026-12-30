@@ -15,6 +15,7 @@ COMPONENT     STATE      DETAILS
 datastore     ok         4739 KiB
 snapshots     ok         24, the latest is 12m old
 certificates  ok         valid until 2027-12-30
+updates       ok         0.2.0 is available
 controllers   ok
 node          ok         containerd://v2.4.4
 network       ok
@@ -32,6 +33,9 @@ Objects of add-ons that differ from their definition:
 
 The states are `ok`, `disabled`, `starting`, and `failed`. The exit code is 0 only if everything is `ok` or
 `disabled`, so that scripts can wait for the server. `--json` prints the same as JSON.
+
+`updates` shows new versions and the result of the last [upgrade](operations.md#upgrades). It is `starting` while a
+new version is on trial, and `disabled` without an update source.
 
 If the server does not run, or a part fails, [`knx doctor`](operations.md#find-problems) says more.
 

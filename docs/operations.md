@@ -70,6 +70,53 @@ On another machine, the node keeps its earlier name, because Pods and volumes be
 volumes to the same place in the new data directory before you start the server. The path of the data
 directory must be the same as well, because PersistentVolumes contain it.
 
+## Upgrades
+
+```sh
+knx upgrade knx-0.2.0-linux-amd64.tar.gz    # this archive
+knx upgrade                                 # the latest version from updates.source
+```
+
+The files `SHA256SUMS` and `SHA256SUMS.minisig` of the release must be next to the archive. The signature must
+come from the key in the program, or from `updates.publicKey`. With `--allow-unsigned`, they can be missing, but
+a wrong signature or checksum is always an error.
+
+Konex checks that the new version can follow the present one, saves all API objects, replaces the program, and
+restarts the service. Containers continue. The new version then has ten minutes until everything works that
+worked before. `--health-timeout SECONDS` changes this, for example if it has to download images slowly. If it
+does not succeed, or ends three times, the previous version returns by itself, also if `knx upgrade` was
+interrupted or the machine restarted.
+
+`knx status` shows a running trial and why the last upgrade failed. Upgrades cannot skip a minor version of
+Kubernetes. If the server does not run as the service, the new version starts with the next
+`knx server`, and only `knx rollback` returns to the previous one.
+
+### Return to the previous version
+
+```sh
+knx rollback
+```
+
+This works until the next upgrade. Changes of API objects since the upgrade stay. If the previous version cannot
+read the new datastore, the command says so, and only continues with `--discard-changes`, which returns to the
+state before the upgrade. If the new program does not even start, use the previous one, which has the name
+`knx.previous` in the same directory: `knx.previous rollback`.
+
+### Look for new versions
+
+With the setting `updates.source`, the server looks for new versions of `updates.channel` once a day, and
+`knx status` shows them. With `updates.automatic`, it also installs them, but not again after a failure. This
+needs systemd and a public key.
+
+| Channel | Content |
+| --- | --- |
+| `edge` | Every release, also candidates |
+| `stable` | Releases for everybody |
+| `lts` | Only corrections for an older minor version |
+
+The source is a website or a directory, for example on a machine without internet access, see
+[releases](releasing.md#publish). Proxies are not supported; download the archive yourself there.
+
 ## Certificates
 
 The certificate authority of a cluster is valid for ten years, and all other certificates for one year. The

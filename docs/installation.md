@@ -67,7 +67,13 @@ PersistentVolumeClaims get volumes in the state directory, see [storage](storage
 
 ## Update
 
-Save the state with [`knx backup`](operations.md#backup-and-restore) first. Run `install.sh` of the new version. Containers continue while the service restarts.
+```sh
+knx upgrade knx-VERSION-linux-amd64.tar.gz    # add sudo and --mode rootful for the system
+```
+
+Containers continue, and the previous version returns if the new one does not work, see
+[upgrades](operations.md#upgrades). `install.sh` of the new version also works, but without a way back. It is
+only necessary if the notes of a release ask for it, because `knx upgrade` does not change the systemd unit.
 
 ## Uninstall
 

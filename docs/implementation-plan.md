@@ -1,6 +1,6 @@
 # Konex Implementation Plan
 
-**Status:** Phase 6 done · **Version:** 0.4 · **Date:** 2026-12-30
+**Status:** Phase 7 done · **Version:** 0.4 · **Date:** 2026-12-30
 
 Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
@@ -11,8 +11,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 184 unit, 19 configuration resolution, 19 CLI, 20 datastore, 12 certificate, 64 API, 77 controller,
-  and 32 server tests; CI workflow (format, clippy, tests).
+- 200 unit, 21 configuration resolution, 19 CLI, 20 datastore, 12 certificate, 64 API, 77 controller,
+  and 33 server tests; CI workflow (format, clippy, tests).
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
 - systemd units, and VM tests of the release archive on a clean Debian system.
 - Documentation: configuration reference, ADRs, example configuration.
@@ -46,9 +46,10 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - [Snapshots, recovery, and backups](operations.md) (ADR 0037), and renewal of certificates while the server
   runs (ADR 0007).
 - Protection against full disks and memory (ADR 0038), and `knx doctor` and `knx debug` (ADR 0039).
+- [Upgrades](operations.md#upgrades) with a trial and a rollback (ADR 0040).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
-**Not yet implemented:** custom resources, webhooks, encryption of secrets, Pod Security, and most lifecycle commands.
+**Not yet implemented:** custom resources, webhooks, encryption of secrets, and Pod Security.
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden.
 
@@ -284,6 +285,7 @@ disk-usage accounting is visible in status. All of this is met.
 - Done: certificate renewal while the server runs, with the expiry in the status, and `knx cert rotate`
   (ADR 0007).
 - Done: `knx doctor` and `knx debug` (ADR 0039).
+- [Upgrades](operations.md#upgrades) with a trial and a rollback (ADR 0040).
 - Done: `knx reset --verify` and `uninstall.sh --verify`, which look for leftovers (ADR 0039).
 - Done: image garbage collection, limits for logs and ephemeral storage, and evictions (ADR 0038).
 - Done: private files have the mode 0600, and `knx cert rotate --all` replaces the key for tokens. Verifying
@@ -300,6 +302,8 @@ uninstall verify reports zero residue. The VM test checks all of this.
   health gate, automatic rollback, resumable interrupted upgrades.
 - Built-in upgrade controller and `knx upgrade` / `knx rollback`.
 - Add-on upgrades governed by ownership rules.
+- All of this is done (ADR 0040), with one program and its predecessor instead of slots, and automatic upgrades
+  by the server instead of a controller.
 
 **Exit criteria:** N-1 → N and N → N-1 upgrade/rollback pass on VMs; interrupted upgrades recover;
 failed health checks trigger automatic rollback.
@@ -453,6 +457,6 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Continue with Phase 7 in section 5.
+1. Continue with Phase 8 in section 5.
 2. Push to a remote repository and confirm that all CI workflows pass.
 3. Choose a license and create the signing key before the first public release.

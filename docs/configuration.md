@@ -58,11 +58,16 @@ Formatting and type errors are always errors. Setting values supplied by the fil
     "ingress": true,
     "loadBalancer": true,
     "storage": true
+  },
+  "updates": {
+    "source": "https://example.org/konex",
+    "channel": "stable",
+    "automatic": false
   }
 }
 ```
 
-Every field is optional. Unknown fields are rejected at the top level and inside `api`, `datastore`, and `addons`. Duplicate keys, `null` values, and arrays in place of objects are rejected. An empty object (`{}`) is valid.
+Every field is optional. Unknown fields are rejected at the top level and inside `api`, `datastore`, `addons`, and `updates`. Duplicate keys, `null` values, and arrays in place of objects are rejected. An empty object (`{}`) is valid.
 
 ### Profiles
 
@@ -92,6 +97,10 @@ Profiles only supply defaults. A `mode` or `logLevel` set by the file, environme
 | `addons.ingress` | boolean | `true` | Run an ingress controller at the ports 80 and 443 (10080 and 10443 in rootless mode). | `KNX_ADDON_INGRESS` | `--addon-ingress` |
 | `addons.loadBalancer` | boolean | `true` | Use this node for Services with the type `LoadBalancer`. | `KNX_ADDON_LOAD_BALANCER` | `--addon-load-balancer` |
 | `addons.storage` | boolean | `true` | Provide `local-path`, the default StorageClass, which creates [volumes](storage.md) in the data directory. | `KNX_ADDON_STORAGE` | `--addon-storage` |
+| `updates.source` | string | none | Where [new versions](operations.md#upgrades) come from: a URL that starts with `https://`, or an absolute path. Without it, Konex looks for nothing. | `KNX_UPDATE_SOURCE` | `--update-source` |
+| `updates.channel` | string | `stable` | `edge`, `stable`, `lts`. | `KNX_UPDATE_CHANNEL` | `--update-channel` |
+| `updates.publicKey` | string | key in the program | Second line of the minisign public key that must have signed new versions. | `KNX_UPDATE_PUBLIC_KEY` | `--update-public-key` |
+| `updates.automatic` | boolean | `false` | Install new versions without being asked. Needs `updates.source`. | `KNX_UPDATE_AUTOMATIC` | `--update-automatic` |
 
 ### `dataDir` resolution
 

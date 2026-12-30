@@ -39,5 +39,6 @@ Phase 0 includes a spike to show how they are built and signed.
 
 ## Follow-ups
 
-- Generate the release key and publish its public half before the first public release.
+- Generate the release key and put its public half in `packaging/konex.pub` before the first public release.
+  `knx upgrade` checks signatures since ADR 0040.
 - Choose a license and include it in the archives.

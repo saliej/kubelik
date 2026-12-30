@@ -13,7 +13,9 @@ directories `kubepods.slice.d` and `kubepods-.slice.d` in `/etc/systemd/system`.
 - set `KNX_MODE`, which overrides `mode` in the configuration file, so the mode always matches
   the kind of service;
 - count as started once the API is ready (`Type=notify`);
-- run `knx config validate` first, so an invalid configuration stops the start with a clear
+- first run the hidden command `knx guard` of the previous version after an [upgrade](operations.md#upgrades),
+  which lets this version return if the new one ended three times;
+- run `knx config validate`, so an invalid configuration stops the start with a clear
   message in the journal;
 - restart on failure, up to five times in five minutes;
 - keep containers running when they stop or restart. The next start takes them over; and
