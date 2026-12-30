@@ -28,8 +28,8 @@ if [ "$(id -u)" -eq 0 ]; then
     unit=/etc/systemd/system/kubelik.service
     reset=(--mode rootful)
     config=/etc/kubelik
-    if [ -f "$config/config.json" ]; then
-        reset+=(--config "$config/config.json")
+    if [ -e "$config/config.json" ] || [ -e "$config/config.yaml" ] || [ -e "$config/config.yml" ]; then
+        reset+=(--config "$config")
     fi
 else
     systemctl=(systemctl --user)

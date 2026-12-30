@@ -1922,10 +1922,17 @@ check "system unit stops" systemctl stop kubelik.service
 check "the server stopped cleanly" \
     test "$(systemctl show --property Result --value kubelik.service)" = success
 check "the port is closed" port_is_closed
-echo '{"api": {"port": 0}}' >/etc/kubelik/config.json
+# The unit also reads YAML, and two files would leave the choice open.
+printf 'api:\n  port: 0\n' >/etc/kubelik/config.yaml
+check "system unit rejects two configuration files" \
+    bash -c '! systemctl start kubelik.service && journalctl -u kubelik.service -o cat | grep "keep one"'
+systemctl stop kubelik.service
+systemctl reset-failed kubelik.service
+rm /etc/kubelik/config.json
 check "system unit rejects an invalid configuration" \
     bash -c '! systemctl start kubelik.service && journalctl -u kubelik.service -o cat | grep "api.port: must be at least 1"'
 systemctl stop kubelik.service
+rm /etc/kubelik/config.yaml
 
 echo "# uninstall as root"
 updates=/srv/updates

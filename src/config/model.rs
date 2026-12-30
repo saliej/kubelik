@@ -375,7 +375,7 @@ where
     deserialize_object(deserializer).map(Some)
 }
 
-/// Deserialize a struct from a JSON object only; derived implementations also accept arrays.
+/// Deserialize a struct from an object only; derived implementations also accept arrays.
 pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -387,7 +387,7 @@ where
         type Value = T;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a JSON object")
+            formatter.write_str("an object")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {

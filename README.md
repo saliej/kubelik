@@ -44,7 +44,7 @@ kbk backup .   # the state of the cluster in one file
 | For users | |
 | --- | --- |
 | [Installation](docs/installation.md) | Install, update, and uninstall |
-| [Configuration](docs/configuration.md) | All settings, as JSON, variables, or options |
+| [Configuration](docs/configuration.md) | All settings, as JSON or YAML, variables, or options |
 | [Operations](docs/operations.md) | Backups, upgrades, certificates, and the audit log |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems, and what to do in an emergency |
 | [Storage](docs/storage.md) | PersistentVolumes |

@@ -18,6 +18,13 @@ pub enum ConfigError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("failed to parse config file {path}: {message}")]
+    ParseYaml { path: PathBuf, message: String },
+    #[error(
+        "{} contains more than one of config.json, config.yaml, and config.yml; keep one",
+        .0.display()
+    )]
+    Ambiguous(PathBuf),
     #[error("invalid environment variable {key}: {message}")]
     Env { key: &'static str, message: String },
     #[error(

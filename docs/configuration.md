@@ -1,6 +1,21 @@
 # kubelik Configuration Reference
 
-kubelik configuration is **JSON**. YAML is not supported. The current schema version is **1**.
+kubelik configuration is **JSON** or **YAML**. The current schema version is **1**.
+
+Files whose names end in `.yaml` or `.yml` are YAML; all others are JSON. Both have the same fields and are
+checked the same way. In YAML, comments are possible, and a file with only comments is an empty configuration:
+
+```yaml
+# /etc/kubelik/config.yaml
+logLevel: debug
+api:
+  port: 7443
+addons:
+  ingress: false
+```
+
+YAML follows version 1.1, as in Kubernetes: `yes`, `no`, `on`, and `off` are true or false. Anchors, aliases,
+tags, and more than one document are not supported.
 
 > **Current status:** `kbk server` uses every setting.
 
@@ -10,15 +25,17 @@ kubelik loads at most one configuration file, chosen in this order:
 
 1. `--config PATH`
 2. `KBK_CONFIG`
-3. `$XDG_CONFIG_HOME/kubelik/config.json` (default: `$HOME/.config/kubelik/config.json`)
+3. `config.json`, `config.yaml`, or `config.yml` in `$XDG_CONFIG_HOME/kubelik` (default: `$HOME/.config/kubelik`)
 
 Rules:
 
 - An explicitly selected path (flag or environment) must exist and be readable. Failure is an error and never falls back to another file.
+- An explicitly selected directory stands for the configuration file in it, which must exist.
+- A directory with more than one of `config.json`, `config.yaml`, and `config.yml` is an error, so it is always clear which file applies.
 - If `XDG_CONFIG_HOME` is set and non-empty, it is authoritative and must be absolute. kubelik does not fall back to `$HOME/.config` when no file exists there.
 - If `XDG_CONFIG_HOME` is unset or empty, `HOME` is used (it must be non-empty and absolute). Without either, no user config is searched.
-- There is no implicit `/etc/kubelik/config.json` lookup. System and rootful services should pass `--config /etc/kubelik/config.json` (or set `KBK_CONFIG`) so host configuration is only used when explicitly selected.
-- A discovered file that exists but cannot be read, including a dangling symlink at `config.json` or its `kubelik` directory, or a directory without search permission, is an error.
+- There is no implicit `/etc/kubelik` lookup. System and rootful services pass `--config /etc/kubelik` (or set `KBK_CONFIG`) so host configuration is only used when explicitly selected.
+- A discovered file that exists but cannot be read, including a dangling symlink at the file or its `kubelik` directory, or a directory without search permission, is an error.
 - If no file is selected or found, built-in defaults apply.
 
 ## Precedence
@@ -188,8 +205,8 @@ Exit codes: `0` success, `1` configuration error, `2` command-line usage error.
 
 | Purpose | Path |
 | --- | --- |
-| User config | `$XDG_CONFIG_HOME/kubelik/config.json` (default `$HOME/.config/kubelik/config.json`) |
-| System config convention (explicit) | `/etc/kubelik/config.json` |
+| User config | `config.json` or `config.yaml` in `$XDG_CONFIG_HOME/kubelik` (default `$HOME/.config/kubelik`) |
+| System config convention (explicit) | `config.json` or `config.yaml` in `/etc/kubelik` |
 | Rootless state (`dataDir`) | `$XDG_DATA_HOME/kubelik` (default `$HOME/.local/share/kubelik`) |
 | Rootful state (`dataDir`) | `/var/lib/kubelik` |
 | Datastore snapshots | `$dataDir/snapshots` |

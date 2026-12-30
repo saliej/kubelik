@@ -166,7 +166,7 @@ enum CertCommand {
 
 #[derive(Debug, Args, Default)]
 struct GlobalOverrides {
-    /// Path to the JSON configuration file (overrides KBK_CONFIG and discovery)
+    /// Configuration file, JSON or YAML, or a directory with one (overrides KBK_CONFIG and discovery)
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 

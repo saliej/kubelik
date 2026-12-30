@@ -19,7 +19,7 @@ sudo ./install.sh    # for the system, containers can have root privileges
 | --- | --- | --- |
 | Program | `~/.local/bin/kbk` | `/usr/local/bin/kbk` |
 | systemd unit | `~/.config/systemd/user/kubelik.service` | `/etc/systemd/system/kubelik.service` |
-| Configuration | `~/.config/kubelik/config.json`, optional | `/etc/kubelik/config.json`, created if missing |
+| Configuration | `~/.config/kubelik/config.json` or `config.yaml`, optional | `/etc/kubelik/config.json` or `config.yaml`; a JSON file is created if neither exists |
 | State | `~/.local/share/kubelik` | `/var/lib/kubelik` |
 
 Both start the service, also after a reboot. `--no-start` only installs the files. Without root,

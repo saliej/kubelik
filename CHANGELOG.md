@@ -13,5 +13,6 @@ The first version. It has one node, on Linux with amd64 or arm64, and the API of
 - **Operations:** snapshots, backups, repair of the database, renewal of certificates, diagnostics, and signed
   upgrades with a way back.
 - **Installation:** for a user or the system, or as a container image.
+- **Configuration:** a file in JSON or YAML, variables, or options.
 
 What does not work yet is in the [known gaps](docs/conformance.md#known-gaps).

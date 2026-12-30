@@ -2,7 +2,7 @@
 
 | Unit | Mode | Install path | Configuration |
 | --- | --- | --- | --- |
-| `packaging/systemd/system/kubelik.service` | rootful | `/etc/systemd/system/kubelik.service` | `/etc/kubelik/config.json`, which must exist |
+| `packaging/systemd/system/kubelik.service` | rootful | `/etc/systemd/system/kubelik.service` | `config.json` or `config.yaml` in `/etc/kubelik`, which must exist |
 | `packaging/systemd/user/kubelik.service` | rootless | `~/.config/systemd/user/kubelik.service` | Normal [discovery](configuration.md#discovery) |
 
 A system installation also needs `packaging/systemd/system/kubepods.conf` as `kubelik.conf` in the

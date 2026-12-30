@@ -1,4 +1,4 @@
-//! JSON configuration loading, discovery, validation, and resolution.
+//! JSON and YAML configuration loading, discovery, validation, and resolution.
 
 mod error;
 mod model;
@@ -21,6 +21,9 @@ pub const CONFIG_DIR_NAME: &str = "kubelik";
 
 /// Default configuration file name.
 pub const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Names of the configuration file in a directory. At most one of them may exist.
+pub const CONFIG_FILE_NAMES: [&str; 3] = [CONFIG_FILE_NAME, "config.yaml", "config.yml"];
 
 /// Default state directory when running rootful.
 pub const SYSTEM_DATA_DIR: &str = "/var/lib/kubelik";

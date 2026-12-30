@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use super::error::ConfigError;
 use super::model::{
@@ -16,7 +17,7 @@ use super::model::{
     deserialize_object,
 };
 use super::{
-    CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_API_PORT,
+    CONFIG_DIR_NAME, CONFIG_FILE_NAME, CONFIG_FILE_NAMES, DEFAULT_API_PORT,
     DEFAULT_DATASTORE_SNAPSHOT_INTERVAL_MINUTES, DEFAULT_DATASTORE_SNAPSHOT_RETENTION, EnvMap,
     SCHEMA_VERSION, SYSTEM_DATA_DIR,
 };
@@ -364,44 +365,76 @@ fn discover_config_file(
     overrides: &ConfigOverrides,
     env: &EnvMap,
 ) -> Result<Option<PathBuf>, ConfigError> {
-    if let Some(path) = &overrides.config_path {
-        return Ok(Some(path.clone()));
-    }
-    if let Some(raw) = env.get("KBK_CONFIG") {
-        if raw.is_empty() {
+    let explicit = match (&overrides.config_path, env.get("KBK_CONFIG")) {
+        (Some(path), _) => Some(path.clone()),
+        (None, Some(raw)) if raw.is_empty() => {
             return Err(ConfigError::Env {
                 key: "KBK_CONFIG",
                 message: "must not be empty".to_owned(),
             });
         }
-        return Ok(Some(PathBuf::from(raw.as_str())));
+        (None, Some(raw)) => Some(PathBuf::from(raw.as_str())),
+        (None, None) => None,
+    };
+    if let Some(path) = explicit {
+        // A directory stands for the configuration file in it, which must exist.
+        if !path.is_dir() {
+            return Ok(Some(path));
+        }
+        return match file_in(&path)? {
+            Some(file) => Ok(Some(file)),
+            None => Err(ConfigError::Read {
+                source: io::Error::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "the directory contains none of {}",
+                        CONFIG_FILE_NAMES.join(", ")
+                    ),
+                ),
+                path,
+            }),
+        };
     }
     let Some(base) = xdg_base(env, "XDG_CONFIG_HOME", ".config")? else {
         return Ok(None);
     };
     let directory = base.join(CONFIG_DIR_NAME);
-    let candidate = directory.join(CONFIG_FILE_NAME);
-    // Inspect the entry itself so a dangling symlink is reported when loaded, not skipped.
-    match std::fs::symlink_metadata(&candidate) {
-        Ok(_) => Ok(Some(candidate)),
-        Err(error) if error.kind() == ErrorKind::NotFound && is_dangling_symlink(&directory) => {
-            Err(ConfigError::Read {
-                path: candidate,
-                source: io::Error::new(
-                    ErrorKind::NotFound,
-                    format!("{} is a dangling symlink", directory.display()),
-                ),
-            })
-        }
-        // NotADirectory also proves absence, for example with HOME=/dev/null service accounts.
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Ok(None)
-        }
-        Err(source) => Err(ConfigError::Read {
-            path: candidate,
-            source,
+    match file_in(&directory)? {
+        Some(file) => Ok(Some(file)),
+        None if is_dangling_symlink(&directory) => Err(ConfigError::Read {
+            path: directory.join(CONFIG_FILE_NAME),
+            source: io::Error::new(
+                ErrorKind::NotFound,
+                format!("{} is a dangling symlink", directory.display()),
+            ),
         }),
+        None => Ok(None),
     }
+}
+
+/// The configuration file in a directory, if there is one. Two files would leave the choice open.
+fn file_in(directory: &Path) -> Result<Option<PathBuf>, ConfigError> {
+    let mut found = Vec::new();
+    for name in CONFIG_FILE_NAMES {
+        let candidate = directory.join(name);
+        // Inspect the entry itself so a dangling symlink is reported when loaded, not skipped.
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => found.push(candidate),
+            // NotADirectory also proves absence, for example with HOME=/dev/null service accounts.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    if found.len() > 1 {
+        return Err(ConfigError::Ambiguous(directory.to_path_buf()));
+    }
+    Ok(found.pop())
 }
 
 fn is_dangling_symlink(path: &Path) -> bool {
@@ -414,6 +447,25 @@ fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
         path: path.to_path_buf(),
         source,
     })?;
+    if is_yaml(path) {
+        let fail = |message: String| ConfigError::ParseYaml {
+            path: path.to_path_buf(),
+            message,
+        };
+        // Comments alone are an empty configuration, like {} in JSON.
+        if raw.lines().all(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#') || line == "---" || line == "..."
+        }) {
+            return Ok(ConfigFile::default());
+        }
+        let value = crate::yaml::parse(&raw).map_err(fail)?;
+        let version = value.get("schemaVersion").and_then(Value::as_number);
+        if let Some(version) = version.and_then(unsupported) {
+            return Err(ConfigError::Invalid(vec![schema_version_issue(version)]));
+        }
+        return deserialize_object(value).map_err(|error| fail(error.to_string()));
+    }
     parse_object(&raw).map_err(|source| match unsupported_schema_version(&raw) {
         Some(version) => ConfigError::Invalid(vec![schema_version_issue(version)]),
         None => ConfigError::Parse {
@@ -421,6 +473,15 @@ fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
             source,
         },
     })
+}
+
+/// Files ending in .yaml or .yml are YAML. All others are JSON.
+fn is_yaml(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml")
+        })
 }
 
 fn parse_object<T: DeserializeOwned>(raw: &str) -> serde_json::Result<T> {
@@ -438,9 +499,13 @@ fn unsupported_schema_version(raw: &str) -> Option<serde_json::Number> {
         schema_version: serde_json::Number,
     }
 
-    let version = parse_object::<Header>(raw).ok()?.schema_version;
+    unsupported(&parse_object::<Header>(raw).ok()?.schema_version)
+}
+
+/// A whole number other than the supported schema version.
+fn unsupported(version: &serde_json::Number) -> Option<serde_json::Number> {
     let is_integer = version.is_i64() || version.is_u64();
-    (is_integer && version.as_u64() != Some(u64::from(SCHEMA_VERSION))).then_some(version)
+    (is_integer && version.as_u64() != Some(u64::from(SCHEMA_VERSION))).then(|| version.clone())
 }
 
 fn schema_version_issue(version: impl Display) -> String {

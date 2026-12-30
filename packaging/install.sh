@@ -29,11 +29,11 @@ if [ "$(id -u)" -eq 0 ]; then
     binary=/usr/local/bin/kbk
     unit=/etc/systemd/system/kubelik.service
     source=systemd/system/kubelik.service
-    config=/etc/kubelik/config.json
     kubeconfig=/var/lib/kubelik/admin.kubeconfig
-    if [ ! -f "$config" ]; then
+    # The unit reads config.json, config.yaml, or config.yml in /etc/kubelik.
+    if [ ! -e /etc/kubelik/config.json ] && [ ! -e /etc/kubelik/config.yaml ] && [ ! -e /etc/kubelik/config.yml ]; then
         install -d -m 0755 /etc/kubelik
-        printf '{\n  "schemaVersion": 1\n}\n' >"$config"
+        printf '{\n  "schemaVersion": 1\n}\n' >/etc/kubelik/config.json
     fi
 else
     systemctl=(systemctl --user)

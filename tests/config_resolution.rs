@@ -859,3 +859,188 @@ fn update_settings_follow_the_precedence() {
     assert!(updates.automatic);
     assert_eq!(config.sources["updates.channel"], Source::File);
 }
+
+#[test]
+fn yaml_files_apply_like_json() {
+    let dir = tempdir();
+    let data_dir = dir.path().join("state");
+    let contents = format!(
+        "# Settings of this machine.\n\
+         schemaVersion: 1\n\
+         profile: dev\n\
+         mode: rootful\n\
+         dataDir: {}\n\
+         logLevel: trace\n\
+         logFormat: json\n\
+         api:\n  bindAddress: \"::1\"\n  port: 8443\n\
+         datastore:\n  snapshotIntervalMinutes: 15\n  snapshotRetention: 5\n",
+        data_dir.display()
+    );
+    for name in ["config.yaml", "config.yml", "CONFIG.YAML"] {
+        let file = write_config(&dir, name, &contents);
+        let resolved = resolve_with_file(&file, &EnvMap::new()).expect("resolve YAML");
+        assert_eq!(resolved.effective.profile, Profile::Dev, "{name}");
+        assert_eq!(resolved.effective.mode, Mode::Rootful);
+        assert_eq!(resolved.effective.data_dir, data_dir);
+        assert_eq!(resolved.effective.log_level, LogLevel::Trace);
+        assert_eq!(resolved.effective.log_format, LogFormat::Json);
+        assert_eq!(
+            resolved.effective.api.bind_address,
+            "::1".parse::<IpAddr>().expect("valid IP literal")
+        );
+        assert_eq!(resolved.effective.api.port, 8443);
+        assert_eq!(resolved.effective.datastore.snapshot_interval_minutes, 15);
+        assert_eq!(resolved.effective.datastore.snapshot_retention, 5);
+        assert_eq!(resolved.sources["api.port"], Source::File);
+        assert_eq!(resolved.config_file.as_deref(), Some(file.as_path()));
+    }
+}
+
+#[test]
+fn yaml_files_with_only_comments_are_empty() {
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("create home");
+    let environment = env(&[("HOME", path_str(&home))]);
+    for contents in [
+        "",
+        "# nothing yet\n",
+        "---\n# nothing\n...\n",
+        "{}\n",
+        "api: {}\n",
+    ] {
+        let file = write_config(&dir, "empty.yaml", contents);
+        let resolved = resolve_with_file(&file, &environment).expect("empty YAML is valid");
+        assert_eq!(resolved.effective.api.port, 6443, "{contents:?}");
+        assert_eq!(resolved.sources["schemaVersion"], Source::Builtin);
+    }
+}
+
+#[test]
+fn yaml_files_are_checked_as_strictly_as_json() {
+    let dir = tempdir();
+    let cases = [
+        ("unknown-field", "colour: blue\n", "unknown field"),
+        ("unknown-nested", "api:\n  colour: blue\n", "unknown field"),
+        (
+            "duplicate",
+            "logLevel: info\nlogLevel: debug\n",
+            "already set",
+        ),
+        ("wrong-type", "api:\n  port: high\n", "invalid type"),
+        // YAML 1.1, as in Kubernetes: off is false, which is not a log level.
+        ("boolean", "logLevel: off\n", "invalid type"),
+        ("null", "dataDir:\n", "invalid type"),
+        ("list", "- 1\n- 2\n", "invalid type"),
+        ("scalar", "dev\n", "invalid type"),
+        ("alias", "api: &a {}\ndatastore: *a\n", "aliases"),
+        ("tag", "logLevel: !custom info\n", "tags"),
+        (
+            "documents",
+            "logLevel: info\n---\nlogLevel: debug\n",
+            "one document",
+        ),
+        ("syntax", "api: [\n", ""),
+    ];
+    for (name, contents, expected) in cases {
+        let file = write_config(&dir, &format!("{name}.yaml"), contents);
+        let error = resolve_with_file(&file, &EnvMap::new()).expect_err("must be rejected");
+        match &error {
+            ConfigError::ParseYaml { path, message } => {
+                assert_eq!(path, &file);
+                assert!(message.contains(expected), "{name}: {message}");
+            }
+            other => panic!("unexpected error for {name}: {other}"),
+        }
+        assert!(error.to_string().contains(path_str(&file)), "{error}");
+    }
+
+    let file = write_config(&dir, "version.yaml", "schemaVersion: 2\ncolour: blue\n");
+    let error = resolve_with_file(&file, &EnvMap::new()).expect_err("version must be rejected");
+    assert!(
+        matches!(&error, ConfigError::Invalid(issues) if issues[0].contains("schemaVersion")),
+        "{error}"
+    );
+
+    let file = write_config(&dir, "port.yaml", "api:\n  port: 0\n");
+    let home = env(&[("HOME", path_str(dir.path()))]);
+    let error = resolve_with_file(&file, &home).expect_err("port must be rejected");
+    assert!(
+        error.to_string().contains("api.port: must be at least 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn other_file_names_are_json() {
+    let dir = tempdir();
+    let file = write_config(&dir, "settings.conf", "api:\n  port: 7001\n");
+    let error = resolve_with_file(&file, &EnvMap::new()).expect_err("YAML in a JSON file");
+    assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+}
+
+#[test]
+fn discovery_finds_one_file_of_either_format() {
+    let dir = tempdir();
+    let xdg_config = dir.path().join("xdg-config");
+    let directory = xdg_config.join("kubelik");
+    let environment = env(&[
+        ("XDG_CONFIG_HOME", path_str(&xdg_config)),
+        ("XDG_DATA_HOME", path_str(&dir.path().join("data"))),
+    ]);
+    let resolve = || resolve_config(&ConfigOverrides::default(), &environment);
+
+    for (name, contents) in [
+        ("config.yaml", "api:\n  port: 7101\n"),
+        ("config.yml", "api:\n  port: 7101\n"),
+        ("config.json", r#"{"api": {"port": 7101}}"#),
+    ] {
+        let file = directory.join(name);
+        write_file(&file, contents);
+        let resolved = resolve().expect("resolve discovered file");
+        assert_eq!(resolved.effective.api.port, 7101, "{name}");
+        assert_eq!(resolved.config_file.as_deref(), Some(file.as_path()));
+        fs::remove_file(&file).expect("remove file");
+    }
+
+    write_file(&directory.join("config.json"), "{}");
+    write_file(&directory.join("config.yaml"), "{}\n");
+    let error = resolve().expect_err("two files must be rejected");
+    match &error {
+        ConfigError::Ambiguous(path) => assert_eq!(path, &directory),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(error.to_string().contains("keep one"), "{error}");
+}
+
+#[test]
+fn an_explicit_directory_stands_for_its_file() {
+    let dir = tempdir();
+    let directory = dir.path().join("etc");
+    let file = directory.join("config.yaml");
+    write_file(&file, "api:\n  port: 7201\n");
+    let data = env(&[("XDG_DATA_HOME", path_str(&dir.path().join("data")))]);
+
+    let resolved = resolve_with_file(&directory, &data).expect("resolve directory");
+    assert_eq!(resolved.effective.api.port, 7201);
+    assert_eq!(resolved.config_file.as_deref(), Some(file.as_path()));
+
+    let mut with_env = data.clone();
+    with_env.insert("KBK_CONFIG".to_owned(), path_str(&directory).to_owned());
+    let resolved =
+        resolve_config(&ConfigOverrides::default(), &with_env).expect("resolve KBK_CONFIG");
+    assert_eq!(resolved.config_file.as_deref(), Some(file.as_path()));
+
+    write_file(&directory.join("config.yml"), "{}\n");
+    let error = resolve_with_file(&directory, &data).expect_err("two files must be rejected");
+    assert!(matches!(error, ConfigError::Ambiguous(_)), "{error}");
+
+    let empty = dir.path().join("empty");
+    fs::create_dir_all(&empty).expect("create empty directory");
+    let error = resolve_with_file(&empty, &data).expect_err("an empty directory is an error");
+    match &error {
+        ConfigError::Read { path, .. } => assert_eq!(path, &empty),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(error.to_string().contains("config.yaml"), "{error}");
+}
