@@ -1,6 +1,6 @@
 # Konex Implementation Plan
 
-**Status:** Phase 7 done · **Version:** 0.4 · **Date:** 2026-12-30
+**Status:** Phase 9 done, except for what needs a public repository · **Version:** 0.5 · **Date:** 2026-12-30
 
 Konex (named after **CONEX** — *Container Express*, the U.S. Army's standardized steel container introduced around 1950 and the direct forerunner of the intermodal shipping container) is a lightweight, single-binary Kubernetes distribution for a personal machine, implemented in Rust. It aims to be fast, robust, and performant while covering the major K3s features, and to fix the operational pain points K3s users commonly report.
 
@@ -11,12 +11,11 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Rust package `konex` with binary `knx` (edition 2024).
 - JSON configuration: file discovery, profiles (`dev`, `home`, `edge`), flag/environment/file precedence, strict validation, and source tracking.
 - `knx version`, `knx config show [--sources]`, and `knx config validate`.
-- 205 unit, 21 configuration resolution, 19 CLI, 20 datastore, 12 certificate, 64 API, 77 controller,
-  and 33 server tests; CI workflow (format, clippy, tests).
+- Tests at all levels (ADR 0051): the API, controllers, storage, the program, random inputs, whole machines with
+  faults, and the conformance tests of Kubernetes.
 - Reproducible static builds for linux/amd64 and linux/arm64 (`scripts/build-release.sh`).
-- systemd units, and VM tests of the release archive on a clean Debian system.
-- Documentation: configuration reference, ADRs, example configuration.
-
+- systemd units, and a container image (ADR 0052).
+- Documentation, see the [overview](../README.md#documentation).
 - Resource store library on SQLite (ADR 0006): revisions, watches, compaction, snapshots, and
   restore.
 - Certificate authority, certificates, and administrator kubeconfig (ADR 0007).
@@ -48,7 +47,6 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - Protection against full disks and memory (ADR 0038), and `knx doctor` and `knx debug` (ADR 0039).
 - [Upgrades](operations.md#upgrades) with a trial and a rollback (ADR 0040).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
-
 - Custom resources (ADR 0041) with rules in CEL (ADR 0042), webhooks for admission and conversion (ADR 0043),
   admission policies (ADR 0044), and API groups of other servers (ADR 0049).
 - Encryption of Secrets (ADR 0045), Pod Security (ADR 0046), seccomp and AppArmor (ADR 0047), and an
@@ -94,56 +92,8 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 
 ## 3. Repository layout
 
-Current layout:
-
-```text
-konex/
-├── Cargo.toml
-├── Cargo.lock
-├── config.example.json
-├── proto/                      # CRI definition
-├── src/
-│   ├── bin/knx.rs              # knx entry point
-│   ├── agent/                  # node agent: containerd, Pods, node status
-│   ├── api/                    # API objects: validation, defaults, patches, selectors, tables
-│   ├── cli.rs                  # CLI parsing and config commands
-│   ├── config/
-│   │   ├── mod.rs              # public configuration API and constants
-│   │   ├── error.rs            # ConfigError
-│   │   ├── model.rs            # schema, enums, effective config, overrides
-│   │   └── resolve.rs          # discovery, precedence, validation
-│   ├── controllers/            # controllers, scheduler, and event recorder
-│   ├── datastore/              # resource store: writes, watches, snapshots, restore
-│   ├── files.rs                # durable file operations
-│   ├── kubeconfig.rs           # administrator kubeconfig
-│   ├── pki.rs                  # certificate authority and certificates
-│   ├── server/                 # knx server: TLS, HTTP endpoints, lifecycle
-│   └── lib.rs
-├── tests/
-│   ├── api.rs                  # API objects without HTTP
-│   ├── server.rs               # compiled binary over TLS
-│   ├── cli_config.rs           # compiled-binary CLI behavior
-│   ├── config_resolution.rs    # resolution contract tests
-│   └── vm/                     # VM harness for release archives
-├── scripts/                    # release archives, container runtime, and test images
-├── packaging/                  # install and uninstall scripts, systemd units
-├── docs/
-│   ├── implementation-plan.md
-│   ├── configuration.md
-│   ├── releasing.md
-│   ├── systemd.md
-│   └── decisions/
-│       ├── 0001-implement-in-rust.md
-│       ├── 0002-cli-name-knx.md
-│       ├── 0003-json-configuration.md
-│       ├── 0004-kubernetes-api-baseline.md
-│       └── 0005-release-artifacts-and-signing.md
-└── .github/workflows/          # ci, release-build, vm
-```
-
-Planned modules under `src/` as phases land: `net/`, `storage/`, `addons/`, `lifecycle/`, `diagnostics/`.
-The crate can be split into a Cargo workspace (`crates/*`) when build times or boundaries
-justify it.
+See [architecture](architecture.md#source-code). Everything is one Rust package. It can become a Cargo workspace when
+build times or boundaries justify it.
 
 ## 4. Component plan
 
@@ -165,7 +115,7 @@ justify it.
 | Metrics | Build (ADR 0032), instead of the metrics-server | `kubectl top` and basic HPA. |
 | Observability surface | Build | `/healthz`, `/readyz`, `/metrics`, structured logs, event aggregation, debug bundle. |
 | Security | Build/integrate | Bootstrap CA, certificate auto-renewal, secrets encryption at rest (AES-GCM envelope), Pod Security admission, seccomp/AppArmor pass-through, optional audit logging. |
-| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `status`, `doctor`, `debug`, `backup`, `restore`, `cert rotate`, `reset`. Planned: `upgrade`, `rollback`, `registry add`. |
+| CLI | Build (`knx`) | Implemented: `version`, `config show`, `config validate`, `server`, `status`, `doctor`, `debug`, `backup`, `restore`, `cert rotate`, `reset`, `upgrade`, `rollback`. |
 | Compatibility | Upstream | `k8s-openapi` types, conformance harness, Helm, CRDs, admission/conversion webhooks. |
 
 ## 5. Phased roadmap
@@ -301,7 +251,7 @@ disk-usage accounting is visible in status. All of this is met.
 auto-restore, disk full triggers eviction, certificate renewal does not disrupt workloads,
 uninstall verify reports zero residue. The VM test checks all of this.
 
-### Phase 7 — Upgrades and releases
+### Phase 7 — Upgrades and releases (done)
 
 - Release channels (`edge`, `stable`, `LTS`), version-skew checks, pre-upgrade snapshot, A/B slots,
   health gate, automatic rollback, resumable interrupted upgrades.
@@ -334,6 +284,7 @@ gaps are published.
   known gaps.
 - Reproducible release builds with checksums/signatures; installer; container image.
 - Tag v0.1 (single-node, rootless-first, documented limits).
+- All of this is done (ADRs 0051 and 0052), except the tag, which needs a license and a key for signatures.
 
 **Exit criteria:** Release pipeline works; budgets are met or deviations documented;
 install/upgrade/rollback/e2e/chaos suites are green; security and correctness reviews complete.
@@ -462,6 +413,7 @@ host-dependent discovery) are disallowed.
 
 ## 12. Immediate next steps
 
-1. Continue with Phase 8 in section 5.
-2. Push to a remote repository and confirm that all CI workflows pass.
-3. Choose a license and create the signing key before the first public release.
+1. Choose a license, and create the key for signatures (`packaging/konex.pub`).
+2. Push to a remote repository, and confirm that all CI workflows pass.
+3. Build slirp4netns from source, or publish the sources of the libraries in it (ADR 0011).
+4. Tag and publish v0.1.

@@ -42,8 +42,7 @@ profile knx /home/*/.local/bin/knx flags=(unconfined) {
 }
 ```
 
-Then run `sudo apparmor_parser --replace /etc/apparmor.d/knx`, and restart the service. This has not been
-tested on Ubuntu yet. `knx doctor` shows whether the profile is missing.
+Then run `sudo apparmor_parser --replace /etc/apparmor.d/knx`, and restart the service. `knx doctor` shows whether the profile is missing.
 
 ## Use
 
@@ -52,8 +51,7 @@ export KUBECONFIG=~/.local/share/konex/admin.kubeconfig
 kubectl get nodes
 ```
 
-If something does not work, `knx doctor` shows the reason. More details are in the log:
-`journalctl --user -u konex` or `journalctl -u konex`.
+If something does not work, `knx doctor` shows the reason. More help is in [troubleshooting](troubleshooting.md).
 
 Konex downloads the images `registry.k8s.io/coredns/coredns:v1.14.6` for cluster DNS, and
 `docker.io/library/traefik:v3.8.3` for Ingresses. Without internet access, put image archives
