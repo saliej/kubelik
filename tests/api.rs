@@ -2178,6 +2178,40 @@ fn runtime_classes_are_checked_and_applied() {
 }
 
 #[test]
+fn profiles_of_containers_are_checked() {
+    let fixture = Fixture::new();
+    let local = |path: &str| json!({"type": "Localhost", "localhostProfile": path});
+    let create = |name: &str, key: &str, profile: Value| {
+        let mut pod = pod(name);
+        pod["spec"]["containers"][0]["securityContext"] = json!({key: profile});
+        fixture.try_create(&pods("default"), pod)
+    };
+    let field = |key: &str, field: &str| format!("spec.containers[0].securityContext.{key}{field}");
+    for (key, profile, wrong) in [
+        ("seccompProfile", json!({"type": "Other"}), ".type"),
+        (
+            "seccompProfile",
+            json!({"type": "Localhost"}),
+            ".localhostProfile",
+        ),
+        ("seccompProfile", local("../../a"), ".localhostProfile"),
+        ("seccompProfile", local("/etc/a"), ".localhostProfile"),
+        (
+            "appArmorProfile",
+            json!({"type": "RuntimeDefault", "localhostProfile": "a"}),
+            ".localhostProfile",
+        ),
+        ("appArmorProfile", local(" "), ".localhostProfile"),
+        ("procMount", json!("Unmasked"), ""),
+    ] {
+        let error = create("bad", key, profile).expect_err("refusal");
+        assert_eq!(fields(&error), [field(key, wrong)]);
+    }
+    create("one", "seccompProfile", local("a/b.json")).expect("a relative path");
+    create("two", "appArmorProfile", local("konex-web")).expect("a name");
+}
+
+#[test]
 fn ephemeral_containers_can_only_be_added() {
     let fixture = Fixture::new();
     let scope = pods("default");

@@ -208,6 +208,21 @@ pub(super) fn validate_spec(spec: &Value, field: &str, causes: &mut Vec<Cause>) 
     not_negative(spec, "terminationGracePeriodSeconds", field, causes);
     at_least_one(spec, "activeDeadlineSeconds", field, causes);
     validate_sysctls(spec, &format!("{field}.securityContext.sysctls"), causes);
+    let security = format!("{field}.securityContext");
+    validate_profiles(&spec["securityContext"], &security, causes);
+    let own_users = spec["hostUsers"] == false;
+    for list in CONTAINER_LISTS.into_iter().chain([EPHEMERAL]) {
+        for (index, container) in items(&spec[list]).iter().enumerate() {
+            let field = format!("{field}.{list}[{index}].securityContext");
+            let security = &container["securityContext"];
+            validate_profiles(security, &field, causes);
+            if security["procMount"] == "Unmasked" && !own_users {
+                let field = format!("{field}.procMount");
+                let detail = "`hostUsers` must be false to use `Unmasked`";
+                causes.push(Cause::invalid(field, &security["procMount"], detail));
+            }
+        }
+    }
 
     let mut volumes = HashSet::new();
     unique_names(
@@ -313,6 +328,48 @@ pub(super) fn validate_ephemeral_update(new: &Value, old: &Value, causes: &mut V
                 format!("existing ephemeral container {name:?} may not be changed or removed");
             causes.push(Cause::forbidden(format!("spec.{EPHEMERAL}"), &detail));
         }
+    }
+}
+
+/// Check the profiles for system calls and AppArmor. A path must not lead to other files.
+fn validate_profiles(security: &Value, field: &str, causes: &mut Vec<Cause>) {
+    for (key, name) in [
+        ("seccompProfile", "seccomp"),
+        ("appArmorProfile", "AppArmor"),
+    ] {
+        let profile = &security[key];
+        if !profile.is_object() {
+            continue;
+        }
+        let field = format!("{field}.{key}");
+        let kinds = ["Localhost", "RuntimeDefault", "Unconfined"];
+        match text(profile, &["type"]) {
+            "" => causes.push(Cause::required(format!("{field}.type"), "")),
+            kind if !kinds.contains(&kind) => {
+                causes.push(Cause::unsupported(format!("{field}.type"), kind, &kinds));
+            }
+            _ => {}
+        }
+        let is_local = profile["type"] == "Localhost";
+        let path = &profile["localhostProfile"];
+        let field = format!("{field}.localhostProfile");
+        let problem = match path.as_str() {
+            None if is_local => {
+                let detail = format!("must be set when {name} type is Localhost");
+                causes.push(Cause::required(field, &detail));
+                continue;
+            }
+            None => continue,
+            Some(_) if !is_local => &format!("can only be set when {name} type is Localhost"),
+            Some(path) if path.trim().is_empty() => "must not be empty",
+            Some(path) if path.trim() != path => "must not be padded with whitespace",
+            Some(path) if key == "seccompProfile" => match check_sub_path(path) {
+                Ok(()) => continue,
+                Err(problem) => problem,
+            },
+            Some(_) => continue,
+        };
+        causes.push(Cause::invalid(field, path, problem));
     }
 }
 

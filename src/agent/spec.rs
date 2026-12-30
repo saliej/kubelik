@@ -270,7 +270,7 @@ pub(super) fn sandbox(context: &Context, attempt: u32) -> v1::PodSandboxConfig {
                 privileged: items(&spec["containers"])
                     .iter()
                     .any(|container| at(container, &["securityContext", "privileged"]) == true),
-                seccomp: Some(seccomp(&security["seccompProfile"])),
+                seccomp: Some(seccomp(context, &security["seccompProfile"])),
                 ..Default::default()
             }),
             sysctls: sysctls
@@ -317,7 +317,7 @@ fn selinux(options: &Value) -> Option<v1::SeLinuxOption> {
 
 /// A profile for AppArmor. Without one, the runtime uses its own if the kernel supports it.
 fn profile(profile: &Value) -> Option<v1::SecurityProfile> {
-    profile.is_object().then(|| seccomp(profile))
+    profile.is_object().then(|| security_profile(profile))
 }
 
 fn labels(pod: &Value, container: Option<&str>) -> HashMap<String, String> {
@@ -386,8 +386,20 @@ fn groups(pod: &Value) -> Vec<i64> {
         .collect()
 }
 
+/// Files with profiles are in a directory next to those of the Pods.
+fn seccomp(context: &Context, profile: &Value) -> v1::SecurityProfile {
+    let mut profile = security_profile(profile);
+    if !profile.localhost_ref.is_empty() {
+        let agent = context.directory.ancestors().nth(2);
+        let path = agent.unwrap_or(Path::new("/")).join("seccomp");
+        let path = path.join(&profile.localhost_ref);
+        profile.localhost_ref = path.display().to_string();
+    }
+    profile
+}
+
 /// Use the restricted default unless the Pod asks for something else.
-fn seccomp(profile: &Value) -> v1::SecurityProfile {
+fn security_profile(profile: &Value) -> v1::SecurityProfile {
     use v1::security_profile::ProfileType;
     let kind = match text(profile, &["type"]) {
         "Unconfined" => ProfileType::Unconfined,
@@ -559,7 +571,7 @@ pub(super) fn container(
         tty: container["tty"] == true,
         linux: Some(v1::LinuxContainerConfig {
             resources: Some(resources(pod, container)),
-            security_context: Some(security(pod, container, image)?),
+            security_context: Some(security(context, container, image)?),
         }),
         ..Default::default()
     })
@@ -586,10 +598,11 @@ fn log_path(container: &str, attempt: u32) -> String {
 }
 
 fn security(
-    pod: &Value,
+    context: &Context,
     container: &Value,
     image: &v1::Image,
 ) -> Result<v1::LinuxContainerSecurityContext, String> {
+    let pod = context.pod;
     let own = &container["securityContext"];
     let shared = at(pod, &["spec", "securityContext"]);
     let get = |key: &str| {
@@ -658,7 +671,7 @@ fn security(
         no_new_privs: own["allowPrivilegeEscalation"] == false,
         masked_paths: hide(&MASKED_PATHS),
         readonly_paths: hide(&READONLY_PATHS),
-        seccomp: Some(seccomp(get("seccompProfile"))),
+        seccomp: Some(seccomp(context, get("seccompProfile"))),
         ..Default::default()
     })
 }
@@ -1398,6 +1411,18 @@ mod tests {
             default.seccomp.expect("seccomp").profile_type(),
             runtime_default
         );
+
+        let local = json!({"type": "Localhost", "localhostProfile": "a/b.json"});
+        let local = security(json!({"name": "main", "securityContext": {
+            "seccompProfile": local, "appArmorProfile": local,
+        }}));
+        let local = local.expect("build");
+        let seccomp = local.seccomp.expect("seccomp").localhost_ref;
+        assert!(
+            seccomp.starts_with('/') && seccomp.ends_with("/seccomp/a/b.json"),
+            "{seccomp}"
+        );
+        assert_eq!(local.apparmor.expect("AppArmor").localhost_ref, "a/b.json");
 
         let strict = json!({"name": "main", "securityContext": {
             "runAsUser": 1000,
