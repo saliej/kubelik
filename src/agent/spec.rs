@@ -1062,7 +1062,7 @@ pub(super) fn create_message_file(
 /// Create the files and directories that the Pod needs on the host.
 pub(super) fn prepare(context: &Context) -> io::Result<()> {
     let pod = context.pod;
-    if !items(at(pod, &["spec", "resourceClaims"])).is_empty() {
+    if crate::api::devices::claims_devices(pod) {
         let message = "resource claims need drivers for devices, which kubelik does not have";
         return Err(io::Error::other(message));
     }

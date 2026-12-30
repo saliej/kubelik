@@ -57,10 +57,8 @@ fn needs_certificate(request: &Value) -> bool {
 /// conditions. Approved requests wait for their signer, however long it takes.
 fn expiry(request: &Value) -> Option<time::OffsetDateTime> {
     let decided = |kind: &str| {
+        // Upstream looks only at the type, so that a request that did not fail goes too.
         let condition = condition(request, kind)?;
-        if condition["status"] != "True" {
-            return None;
-        }
         let time = text(condition, &["lastUpdateTime"]);
         let time = if time.is_empty() {
             text(condition, &["lastTransitionTime"])

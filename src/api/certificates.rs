@@ -68,8 +68,13 @@ pub(crate) struct Subject {
 /// Names that every reader understands in the same way, so that what signers check is what the
 /// certificate says: one attribute in each part, one common name, and text values.
 fn check_names(subject: &x509_parser::x509::X509Name) -> Result<(), String> {
-    if subject.iter().any(|part| part.iter().count() != 1) {
-        return Err("the subject must have one attribute in each part".to_owned());
+    // Go puts all values of a type into one part.
+    if subject.iter().any(|part| {
+        let mut kinds = part.iter().map(|attribute| attribute.attr_type());
+        let first = kinds.next();
+        first.is_none() || kinds.any(|kind| Some(kind) != first)
+    }) {
+        return Err("each part of the subject must have attributes of one type".to_owned());
     }
     if subject.iter_common_name().count() > 1 {
         return Err("the subject must have at most one common name".to_owned());
@@ -184,12 +189,21 @@ pub(super) fn set_requester(request: &mut Value, identity: &Identity) {
     }
 }
 
+/// The request itself is checked once: it cannot change, and stored requests stay usable when the
+/// checks become stricter.
+pub(super) fn validate_new(request: &Value, causes: &mut Vec<Cause>) {
+    let encoded = &request["spec"]["request"];
+    if !text(request, &["spec", "request"]).is_empty()
+        && let Err(detail) = parse_request(encoded)
+    {
+        causes.push(Cause::invalid("spec.request", &json!("<request>"), &detail));
+    }
+}
+
 pub(super) fn validate(request: &Value, causes: &mut Vec<Cause>) {
     let spec = &request["spec"];
     if text(spec, &["request"]).is_empty() {
         causes.push(Cause::required("spec.request", "Required value"));
-    } else if let Err(detail) = parse_request(&spec["request"]) {
-        causes.push(Cause::invalid("spec.request", &json!("<request>"), &detail));
     }
     let signer = text(spec, &["signerName"]);
     if signer.is_empty() {
@@ -242,9 +256,15 @@ pub(super) fn validate_update(new: &Value, old: &Value, causes: &mut Vec<Cause>)
 /// A certificate stays once it is issued, and so do an approval and a denial.
 pub(super) fn validate_status_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
     let certificate = text(old, &["status", "certificate"]);
-    if !certificate.is_empty() && text(new, &["status", "certificate"]) != certificate {
+    let issued = text(new, &["status", "certificate"]);
+    if !certificate.is_empty() && issued != certificate {
         let detail = "updates may not modify existing certificate content";
         causes.push(Cause::forbidden("status.certificate", detail));
+    } else if issued != certificate
+        && let Err(detail) = check_certificates(issued)
+    {
+        let value = json!("<certificate data>");
+        causes.push(Cause::invalid("status.certificate", &value, &detail));
     }
     for kind in [APPROVED, DENIED] {
         if has_condition(old, kind) && !has_condition(new, kind) {
@@ -287,13 +307,6 @@ fn conditions(request: &Value, causes: &mut Vec<Cause>) {
     }
     let certificate = text(request, &["status", "certificate"]);
     if !certificate.is_empty() {
-        if let Err(detail) = check_certificates(certificate) {
-            causes.push(Cause::invalid(
-                "status.certificate",
-                &json!("<certificate data>"),
-                &detail,
-            ));
-        }
         if has_condition(request, DENIED) {
             let detail = "a certificate cannot be issued for a denied request";
             causes.push(Cause::forbidden("status.certificate", detail));
@@ -328,6 +341,15 @@ fn check_certificates(encoded: &str) -> Result<(), String> {
         return Err("must contain at least one CERTIFICATE PEM block".to_owned());
     }
     Ok(())
+}
+
+/// Conditions in an order that does not depend on how they were written.
+fn sorted_conditions(request: &Value) -> Vec<&Value> {
+    let mut conditions: Vec<_> = items(at(request, &["status", "conditions"]))
+        .iter()
+        .collect();
+    conditions.sort_by_key(|condition| condition.to_string());
+    conditions
 }
 
 pub(crate) fn has_condition(request: &Value, kind: &str) -> bool {
@@ -437,7 +459,7 @@ impl Registry {
             Part::Approval => "approve",
             Part::Status
                 if new["status"]["certificate"] != old["status"]["certificate"]
-                    || new["status"]["conditions"] != old["status"]["conditions"] =>
+                    || sorted_conditions(new) != sorted_conditions(old) =>
             {
                 "sign"
             }

@@ -257,7 +257,7 @@ fn set_taint_defaults(taint: &mut Value) {
 
 /// Pool names are DNS subdomains, separated by slashes.
 fn is_pool_name(name: &str) -> bool {
-    name.split('/').all(is_dns_subdomain)
+    name.len() <= 253 && name.split('/').all(is_dns_subdomain)
 }
 
 pub(super) fn validate_taint_rule(rule: &Value, causes: &mut Vec<Cause>) {

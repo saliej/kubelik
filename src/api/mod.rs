@@ -834,6 +834,9 @@ impl Registry {
             self.check_param_access(resource, &document, None, &mut causes)?;
             validation::metadata(resource, &document, &mut causes);
             rules.validate(&document, None, &mut causes);
+            if resource.is(&CERTIFICATE_SIGNING_REQUESTS) {
+                certificates::validate_new(&document, &mut causes);
+            }
             if resource.is(&INGRESSES) {
                 networking::validate_new_ingress(&document, &mut causes);
             }

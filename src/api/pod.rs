@@ -306,15 +306,37 @@ fn validate_claims(spec: &Value, field: &str, causes: &mut Vec<Cause>) {
             let detail = "must specify one of: `resourceClaimName`, `resourceClaimTemplateName`";
             causes.push(Cause::invalid(format!("{list}[{index}]"), claim, detail));
         }
+        for source in ["resourceClaimName", "resourceClaimTemplateName"] {
+            let name = text(claim, &[source]);
+            if !name.is_empty() && !super::validation::is_dns_subdomain(name) {
+                let field = format!("{list}[{index}].{source}");
+                causes.push(Cause::invalid(
+                    field,
+                    &claim[source],
+                    "must be a DNS subdomain",
+                ));
+            }
+        }
+    }
+    if !items(at(spec, &["resources", "claims"])).is_empty() {
+        let detail = "claims cannot be set for Pod resources";
+        causes.push(Cause::forbidden(
+            format!("{field}.resources.claims"),
+            detail,
+        ));
     }
     for kind in CONTAINER_LISTS {
         for (index, container) in items(&spec[kind]).iter().enumerate() {
             let path = format!("{field}.{kind}[{index}].resources.claims");
+            let mut used_names = HashSet::new();
             for (number, used) in items(at(container, &["resources", "claims"]))
                 .iter()
                 .enumerate()
             {
                 let name = text(used, &["name"]);
+                if !used_names.insert((name, text(used, &["request"]))) {
+                    causes.push(Cause::duplicate(format!("{path}[{number}]"), name));
+                }
                 if !claims.contains(name) {
                     let detail = "must be the name of an entry in `pod.spec.resourceClaims`";
                     causes.push(Cause::invalid(
