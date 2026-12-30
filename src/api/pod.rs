@@ -183,6 +183,13 @@ fn tag(image: &str) -> Option<&str> {
 }
 
 fn set_volume_defaults(volume: &mut Value) {
+    if let Some(image) = volume.get_mut("image").filter(|image| image.is_object()) {
+        let policy = match tag(text(image, &["reference"])) {
+            Some("latest") | None => "Always",
+            Some(_) => "IfNotPresent",
+        };
+        set_default(image, "pullPolicy", policy);
+    }
     let has_source = volume.as_object().is_some_and(|volume| {
         volume
             .iter()
@@ -566,6 +573,20 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
     storage::validate_pod_volume(volume, field, causes);
     if volume["hostPath"].is_object() {
         storage::validate_path(&volume["hostPath"], &format!("{field}.hostPath"), causes);
+    }
+    let image = &volume["image"];
+    if image.is_object() {
+        let at = format!("{field}.image");
+        if text(image, &["reference"]).is_empty() {
+            causes.push(Cause::required(format!("{at}.reference"), "Required value"));
+        }
+        one_of(
+            image,
+            &["pullPolicy"],
+            &format!("{at}.pullPolicy"),
+            &["Always", "IfNotPresent", "Never"],
+            causes,
+        );
     }
     let projected = &volume["projected"];
     let field = format!("{field}.projected");

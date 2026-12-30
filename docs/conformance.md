@@ -6,7 +6,7 @@ failures are listed below.
 | Area | Date | Passed |
 | --- | --- | --- |
 | Workloads (`sig-apps`) | 2026-12-30 | 48 of 48 |
-| Nodes and Pods (`sig-node`) | 2026-12-30 | 97 of 101 |
+| Nodes and Pods (`sig-node`) | 2026-12-30 | 98 of 101 |
 | Authentication (`sig-auth`) | 2026-12-30 | 27 of 27 |
 | Volumes and storage (`sig-storage`) | 2026-12-30 | 90 of 90 |
 | API (`sig-api-machinery`) | 2026-12-30 | 87 of 90 |
@@ -32,7 +32,7 @@ All other failures come from features that do not exist:
 - Devices (`resource.k8s.io`): the objects can be created, but kubelik has no drivers, so Pods that claim devices
   stay pending.
 - The old version `autoscaling/v1`. Three tests of discovery ask for it. Use `autoscaling/v2`, as `kubectl` does.
-- Pods: changing resources in place, images as volumes, and user namespaces. Pods with
+- Pods: changing resources in place, and user namespaces. Pods with
   `hostUsers: false` do not start, because they would have more rights than expected.
 - Storage: CSI drivers, block volumes, and snapshots. The tests for them are not part of conformance.
 - Scheduling: affinity between Pods and topology spread constraints have no effect. Replicas that must not share a

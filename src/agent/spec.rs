@@ -524,12 +524,30 @@ pub(super) fn host_resolver() -> String {
     }
 }
 
+/// The volumes with images that a container mounts.
+pub(super) fn image_volumes<'a>(pod: &'a Value, container: &'a Value) -> Vec<&'a Value> {
+    let volumes = items(at(pod, &["spec", "volumes"]));
+    let mut found: Vec<&Value> = Vec::new();
+    for entry in items(&container["volumeMounts"]) {
+        let volume = volumes
+            .iter()
+            .find(|volume| volume["name"] == entry["name"]);
+        if let Some(volume) = volume.filter(|volume| volume["image"].is_object())
+            && !found.iter().any(|other| other["name"] == volume["name"])
+        {
+            found.push(volume);
+        }
+    }
+    found
+}
+
 /// Describe a container. The error explains why the Pod cannot work as it is.
 pub(super) fn container(
     context: &Context,
     container: &Value,
     attempt: u32,
     image: &v1::Image,
+    volume_images: &HashMap<String, v1::Image>,
 ) -> Result<v1::ContainerConfig, String> {
     let pod = context.pod;
     let container_name = text(container, &["name"]);
@@ -564,7 +582,7 @@ pub(super) fn container(
                 value: value.clone(),
             })
             .collect(),
-        mounts: mounts(context, container, attempt, &variables)?,
+        mounts: mounts(context, container, attempt, &variables, volume_images)?,
         labels: labels(pod, Some(container_name)),
         log_path: log_path(container_name, attempt),
         stdin: container["stdin"] == true,
@@ -935,6 +953,7 @@ fn mounts(
     container: &Value,
     attempt: u32,
     variables: &[(String, Vec<u8>)],
+    volume_images: &HashMap<String, v1::Image>,
 ) -> Result<Vec<v1::Mount>, String> {
     let name = text(container, &["name"]);
     let mount = |container_path: &str, host_path: PathBuf| v1::Mount {
@@ -948,6 +967,24 @@ fn mounts(
             .iter()
             .find(|volume| volume["name"] == entry["name"])
             .ok_or("a volume is missing")?;
+        if volume["image"].is_object() {
+            // The runtime mounts the image itself, always without writes.
+            let image = volume_images
+                .get(text(volume, &["name"]))
+                .ok_or("the image of a volume is missing")?;
+            mounts.push(v1::Mount {
+                container_path: text(entry, &["mountPath"]).to_owned(),
+                readonly: true,
+                image: Some(v1::ImageSpec {
+                    image: image.id.clone(),
+                    user_specified_image: text(volume, &["image", "reference"]).to_owned(),
+                    ..Default::default()
+                }),
+                image_sub_path: part_of_volume(entry, variables)?,
+                ..Default::default()
+            });
+            continue;
+        }
         let mut path = match volume["hostPath"]["path"].as_str() {
             Some(path) => PathBuf::from(path),
             None => match persistent_volume(context, volume)? {
@@ -1163,6 +1200,10 @@ fn prepare_volume(context: &Context, volume: &Value) -> io::Result<()> {
     if let Some(source) = persistent_volume(context, volume).map_err(io::Error::other)? {
         return prepare_persistent(context, volume, &source);
     }
+    if volume["image"].is_object() {
+        // The runtime mounts it.
+        return Ok(());
+    }
     let empty = &volume["emptyDir"];
     if empty.is_null() {
         return Err(io::Error::other("this volume type is not supported yet"));
@@ -1314,7 +1355,37 @@ mod tests {
             container_spec,
             2,
             &image,
+            &HashMap::from([(
+                "pictures".to_owned(),
+                v1::Image {
+                    id: "sha256:2".to_owned(),
+                    ..Default::default()
+                },
+            )]),
         )
+    }
+
+    #[test]
+    fn images_are_mounted_by_the_runtime() {
+        let pod = json!({"metadata": {"name": "web", "uid": "1"}, "spec": {"volumes": [
+            {"name": "pictures", "image": {"reference": "example.com/pictures:1", "pullPolicy": "Always"}},
+        ]}});
+        let container_spec = json!({"name": "main", "volumeMounts": [
+            {"name": "pictures", "mountPath": "/pictures", "subPath": "cats"},
+        ]});
+        assert_eq!(image_volumes(&pod, &container_spec).len(), 1);
+        let config = build(&pod, &container_spec).expect("config");
+        let mount = config
+            .mounts
+            .iter()
+            .find(|mount| mount.container_path == "/pictures")
+            .expect("mount");
+        assert!(mount.readonly && mount.host_path.is_empty());
+        assert_eq!(
+            mount.image.as_ref().map(|image| image.image.as_str()),
+            Some("sha256:2")
+        );
+        assert_eq!(mount.image_sub_path, "cats");
     }
 
     #[test]

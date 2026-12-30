@@ -7,7 +7,7 @@ The first version. It has one node, on Linux with amd64 or arm64, and the API of
 - **Workloads:** Pods with all kinds of probes, hooks, and init containers; Deployments, StatefulSets, DaemonSets,
   Jobs, CronJobs, autoscaling, disruption budgets, priorities, and quotas.
 - **Network:** Services, DNS, Ingresses, and NetworkPolicies, also without root.
-- **Storage:** PersistentVolumes in directories of the machine.
+- **Storage:** PersistentVolumes in directories of the machine, and images as volumes.
 - **Extensions:** custom resources and migrations of their stored versions, webhooks, admission policies,
   other API servers, and Helm charts.
 - **Security:** RBAC, Pod Security, seccomp, AppArmor, encrypted Secrets, an audit log, certificates for

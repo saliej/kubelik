@@ -825,7 +825,14 @@ impl Worker {
             Ok(image) => image,
             Err(time) => return Ok(time),
         };
-        match self.launch(pod, container, observed, &image).await {
+        let volume_images = match self.volume_images(pod, container).await? {
+            Ok(images) => images,
+            Err(time) => return Ok(time),
+        };
+        match self
+            .launch(pod, container, observed, &image, &volume_images)
+            .await
+        {
             Err((CONFIGURATION_ERROR, message)) => Ok(Some(
                 self.misconfigured(pod, &container_name, message).await,
             )),
@@ -879,10 +886,45 @@ impl Worker {
         pod: &Value,
         container: &Value,
     ) -> Result<Result<v1::Image, Option<OffsetDateTime>>, Error> {
-        let client = self.node.client.clone();
-        let container_name = text(container, &["name"]).to_owned();
-        let image = text(container, &["image"]).to_owned();
+        let image = text(container, &["image"]);
         let policy = text(container, &["imagePullPolicy"]);
+        self.pull(pod, text(container, &["name"]), image, policy)
+            .await
+    }
+
+    /// Get the images of the volumes that a container mounts, by the names of the volumes.
+    async fn volume_images(
+        &mut self,
+        pod: &Value,
+        container: &Value,
+    ) -> Result<Result<HashMap<String, v1::Image>, Option<OffsetDateTime>>, Error> {
+        let mut images = HashMap::new();
+        for volume in spec::image_volumes(pod, container) {
+            let reference = text(volume, &["image", "reference"]);
+            let policy = text(volume, &["image", "pullPolicy"]);
+            let container_name = text(container, &["name"]);
+            match self.pull(pod, container_name, reference, policy).await? {
+                Ok(image) => {
+                    images.insert(text(volume, &["name"]).to_owned(), image);
+                }
+                Err(time) => return Ok(Err(time)),
+            }
+        }
+        Ok(Ok(images))
+    }
+
+    /// Get an image, and download it if the policy says so. The error is the time of the next
+    /// attempt.
+    async fn pull(
+        &mut self,
+        pod: &Value,
+        container_name: &str,
+        image: &str,
+        policy: &str,
+    ) -> Result<Result<v1::Image, Option<OffsetDateTime>>, Error> {
+        let client = self.node.client.clone();
+        let container_name = container_name.to_owned();
+        let image = image.to_owned();
         let existing = client.image(&image).await?;
         match (existing, policy) {
             (Some(existing), "IfNotPresent" | "Never") => return Ok(Ok(existing)),
@@ -984,6 +1026,7 @@ impl Worker {
         container: &Value,
         observed: &Observed,
         image: &v1::Image,
+        volume_images: &HashMap<String, v1::Image>,
     ) -> Result<(), (&'static str, String)> {
         let client = &self.node.client;
         let container_name = text(container, &["name"]);
@@ -998,7 +1041,7 @@ impl Worker {
         let attempt = observed
             .latest(container)
             .map_or(0, |latest| state::attempt(&latest.status) + 1);
-        let mut config = spec::container(&context, container, attempt, image)
+        let mut config = spec::container(&context, container, attempt, image, volume_images)
             .map_err(|error| (CONFIGURATION_ERROR, error))?;
         let target = text(container, &["targetContainerName"]);
         if !target.is_empty() {

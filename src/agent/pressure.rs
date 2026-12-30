@@ -525,6 +525,9 @@ async fn used_images(node: &Arc<Node>) -> Result<HashSet<String>, Error> {
         // Finished Pods never start again.
         if !is_finished(&pod) {
             used.extend(containers(&pod).map(|container| full_name(text(container, &["image"]))));
+            let volumes = items(at(&pod, &["spec", "volumes"])).iter();
+            let images = volumes.map(|volume| text(volume, &["image", "reference"]));
+            used.extend(images.filter(|image| !image.is_empty()).map(full_name));
         }
     }
     used.extend(node.client.used_images().await?);
