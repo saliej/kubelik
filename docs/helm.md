@@ -9,7 +9,7 @@ export KUBECONFIG=~/.local/share/konex/admin.kubeconfig
 helm install web podinfo/podinfo
 ```
 
-Charts with CustomResourceDefinitions do not work yet.
+Charts can contain CustomResourceDefinitions.
 
 ## Without the Helm command
 
