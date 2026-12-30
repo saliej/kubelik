@@ -14,6 +14,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
 
+use super::certificates;
 use super::cri::v1::{self, ContainerState};
 use super::cri::{Container, Observed};
 use super::namespace::Port;
@@ -248,7 +249,10 @@ impl Worker {
     /// Get the objects that the Pod uses, and what it has to know about Services.
     async fn objects(&self, pod: &Value) -> Result<(Objects, spec::Network), Error> {
         let (registry, pod) = (self.node.registry.clone(), pod.clone());
+        let directory = self.directory();
         blocking(move || {
+            // Before the objects, so that issued certificates are seen at once.
+            certificates::request(&registry, &pod, &directory, OffsetDateTime::now_utc())?;
             let scope = Scope {
                 resource: &SERVICES,
                 namespace: None,

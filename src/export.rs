@@ -13,7 +13,7 @@ use crate::config::EffectiveConfig;
 const NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
 
 /// Types whose objects the cluster makes and removes by itself, or that describe this machine.
-const SKIPPED: [(&str, &str); 12] = [
+const SKIPPED: [(&str, &str); 13] = [
     ("", "events"),
     ("", "nodes"),
     ("", "componentstatuses"),
@@ -21,6 +21,8 @@ const SKIPPED: [(&str, &str); 12] = [
     ("events.k8s.io", "events"),
     ("coordination.k8s.io", "leases"),
     ("certificates.k8s.io", "certificatesigningrequests"),
+    // The kubelet asks for certificates of the Pods that run.
+    ("certificates.k8s.io", "podcertificaterequests"),
     ("storage.k8s.io", "csinodes"),
     ("storage.k8s.io", "volumeattachments"),
     ("storage.k8s.io", "csistoragecapacities"),

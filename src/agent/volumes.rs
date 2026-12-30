@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
 
+use super::certificates;
 use super::spec::{self, Context};
 use crate::api::configuration::{entries, entry};
 use crate::api::document::{at, items, text};
@@ -334,9 +335,17 @@ fn files(context: &Context, volume: &Value) -> Result<Files, String> {
             add_source(context, &mut files, kind, source, mode)?;
             continue;
         }
-        for source in items(&source["sources"]) {
+        for (index, source) in items(&source["sources"]).iter().enumerate() {
             let kinds = source.as_object().into_iter().flatten();
             for (kind, source) in kinds.filter(|(_, source)| !source.is_null()) {
+                if kind == "podCertificate" {
+                    let name = format!("{}-{index}", text(volume, &["name"]));
+                    for (path, contents) in certificates::files(&context.directory, &name, source)?
+                    {
+                        files.insert(path, File { contents, mode });
+                    }
+                    continue;
+                }
                 if kind == "serviceAccountToken" {
                     let path = text(source, &["path"]);
                     let file = directory.join(inner_parts(path)?.join("/"));

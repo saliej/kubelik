@@ -1,6 +1,7 @@
 //! The node agent, which runs Pods with containerd.
 
 mod access;
+mod certificates;
 mod charts;
 mod containerd;
 mod credentials;
@@ -42,8 +43,8 @@ use tracing::{error, info, warn};
 
 use crate::api::document::{self, at, text};
 use crate::api::{
-    ApiError, CLUSTER_TRUST_BUNDLES, CONFIG_MAPS, Filter, PERSISTENT_VOLUME_CLAIMS, PODS, Registry,
-    SECRETS, Scope,
+    ApiError, CLUSTER_TRUST_BUNDLES, CONFIG_MAPS, Filter, PERSISTENT_VOLUME_CLAIMS,
+    POD_CERTIFICATE_REQUESTS, PODS, Registry, SECRETS, Scope,
 };
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
@@ -499,6 +500,7 @@ async fn manage(
                         &SECRETS,
                         &PERSISTENT_VOLUME_CLAIMS,
                         &CLUSTER_TRUST_BUNDLES,
+                        &POD_CERTIFICATE_REQUESTS,
                     ];
                     let (configuration, _) = changed_since(&registry, &resources, after)?;
                     Ok::<_, StoreError>((pods, configuration, position))

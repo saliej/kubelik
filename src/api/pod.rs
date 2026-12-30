@@ -579,6 +579,11 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
             let field = format!("{field}.sources[{index}].{kind}");
             validate_file_source(&source[kind], &field, name, causes);
         }
+        let certificate = &source["podCertificate"];
+        if !certificate.is_null() {
+            let field = format!("{field}.sources[{index}].podCertificate");
+            validate_certificate_source(certificate, &field, causes);
+        }
         let bundle = &source["clusterTrustBundle"];
         if !bundle.is_null() {
             let field = format!("{field}.sources[{index}].clusterTrustBundle");
@@ -591,6 +596,63 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
         let field = format!("{field}.sources[{index}].serviceAccountToken");
         validate_path(token, &field, causes);
         validate_lifetime(token, &field, causes);
+    }
+}
+
+/// The kubelet makes a key and asks the signer for a certificate, which it writes to the paths.
+fn validate_certificate_source(source: &Value, field: &str, causes: &mut Vec<Cause>) {
+    use super::pod_certificates::{KEY_TYPES, validate_lifetime, validate_user_annotations};
+    let signer = text(source, &["signerName"]);
+    if signer.is_empty() {
+        causes.push(Cause::required(
+            format!("{field}.signerName"),
+            "Required value",
+        ));
+    } else if !super::certificates::is_signer_name(signer) {
+        let detail =
+            "must be a fully qualified domain and path of the form 'example.com/signer-name'";
+        let path = format!("{field}.signerName");
+        causes.push(Cause::invalid(path, &source["signerName"], detail));
+    }
+    let key = text(source, &["keyType"]);
+    if !KEY_TYPES.contains(&key) {
+        causes.push(Cause::unsupported(
+            format!("{field}.keyType"),
+            key,
+            &KEY_TYPES,
+        ));
+    }
+    let lifetime = format!("{field}.maxExpirationSeconds");
+    validate_lifetime(&source["maxExpirationSeconds"], signer, &lifetime, causes);
+    let annotations = format!("{field}.userAnnotations");
+    validate_user_annotations(&source["userAnnotations"], &annotations, causes);
+    let bundle = text(source, &["credentialBundlePath"]);
+    let (key_path, chain_path) = (
+        text(source, &["keyPath"]),
+        text(source, &["certificateChainPath"]),
+    );
+    if bundle.is_empty() && key_path.is_empty() && chain_path.is_empty() {
+        let detail = "must specify at least one of credentialBundlePath, keyPath, and \
+                      certificateChainPath";
+        causes.push(Cause::required(field.to_owned(), detail));
+    }
+    if key_path.is_empty() != chain_path.is_empty() {
+        let detail = "keyPath and certificateChainPath must be set together";
+        causes.push(Cause::invalid(field.to_owned(), source, detail));
+    }
+    let mut paths = HashSet::new();
+    for kind in ["credentialBundlePath", "keyPath", "certificateChainPath"] {
+        let path = text(source, &[kind]);
+        if path.is_empty() {
+            continue;
+        }
+        let at = format!("{field}.{kind}");
+        if !is_inner_path(path) {
+            let detail = "must be a relative path without '..'";
+            causes.push(Cause::invalid(at, &source[kind], detail));
+        } else if !paths.insert(path) {
+            causes.push(Cause::duplicate(at, path));
+        }
     }
 }
 

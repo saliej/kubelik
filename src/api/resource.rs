@@ -11,7 +11,9 @@ use k8s_openapi::api::apps::v1::{
 };
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::certificates::v1::{CertificateSigningRequest, ClusterTrustBundle};
+use k8s_openapi::api::certificates::v1::{
+    CertificateSigningRequest, ClusterTrustBundle, PodCertificateRequest,
+};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
     ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -44,8 +46,9 @@ use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
     aggregation, autoscaling, batch, certificates, configuration, devices, disruption, event,
-    flow_control, helm, lease, limits, migration, namespace, networking, node, pod, policies,
-    priority, quota, rbac, registration, runtime_class, service, storage, workload,
+    flow_control, helm, lease, limits, migration, namespace, networking, node, pod,
+    pod_certificates, policies, priority, quota, rbac, registration, runtime_class, service,
+    storage, workload,
 };
 
 /// The group with the usage of nodes and Pods, which are measured and not stored.
@@ -775,6 +778,20 @@ pub static CLUSTER_TRUST_BUNDLES: Resource = Resource {
     ..BASE
 };
 
+pub static POD_CERTIFICATE_REQUESTS: Resource = Resource {
+    group: certificates::GROUP,
+    kind: "PodCertificateRequest",
+    plural: "podcertificaterequests",
+    singular: "podcertificaterequest",
+    decode: decode::<PodCertificateRequest>,
+    set_defaults: pod_certificates::set_defaults,
+    validate: pod_certificates::validate,
+    validate_update: pod_certificates::validate_update,
+    validate_status_update: pod_certificates::validate_status_update,
+    selectable_fields: &["spec.signerName", "spec.podName", "spec.nodeName"],
+    ..BASE
+};
+
 pub static DEVICE_CLASSES: Resource = Resource {
     group: devices::GROUP,
     kind: "DeviceClass",
@@ -989,7 +1006,7 @@ pub static PRIORITY_LEVELS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 62] = [
+pub static RESOURCES: [&Resource; 63] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -1052,6 +1069,7 @@ pub static RESOURCES: [&Resource; 62] = [
     &DEVICE_TAINT_RULES,
     &CERTIFICATE_SIGNING_REQUESTS,
     &CLUSTER_TRUST_BUNDLES,
+    &POD_CERTIFICATE_REQUESTS,
 ];
 
 /// A question to the server. It is answered immediately and not stored.
