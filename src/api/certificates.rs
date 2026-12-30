@@ -401,7 +401,8 @@ pub(super) fn validate_bundle(bundle: &Value, causes: &mut Vec<Cause>) {
 }
 
 /// The object without what the garbage collector and the server change, which writers of trust
-/// anchors may change without the right to attest, as in upstream.
+/// anchors may change without the right to attest. Labels need the right, unlike in upstream,
+/// because they decide which bundles Pods get.
 fn without_gc_fields(bundle: &Value) -> Value {
     let mut bundle = bundle.clone();
     if let Some(metadata) = bundle["metadata"].as_object_mut() {

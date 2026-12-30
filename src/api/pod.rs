@@ -601,8 +601,8 @@ fn validate_bundle_source(source: &Value, field: &str, causes: &mut Vec<Cause>) 
     let signer = text(source, &["signerName"]);
     match (name.is_empty(), signer.is_empty()) {
         (false, false) | (true, true) => {
-            let detail = "exactly one of name and signerName must be set";
-            causes.push(Cause::required(field.to_owned(), detail));
+            let detail = "exactly one of [name, signerName] must be set";
+            causes.push(Cause::invalid(field.to_owned(), source, detail));
         }
         (false, true) => {
             if !source["labelSelector"].is_null() {

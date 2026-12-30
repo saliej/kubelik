@@ -212,6 +212,23 @@ impl<const N: usize> From<[(&'static str, &str, Value); N]> for Objects {
     }
 }
 
+/// The parts of a path in a volume. The API checks the paths, and this makes sure that no file
+/// lands outside the volume or on the names of its versions, which start with "..".
+fn inner_parts(path: &str) -> Result<Vec<&str>, String> {
+    let parts: Vec<_> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let is_inner = !path.starts_with('/')
+        && parts.first().is_some_and(|first| !first.starts_with(".."))
+        && !parts.contains(&"..");
+    if is_inner {
+        Ok(parts)
+    } else {
+        Err(format!("the path {path:?} is not inside the volume"))
+    }
+}
+
 /// The PEM blocks in a text, without what is between them.
 fn pem_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
@@ -322,7 +339,8 @@ fn files(context: &Context, volume: &Value) -> Result<Files, String> {
             for (kind, source) in kinds.filter(|(_, source)| !source.is_null()) {
                 if kind == "serviceAccountToken" {
                     let path = text(source, &["path"]);
-                    let contents = token(context, source, &directory.join(path))?.into_bytes();
+                    let file = directory.join(inner_parts(path)?.join("/"));
+                    let contents = token(context, source, &file)?.into_bytes();
                     files.insert(path.to_owned(), File { contents, mode });
                     continue;
                 }
@@ -473,15 +491,7 @@ fn replace(
     set_mode(&target, 0o755)?;
     for (path, file) in files {
         let mut parent = target.clone();
-        let mut parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
-        // The API checks the paths, and this makes sure that no file lands outside the volume.
-        if path.starts_with('/')
-            || parts.is_empty()
-            || parts.iter().any(|part| *part == "." || *part == "..")
-        {
-            let message = format!("the path {path:?} is not inside the volume");
-            return Err(io::Error::other(message));
-        }
+        let mut parts = inner_parts(path).map_err(io::Error::other)?;
         let name = parts.pop().unwrap_or_default();
         for part in parts {
             parent.push(part);
@@ -802,7 +812,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let volume = directory.path().join("volume");
         let contents = b"x".to_vec();
-        for path in ["../outside", "a/../../outside", "/outside", "."] {
+        for path in ["../outside", "a/../../outside", "/outside", ".", "..data"] {
             let files = Files::from([(
                 path.to_owned(),
                 File {
@@ -813,6 +823,15 @@ mod tests {
             assert!(replace(&volume, &files, |_| Ok(())).is_err(), "{path}");
         }
         assert!(!directory.path().join("outside").exists());
+        let files = Files::from([(
+            "./a/./b".to_owned(),
+            File {
+                contents,
+                mode: 0o644,
+            },
+        )]);
+        replace(&volume, &files, |_| Ok(())).expect("inner path");
+        assert!(volume.join("..data/a/b").exists());
     }
 
     #[test]
