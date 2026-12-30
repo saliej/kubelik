@@ -2016,6 +2016,8 @@ fn a_client_cannot_hide_a_change() {
     let slow = json!({
         "failurePolicy": "Ignore",
         "timeoutSeconds": 2,
+        // Not the ConfigMap that a controller creates when the server starts.
+        "objectSelector": {"matchLabels": {"app": "ghost"}},
         "rules": [{
             "operations": ["CREATE"],
             "apiGroups": [""],
@@ -2025,7 +2027,7 @@ fn a_client_cannot_hide_a_change() {
     });
     assert_eq!(server.create(HOOKS, &hook("slow", &url, &slow)).status, 201);
     let maps = "/api/v1/namespaces/default/configmaps";
-    let body = json!({"metadata": {"name": "ghost"}}).to_string();
+    let body = json!({"metadata": {"name": "ghost", "labels": {"app": "ghost"}}}).to_string();
     let mut connection = server.connect(Some((server.pki.as_path(), "admin")));
     let length = body.len();
     write!(
