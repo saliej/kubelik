@@ -24,8 +24,9 @@ documents. This decision records how the store in `src/datastore/` works.
 - **Ownership.** One process owns the datastore through a lock file. Files are created with mode
   `0600`, and the directory with `0700` if the store creates it.
 - **Reads.** Four connections only read, so that a read does not wait until a change is on the disk.
-  A reader can see a change a moment before the server announces its revision. Whoever compares a
-  revision with the latest one therefore waits for the running change first.
+  A reader can see a change some milliseconds before the server wakes those who wait for changes, so
+  the latest revision always comes from the database. SQLite cannot start its log again while somebody
+  reads. If the log exceeds 16 MiB, the server stops the readers for a moment and shortens it.
 - **Snapshots.** `VACUUM INTO` copies a consistent state while writes continue. The copy is checked
   and synced before it gets its final name.
 - **Restore.** The snapshot is checked, copied, and put in place by a rename. If this is

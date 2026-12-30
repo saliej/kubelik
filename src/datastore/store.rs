@@ -3,8 +3,9 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{self, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, ffi, params,
@@ -25,6 +26,10 @@ const APPLICATION_ID: i64 = 0x4b4e_4558;
 const READERS: usize = 4;
 /// How much each of them remembers, in KiB if negative. The system has the file in memory as well.
 const READER_CACHE: i64 = -512;
+/// How long SQLite waits for another connection.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How large the log of SQLite can become before the server interferes.
+const MAX_LOG: u64 = 16 << 20;
 pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Entry N upgrades schema version N to N + 1. Released entries must never change.
@@ -152,13 +157,15 @@ pub(super) struct Inner {
     connection: Mutex<Connection>,
     /// For the documents of Secrets.
     pub(super) keys: Keyring,
-    /// Latest committed revision, for waking watches. Readers can see a newer one for a moment.
+    /// Latest committed revision, for waking watches. Readers can see a newer one for a while.
     head: Mutex<Revision>,
     changed: Condvar,
     /// The same revision, for async code.
     revisions: watch::Sender<Revision>,
     /// Why the last change was not possible, unless it was the fault of the caller.
     write_error: Mutex<Option<String>>,
+    /// The size of the log that is too large.
+    log_limit: AtomicU64,
     /// Whether SQLite found damage in the file.
     damage: watch::Sender<bool>,
     /// Held for the lifetime of the store so that no other process opens it.
@@ -210,6 +217,7 @@ impl Store {
                 changed: Condvar::new(),
                 revisions: watch::Sender::new(head),
                 write_error: Mutex::default(),
+                log_limit: AtomicU64::new(MAX_LOG),
                 damage: watch::Sender::new(false),
                 _lock: lock,
             }),
@@ -263,20 +271,19 @@ impl Store {
         result
     }
 
-    /// Latest committed revision. Zero means that nothing was ever written.
+    /// Latest committed revision. Zero means that nothing was ever written. Nothing that was read
+    /// before is newer.
     pub fn revision(&self) -> Revision {
-        *guard(&self.inner.head)
+        // The head follows a moment later. If this fails, reading anything else does as well.
+        let latest = self.observe(current_revision(&guard(&self.inner.readers.latest)));
+        latest.unwrap_or_else(|_| *guard(&self.inner.head))
     }
 
     /// Fails if this revision does not exist yet.
     pub(crate) fn check_exists(&self, requested: Revision) -> Result<(), StoreError> {
-        if requested > self.revision() {
-            // A reader can have seen it already. Then the writer is about to announce it.
-            drop(self.connection());
-            let current = self.revision();
-            if requested > current {
-                return Err(StoreError::FutureRevision { requested, current });
-            }
+        let current = self.revision();
+        if requested > current {
+            return Err(StoreError::FutureRevision { requested, current });
         }
         Ok(())
     }
@@ -656,7 +663,36 @@ impl Store {
         *guard(&self.inner.head) = revision;
         self.inner.changed.notify_all();
         self.inner.revisions.send_replace(revision);
+        self.shorten_log(&connection);
         Ok(result)
+    }
+
+    /// SQLite only starts its log again when nobody reads. Without pauses between the reads, it
+    /// would grow forever.
+    fn shorten_log(&self, connection: &Connection) {
+        let size = || {
+            let log = fs::metadata(with_suffix(&self.inner.path, "-wal"));
+            log.map_or(0, |log| log.len())
+        };
+        if size() < self.inner.log_limit.load(Ordering::Relaxed) {
+            return;
+        }
+        // Nobody who reads waits for the connection that writes.
+        let readers = self.inner.readers.all();
+        let shorten = || -> rusqlite::Result<()> {
+            // A snapshot can take long.
+            connection.busy_timeout(Duration::ZERO)?;
+            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        };
+        let result = shorten().and(connection.busy_timeout(BUSY_TIMEOUT));
+        drop(readers);
+        if let Err(error) = result {
+            warn!("cannot shorten the log of the datastore: {error}");
+        }
+        // If it was not possible, the next attempt is not at once.
+        self.inner
+            .log_limit
+            .store(size() + MAX_LOG, Ordering::Relaxed);
     }
 }
 
@@ -664,20 +700,30 @@ impl Store {
 struct Readers {
     connections: Vec<Mutex<Connection>>,
     next: AtomicUsize,
+    /// Only for the latest revision, which nobody should wait for.
+    latest: Mutex<Connection>,
 }
 
 impl Readers {
     fn open(path: &Path) -> Result<Self, StoreError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let open = |_| -> Result<_, StoreError> {
+        let open = || -> Result<_, StoreError> {
             let connection = Connection::open_with_flags(path, flags)?;
+            connection.busy_timeout(BUSY_TIMEOUT)?;
             connection.pragma_update(None, "cache_size", READER_CACHE)?;
             Ok(Mutex::new(connection))
         };
         Ok(Self {
-            connections: (0..READERS).map(open).collect::<Result<_, _>>()?,
+            connections: (0..READERS).map(|_| open()).collect::<Result<_, _>>()?,
             next: AtomicUsize::new(0),
+            latest: open()?,
         })
+    }
+
+    /// Wait until nobody reads.
+    fn all(&self) -> Vec<MutexGuard<'_, Connection>> {
+        let connections = self.connections.iter().chain([&self.latest]);
+        connections.map(guard).collect()
     }
 
     /// Get one that is free, or wait.

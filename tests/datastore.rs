@@ -545,6 +545,40 @@ fn a_list_can_have_a_limit() {
     assert_eq!(list(None, Some(3), start, 1), ("abc".to_owned(), 0));
 }
 
+/// SQLite cannot start its log again while somebody reads.
+#[test]
+fn constant_reads_do_not_let_the_log_grow() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let log = suffixed(&fixture.database(), "-wal");
+    let size = || fs::metadata(&log).expect("log").len() >> 20;
+    let text = "x".repeat(100_000);
+    for index in 0..50 {
+        let key = pod("a", &index.to_string());
+        store.create(&key, json!({"text": text})).expect("create");
+    }
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !is_done.load(Ordering::Relaxed) {
+                    store.list(&pods(None)).expect("list");
+                }
+            });
+        }
+        let key = ResourceKey::new("", "configmaps", "a", "a");
+        let mut object = store.create(&key, json!({})).expect("create");
+        let mut largest = 0;
+        for _ in 0..400 {
+            let value = json!({"text": text});
+            object = store.update(&key, object.revision, value).expect("update");
+            largest = largest.max(size());
+        }
+        is_done.store(true, Ordering::Relaxed);
+        assert!((1..20).contains(&largest), "{largest} MiB");
+    });
+}
+
 /// Readers have their own connections, and can see a change before it is announced.
 #[test]
 fn what_was_read_can_be_watched() {
@@ -559,6 +593,7 @@ fn what_was_read_can_be_watched() {
                     assert!(list.revision >= last);
                     assert_eq!(list.items.len() as i64, list.revision);
                     last = list.revision;
+                    assert!(store.revision() >= last);
                     store.watch(pods(None), last).expect("watch");
                 }
             });
