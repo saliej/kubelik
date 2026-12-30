@@ -309,7 +309,7 @@ type Files = BTreeMap<String, File>;
 pub(super) fn write(context: &Context, volume: &Value) -> io::Result<()> {
     let group = at(context.pod, &["spec", "securityContext", "fsGroup"]).as_i64();
     let group = group.and_then(|group| u32::try_from(group).ok());
-    let mut files = files(context, volume).map_err(io::Error::other)?;
+    let (mut files, missing) = collect(context, volume).map_err(io::Error::other)?;
     if group.is_some() {
         // The group exists to give access to containers without root.
         files.values_mut().for_each(|file| file.mode |= 0o440);
@@ -318,11 +318,24 @@ pub(super) fn write(context: &Context, volume: &Value) -> io::Result<()> {
     replace(&directory, &files, |version| match group {
         Some(group) => context.give(version, group),
         None => Ok(()),
-    })
+    })?;
+    // The other files stay current while a certificate is missing.
+    match missing {
+        Some(missing) => Err(io::Error::other(missing)),
+        None => Ok(()),
+    }
 }
 
-/// Collect the files of a volume.
+/// Collect the files of a volume, and fail if a certificate is missing.
+#[cfg(test)]
 fn files(context: &Context, volume: &Value) -> Result<Files, String> {
+    let (files, missing) = collect(context, volume)?;
+    missing.map_or(Ok(files), Err)
+}
+
+/// Collect the files of a volume, and say which certificate is missing.
+fn collect(context: &Context, volume: &Value) -> Result<(Files, Option<String>), String> {
+    let mut missing = None;
     let mut files = Files::new();
     let directory = spec::volume_directory(context, text(volume, &["name"]));
     for kind in KINDS {
@@ -340,9 +353,13 @@ fn files(context: &Context, volume: &Value) -> Result<Files, String> {
             for (kind, source) in kinds.filter(|(_, source)| !source.is_null()) {
                 if kind == "podCertificate" {
                     let name = format!("{}-{index}", text(volume, &["name"]));
-                    for (path, contents) in certificates::files(&context.directory, &name, source)?
-                    {
-                        files.insert(path, File { contents, mode });
+                    match certificates::files(&context.directory, &name, source) {
+                        Ok(certificate) => {
+                            for (path, contents) in certificate {
+                                files.insert(path, File { contents, mode });
+                            }
+                        }
+                        Err(error) => missing = Some(error),
                     }
                     continue;
                 }
@@ -357,7 +374,7 @@ fn files(context: &Context, volume: &Value) -> Result<Files, String> {
             }
         }
     }
-    Ok(files)
+    Ok((files, missing))
 }
 
 fn mode(value: &Value) -> Option<u32> {

@@ -252,7 +252,7 @@ impl Worker {
         let directory = self.directory();
         blocking(move || {
             // Before the objects, so that issued certificates are seen at once.
-            certificates::request(&registry, &pod, &directory, OffsetDateTime::now_utc())?;
+            certificates::request(&registry, &pod, &directory, OffsetDateTime::now_utc());
             let scope = Scope {
                 resource: &SERVICES,
                 namespace: None,

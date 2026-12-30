@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tracing::{debug, warn};
 
 use crate::api::document::{at, format_time, items, parse_timestamp, text};
 use crate::api::pod_certificates::{DENIED, FAILED, ISSUED};
@@ -78,46 +79,59 @@ const RETRY_TIME: Duration = Duration::minutes(5);
 /// The shortest time between two requests for a source after an issued certificate.
 const MIN_REFRESH: Duration = Duration::minutes(10);
 
-/// Ask for the certificates that the Pod needs, and collect the ones that signers issued.
-pub(super) fn request(
-    registry: &Registry,
-    pod: &Value,
-    directory: &Path,
-    now: OffsetDateTime,
-) -> Result<(), ApiError> {
-    let save = |path: &Path, state: &Value| {
-        write_state(path, state).map_err(|error| ApiError::internal(&error))
-    };
+/// Ask for the certificates that the Pod needs, and collect the ones that signers issued. A
+/// problem with one source does not hold up the others: it is kept for the volume to report, and
+/// the agent tries again later.
+pub(super) fn request(registry: &Registry, pod: &Value, directory: &Path, now: OffsetDateTime) {
     for (name, source) in sources(pod) {
         let path = state_file(directory, &name);
         let mut state = read_state(&path);
         let before = state.clone();
-        follow(registry, pod, &mut state, now)?;
-        let next = [
-            parse_timestamp(text(&state, &["current", "refreshAt"])),
-            parse_timestamp(text(&state, &["retryAt"])),
-        ]
-        .into_iter()
-        .flatten()
-        .max();
-        if state["pending"].is_null() && next.is_none_or(|next| next <= now) {
-            let key =
-                generate(text(source, &["keyType"])).map_err(|error| ApiError::internal(&error))?;
-            state["pending"] = json!({
-                "key": key.serialize_pem(),
-                "request": request_name(pod),
-                "createdAt": format_time(now),
-            });
-            // First the key and the name, so that a restart finds the request.
-            save(&path, &state)?;
+        if let Err(error) = advance(registry, pod, source, &path, &mut state, now) {
+            debug!("cannot get the certificate {name}: {}", error.message);
+            // Not answered yet, for example because the API is busy: the next sync tries again.
+            if error.code < 500 && error.code != 429 {
+                state["pending"] = Value::Null;
+                state["decision"] =
+                    format!("cannot ask for a certificate: {}", error.message).into();
+                state["retryAt"] = format_time(now + RETRY_TIME).into();
+            }
         }
-        if !state["pending"].is_null() && text(&state, &["pending", "uid"]).is_empty() {
-            let uid = create(registry, pod, source, &state["pending"])?;
-            state["pending"]["uid"] = uid.into();
+        if state != before
+            && let Err(error) = write_state(&path, &state)
+        {
+            warn!("cannot keep the state of the certificate {name}: {error}");
         }
-        if state != before {
-            save(&path, &state)?;
-        }
+    }
+}
+
+fn advance(
+    registry: &Registry,
+    pod: &Value,
+    source: &Value,
+    path: &Path,
+    state: &mut Value,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    follow(registry, pod, state, now)?;
+    let next = [
+        parse_timestamp(text(state, &["current", "refreshAt"])),
+        parse_timestamp(text(state, &["retryAt"])),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    if state["pending"].is_null() && next.is_none_or(|next| next <= now) {
+        let key =
+            generate(text(source, &["keyType"])).map_err(|error| ApiError::internal(&error))?;
+        state["pending"] = json!({"key": key.serialize_pem(), "request": request_name(pod)});
+        // First the key and the name, so that a restart finds the request.
+        write_state(path, state).map_err(|error| ApiError::internal(&error))?;
+    }
+    if !state["pending"].is_null() && text(state, &["pending", "uid"]).is_empty() {
+        let uid = create(registry, pod, source, &state["pending"])?;
+        state["pending"]["uid"] = uid.into();
+        state["pending"]["createdAt"] = format_time(now).into();
     }
     Ok(())
 }
@@ -215,8 +229,11 @@ fn follow(
             text(previous, &["request"]),
             text(previous, &["uid"]),
         );
+        // Not at once again, unless the certificate is about to expire.
         let refresh = parse_timestamp(text(status, &["beginRefreshAt"]));
         let refresh = refresh.map_or(now + MIN_REFRESH, |refresh| refresh.max(now + MIN_REFRESH));
+        let expiry = parse_timestamp(text(status, &["notAfter"]));
+        let refresh = expiry.map_or(refresh, |expiry| refresh.min(expiry - MIN_REFRESH).max(now));
         state["current"] = json!({
             "key": key,
             "certificateChain": chain,
@@ -257,6 +274,24 @@ fn is_for_key(chain: &str, key: &str) -> bool {
     };
     pem.parse_x509()
         .is_ok_and(|certificate| certificate.public_key().raw == key.subject_public_key_info())
+}
+
+/// Whether a request is one that the agent made for the Pod and the key.
+fn is_own(request: &Value, pod: &Value, key: &rcgen::KeyPair) -> bool {
+    use rcgen::PublicKeyData;
+    use x509_parser::prelude::FromDer;
+    let owners = items(at(request, &["metadata", "ownerReferences"]));
+    let is_owned = owners
+        .iter()
+        .any(|owner| owner["uid"] == pod["metadata"]["uid"]);
+    let stub = STANDARD
+        .decode(text(request, &["spec", "stubPKCS10Request"]))
+        .unwrap_or_default();
+    let is_for_key = x509_parser::certification_request::X509CertificationRequest::from_der(&stub)
+        .is_ok_and(|(_, stub)| {
+            stub.certification_request_info.subject_pki.raw == key.subject_public_key_info()
+        });
+    is_owned && is_for_key
 }
 
 /// Ask for a certificate for the pending key. Returns the UID of the request.
@@ -329,8 +364,15 @@ fn create(
     });
     let created = match registry.create(&scope(pod), request, FieldValidation::Strict) {
         Ok(created) => created.object,
-        // Made before a restart of the agent. It is only used if it is for the key.
-        Err(error) if error.code == 409 => registry.get(&scope(pod), name)?,
+        // Made before a restart of the agent, if it is for the Pod and the key.
+        Err(error) if error.code == 409 => {
+            let existing = registry.get(&scope(pod), name)?;
+            if !is_own(&existing, pod, &key) {
+                let detail = format!("the request {name} was made by somebody else");
+                return Err(ApiError::conflict(&POD_CERTIFICATE_REQUESTS, name, &detail));
+            }
+            existing
+        }
         Err(error) => return Err(error),
     };
     Ok(text(&created, &["metadata", "uid"]).to_owned())
@@ -454,8 +496,10 @@ mod tests {
                 "credentialBundlePath": "b.pem"});
             let pod = cluster.pod(&source);
             let now = OffsetDateTime::now_utc();
-            request(&cluster.registry, &pod, cluster.directory(), now).expect(kind);
+            request(&cluster.registry, &pod, cluster.directory(), now);
             assert_eq!(cluster.requests().len(), 1, "{kind}");
+            let state = read_state(&state_file(cluster.directory(), "tls-0"));
+            assert!(state["decision"].is_null(), "{kind}: {}", state["decision"]);
         }
     }
 
@@ -565,8 +609,7 @@ mod tests {
         let mut now = OffsetDateTime::now_utc()
             .replace_nanosecond(0)
             .expect("time");
-        let step =
-            |now: OffsetDateTime| request(&cluster.registry, &pod, dir, now).expect("request");
+        let step = |now: OffsetDateTime| request(&cluster.registry, &pod, dir, now);
         step(now);
         step(now);
         assert_eq!(cluster.requests().len(), 1, "one request at a time");
@@ -614,7 +657,7 @@ mod tests {
         let pod = cluster.pod(&source);
         let dir = cluster.directory();
         let now = OffsetDateTime::now_utc();
-        request(&cluster.registry, &pod, dir, now).expect("request");
+        request(&cluster.registry, &pod, dir, now);
         let name = text(&cluster.requests()[0], &["metadata", "name"]).to_owned();
         let scope = Scope {
             resource: &POD_CERTIFICATE_REQUESTS,
@@ -624,18 +667,42 @@ mod tests {
             .registry
             .delete(&scope, &name, &DeleteOptions::default())
             .expect("delete");
-        request(&cluster.registry, &pod, dir, now).expect("request");
+        request(&cluster.registry, &pod, dir, now);
         assert!(cluster.requests().is_empty());
         let message = files(dir, "tls-0", &source).expect_err("removed");
         assert!(message.contains("removed"), "{message}");
-        request(&cluster.registry, &pod, dir, now + RETRY_TIME).expect("request");
+        request(&cluster.registry, &pod, dir, now + RETRY_TIME);
         assert_eq!(cluster.requests().len(), 1);
         // A signer that never answers gets another request.
         let later = now + RETRY_TIME + ANSWER_TIME;
-        request(&cluster.registry, &pod, dir, later).expect("request");
-        request(&cluster.registry, &pod, dir, later).expect("request");
+        request(&cluster.registry, &pod, dir, later);
+        request(&cluster.registry, &pod, dir, later);
         let requests = cluster.requests();
         assert_eq!(requests.len(), 1);
         assert_ne!(text(&requests[0], &["metadata", "name"]), name);
+    }
+
+    #[test]
+    fn a_failing_source_waits_and_does_not_hold_up_others() {
+        let cluster = Cluster::new();
+        let good = json!({"signerName": "example.com/x", "keyType": "ECDSAP256",
+            "credentialBundlePath": "b.pem"});
+        // The API refuses this one: the lifetime is too short.
+        let bad = json!({"signerName": "example.com/x", "keyType": "ECDSAP256",
+            "credentialBundlePath": "b.pem", "maxExpirationSeconds": 60});
+        let mut pod = cluster.pod(&bad);
+        pod["spec"]["volumes"][0]["projected"]["sources"]
+            .as_array_mut()
+            .expect("sources")
+            .push(json!({"podCertificate": good}));
+        let dir = cluster.directory();
+        let now = OffsetDateTime::now_utc();
+        request(&cluster.registry, &pod, dir, now);
+        assert_eq!(cluster.requests().len(), 1, "the good source asked");
+        let message = files(dir, "tls-0", &bad).expect_err("refused");
+        assert!(message.contains("cannot ask"), "{message}");
+        request(&cluster.registry, &pod, dir, now + Duration::minutes(1));
+        let state = read_state(&state_file(dir, "tls-0"));
+        assert!(state["pending"].is_null(), "no retry at once");
     }
 }
