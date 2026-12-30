@@ -17,8 +17,8 @@ use crate::agent::namespace::{self, Internal};
 use crate::backup::{self, BackupError};
 use crate::client::{self, ClientError};
 use crate::config::{
-    Channel, ConfigError, ConfigOverrides, EffectiveConfig, LogFormat, LogLevel, Mode, Profile,
-    ResolvedConfig, Source, process_environment, resolve_config, unknown_environment_keys,
+    AuditLog, Channel, ConfigError, ConfigOverrides, EffectiveConfig, LogFormat, LogLevel, Mode,
+    Profile, ResolvedConfig, Source, process_environment, resolve_config, unknown_environment_keys,
 };
 use crate::server::{self, ServerError};
 use crate::upgrade::{self, HEALTH_TIMEOUT, Outcome, Release, Request, UpgradeError};
@@ -190,6 +190,10 @@ struct GlobalOverrides {
     #[arg(long, global = true, value_enum)]
     log_format: Option<LogFormat>,
 
+    /// Which requests are in the audit log: off, changes, or all
+    #[arg(long, global = true, value_enum)]
+    audit_log: Option<AuditLog>,
+
     /// API server bind address
     #[arg(long, global = true, value_name = "ADDRESS")]
     api_bind: Option<IpAddr>,
@@ -248,6 +252,7 @@ impl From<GlobalOverrides> for ConfigOverrides {
             data_dir: value.data_dir,
             log_level: value.log_level,
             log_format: value.log_format,
+            audit_log: value.audit_log,
             api_bind_address: value.api_bind,
             api_port: value.api_port,
             snapshot_interval_minutes: value.snapshot_interval,

@@ -1797,6 +1797,83 @@ fn a_damaged_datastore_is_replaced_at_the_next_start() {
 }
 
 #[test]
+fn changes_are_in_the_audit_log() {
+    let setup = Setup::new();
+    let config = setup.dir.path().join(".config/konex");
+    fs::create_dir_all(&config).expect("create directory");
+    let content = r#"{"schemaVersion": 1, "auditLog": "changes"}"#;
+    fs::write(config.join("config.json"), content).expect("write");
+    let server = setup.start();
+    let labels = json!({"pod-security.kubernetes.io/audit": "restricted"});
+    let namespace = json!({"metadata": {"name": "a", "labels": labels}});
+    assert_eq!(server.create("/api/v1/namespaces", &namespace).status, 201);
+    let pods = "/api/v1/namespaces/a/pods";
+    let mut web = pod("");
+    web["metadata"] = json!({"generateName": "web-"});
+    let created = server.create(&format!("{pods}?fieldManager=test"), &web);
+    assert_eq!(created.status, 201);
+    let secrets = "/api/v1/namespaces/a/secrets";
+    let secret = json!({"metadata": {"name": "s"}, "stringData": {"key": "very-hidden"}});
+    assert_eq!(server.create(secrets, &secret).status, 201);
+    assert_eq!(server.create(secrets, &secret).status, 409);
+    assert_eq!(server.get(Some("admin"), pods).status, 200);
+    assert_eq!(server.get(Some("node"), secrets).status, 403);
+    assert_eq!(server.get(None, "/livez").status, 200);
+
+    let path = setup.data_dir().join("audit/audit.log");
+    let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let log = fs::read_to_string(&path).expect("read");
+    assert!(!log.contains("very-hidden"), "{log}");
+    let events = log
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event"));
+    let events: Vec<Value> = events.collect();
+    let summary: Vec<_> = events
+        .iter()
+        .map(|event| {
+            let get = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+            let object = &event["objectRef"];
+            (
+                get(&event["verb"]),
+                get(&object["resource"]),
+                event["responseStatus"]["code"].as_u64().expect("code"),
+            )
+        })
+        .collect();
+    let expected = [
+        ("create", "namespaces", 201),
+        ("create", "pods", 201),
+        ("create", "secrets", 201),
+        ("create", "secrets", 409),
+        ("list", "secrets", 403),
+    ];
+    let expected = expected.map(|(verb, plural, code)| (verb.to_owned(), plural.to_owned(), code));
+    assert_eq!(summary, expected);
+    let created = &events[1];
+    assert_eq!(created["user"]["username"], "konex-admin");
+    assert_eq!(created["requestURI"], format!("{pods}?fieldManager=test"));
+    assert_eq!(created["objectRef"]["namespace"], "a");
+    assert_eq!(created["sourceIPs"], json!(["127.0.0.1"]));
+    let name = created["objectRef"]["name"].as_str().expect("name");
+    assert!(name.starts_with("web-") && name.len() > 4, "{name}");
+    let notes = &created["annotations"];
+    assert_eq!(notes["authorization.k8s.io/decision"], "allow");
+    let policy = "pod-security.kubernetes.io/enforce-policy";
+    assert_eq!(notes[policy], "privileged:latest");
+    let violations = &notes["pod-security.kubernetes.io/audit-violations"];
+    let violations = violations.as_str().expect("violations");
+    assert!(violations.contains("restricted:latest"), "{violations}");
+    let conflict = &events[3]["responseStatus"];
+    assert_eq!(conflict["reason"], "AlreadyExists");
+    let refused = &events[4];
+    assert_eq!(
+        refused["annotations"]["authorization.k8s.io/decision"],
+        "forbid"
+    );
+}
+
+#[test]
 fn certificates_can_be_replaced() {
     let setup = Setup::new();
     let server = setup.start();

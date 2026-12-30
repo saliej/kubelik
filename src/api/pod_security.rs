@@ -259,6 +259,11 @@ impl Registry {
             (!problems.is_empty())
                 .then(|| format!("PodSecurity \"{rule}\": {}", problems.join(", ")))
         };
+        let notes = &self.requester.notes;
+        if is_pod {
+            let rule = policy.enforce.to_string();
+            notes.annotate(format!("{PREFIX}enforce-policy"), rule);
+        }
         // Others only get warnings, because their Pods are checked anyway.
         if is_pod && let Some(problem) = describe(policy.enforce) {
             let detail = format!("violates {problem}");
@@ -267,6 +272,8 @@ impl Registry {
         if let Some(problem) = describe(policy.audit) {
             let path = format!("{}/{}", request.namespace(), request.name);
             info!("{} {path} would violate {problem}", resource.plural);
+            let violations = format!("would violate {problem}");
+            notes.annotate(format!("{PREFIX}audit-violations"), violations);
         }
         if let Some(problem) = describe(policy.warn) {
             warnings.push(format!("would violate {problem}"));

@@ -105,6 +105,7 @@ fn config_show_returns_effective_defaults_as_json() {
         "dataDir": env.data_dir_string(),
         "logLevel": "info",
         "logFormat": "text",
+        "auditLog": "off",
         "api": {
             "bindAddress": "127.0.0.1",
             "port": 6443
@@ -155,6 +156,7 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
         "dataDir": data_dir.display().to_string(),
         "logLevel": "debug",
         "logFormat": "text",
+        "auditLog": "off",
         "api": {
             "bindAddress": "127.0.0.1",
             "port": 7443
@@ -177,6 +179,7 @@ fn config_show_applies_file_values_profile_defaults_and_sources() {
             "dataDir": "file",
             "logLevel": "profile",
             "logFormat": "builtin",
+            "auditLog": "builtin",
             "api.bindAddress": "builtin",
             "api.port": "file",
             "datastore.snapshotIntervalMinutes": "builtin",
@@ -243,6 +246,7 @@ fn config_show_honors_flag_env_file_precedence() {
         "dataDir": data_dir.display().to_string(),
         "logLevel": "warn",
         "logFormat": "text",
+        "auditLog": "off",
         "api": {
             "bindAddress": "127.0.0.9",
             "port": 7200
@@ -264,6 +268,7 @@ fn config_show_honors_flag_env_file_precedence() {
             "dataDir": "flag",
             "logLevel": "flag",
             "logFormat": "file",
+            "auditLog": "builtin",
             "api.bindAddress": "flag",
             "api.port": "flag",
             "datastore.snapshotIntervalMinutes": "file",
@@ -296,6 +301,7 @@ fn config_show_sources_without_config_reports_derived_and_builtin_origins() {
             "dataDir": "derived",
             "logLevel": "profile",
             "logFormat": "builtin",
+            "auditLog": "builtin",
             "api.bindAddress": "builtin",
             "api.port": "builtin",
             "datastore.snapshotIntervalMinutes": "builtin",

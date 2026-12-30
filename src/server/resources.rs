@@ -20,6 +20,7 @@ use crate::api::{
     Part, PatchType, Propagation, Registry, Requester, Resource, RowObject, SERVICE_ACCOUNTS,
     ScaleChange, Scope, Types, Written, event, table,
 };
+use crate::audit::Notes;
 use crate::auth::Identity;
 use crate::auth::access::{self as auth, Action};
 use crate::datastore::Revision;
@@ -162,13 +163,14 @@ pub(super) fn client(state: &AppState, request: &Request) -> Arc<Registry> {
     let requester = Requester {
         identity: identity.map_or_else(|| Arc::new(Identity::anonymous()), Arc::clone),
         authorizer: state.authorizer.clone(),
+        notes: request.extensions().get().cloned().unwrap_or_default(),
     };
     Arc::new(state.registry.for_client("", requester))
 }
 
 async fn handle_objects(
     State(mut state): State<AppState>,
-    Extension(identity): Extension<Arc<Identity>>,
+    (Extension(identity), Extension(notes)): (Extension<Arc<Identity>>, Extension<Notes>),
     uri: Uri,
     Query(parameters): Query<Parameters>,
     method: Method,
@@ -203,6 +205,7 @@ async fn handle_objects(
     let requester = Requester {
         identity: identity.clone(),
         authorizer: state.authorizer.clone(),
+        notes,
     };
     state.registry = Arc::new(state.registry.for_client(&manager, requester));
     let part = match subresource.as_deref() {

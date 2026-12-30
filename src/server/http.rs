@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
+use super::audit::{Audit, Entry, Failure};
 use super::{Certificates, discovery, metrics, openapi, resources, status};
 use crate::agent::Access;
 use crate::api::{ApiError, REVIEWS, Registry, Resource, Types};
@@ -54,6 +55,7 @@ pub(super) struct AppState {
     pub(super) data_dir: PathBuf,
     pub(super) updates: Arc<Updates>,
     pub(super) has_update_source: bool,
+    pub(super) audit: Option<Arc<Audit>>,
 }
 
 pub(super) fn router(state: AppState) -> Router {
@@ -101,9 +103,14 @@ async fn authorize(
     let types = state.registry.types();
     let (kind, start) = (kind_of(&types, &method, request.uri()), Instant::now());
     let telemetry = state.telemetry.clone();
+    let is_public = PUBLIC_PATHS.contains(&&*path);
+    let audit = state.audit.as_ref().filter(|_| !is_public);
+    let entry = audit.map(|audit| audit.begin(&types, &request));
+    let notes = entry.as_ref().map(Entry::notes).unwrap_or_default();
+    request.extensions_mut().insert(notes);
+    // These last as long as the client wants.
+    let is_long = kind.verb == "WATCH" || LONG.contains(&kind.subresource);
     let count = |response: &Response| {
-        // These last as long as the client wants.
-        let is_long = kind.verb == "WATCH" || LONG.contains(&kind.subresource);
         let duration = (!is_long).then(|| start.elapsed());
         let status = response.status();
         // Anybody can send these, so that they must not need memory.
@@ -126,6 +133,9 @@ async fn authorize(
                 debug!(%method, path, "invalid token");
                 let response = unauthorized();
                 count(&response);
+                if let Some(entry) = entry {
+                    entry.finish(None, None, &response, false);
+                }
                 return response;
             }
             Err(error) => return error.into_response(),
@@ -139,6 +149,7 @@ async fn authorize(
         request.uri().clone(),
         request.headers(),
     );
+    let sender = identity.clone();
     let response = match allowed.await {
         Ok(user) => {
             identity = user.clone();
@@ -148,6 +159,10 @@ async fn authorize(
         Err(error) => error.into_response(),
     };
     count(&response);
+    if let Some(entry) = entry {
+        let impersonated = (!Arc::ptr_eq(&sender, &identity)).then_some(&*identity);
+        entry.finish(Some(&sender), impersonated, &response, is_long);
+    }
     debug!(
         user = identity.user,
         %method,
@@ -352,6 +367,8 @@ impl IntoResponse for ApiError {
         let details = self.details.as_ref();
         let seconds = details.and_then(|details| details["retryAfterSeconds"].as_u64());
         let retry = seconds.map(|seconds| [(RETRY_AFTER, seconds.to_string())]);
-        (code, retry, Json(self.to_status())).into_response()
+        // For the audit log.
+        let failure = Extension(Failure::from(&self));
+        (code, retry, failure, Json(self.to_status())).into_response()
     }
 }

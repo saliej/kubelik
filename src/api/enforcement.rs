@@ -23,6 +23,8 @@ use crate::datastore::MAX_SIZE;
 
 /// How much the expressions of a policy may cost for one request and one parameter.
 const BUDGET: u64 = 10_000_000;
+/// Failures of validations in one event of the audit log.
+const MAX_AUDITED: usize = 50;
 const MAX_MESSAGE: usize = 5 * 1024;
 const EXHAUSTED: &str =
     "validation failed due to running out of cost budget, no further validation rules will be run";
@@ -346,6 +348,29 @@ impl Registry {
         Ok(cel::Value::typed(&namespace, &conditions::namespace_type()))
     }
 
+    /// Add the annotations of a policy to the audit log. Returns errors, which matter even without
+    /// a log.
+    fn annotate(&self, policy: &Policy, evaluation: &Evaluation) -> Vec<String> {
+        let notes = &self.requester.notes;
+        if policy.can_fail && !notes.is_used() {
+            return Vec::new();
+        }
+        let mut errors = Vec::new();
+        for (key, program) in &policy.annotations {
+            match evaluation.evaluate(program) {
+                Ok(cel::Value::Text(text, _)) if !text.trim().is_empty() => {
+                    notes.append(format!("{}/{key}", policy.name), text.trim());
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(describe_failure(key, &error)),
+            }
+        }
+        if policy.can_fail {
+            errors.clear();
+        }
+        errors
+    }
+
     /// Ask validating policies whether they allow a request.
     pub(super) fn enforce(
         &self,
@@ -359,7 +384,7 @@ impl Registry {
             return Ok(());
         }
         let namespace = self.namespace_of(request)?;
-        let mut first = None;
+        let (mut first, mut audited) = (None, Vec::new());
         for invocation in invocations {
             let invocation = match invocation {
                 Ok(invocation) => invocation,
@@ -376,23 +401,30 @@ impl Registry {
                 Ok(None) => continue,
                 Ok(Some(evaluation)) => (
                     find_failures(&invocation.policy, &evaluation),
-                    find_broken_annotations(&invocation.policy, &evaluation),
+                    self.annotate(&invocation.policy, &evaluation),
                 ),
                 Err(error) if invocation.policy.can_fail => {
                     info!("policy {:?} failed: {error}", invocation.policy.name);
                     continue;
                 }
-                Err(error) => (vec![(error, "Invalid")], Vec::new()),
+                Err(error) => (vec![(0, error, "Invalid")], Vec::new()),
             };
             let (policy, binding) = (&invocation.policy.name, name(invocation.binding()));
             let actions = items(&invocation.binding()["spec"]["validationActions"]);
-            for (message, reason) in failures {
+            for (index, message, reason) in failures {
                 let warning = format!(
                     "Validation failed for ValidatingAdmissionPolicy '{policy}' with binding \
                      '{binding}': {message}"
                 );
                 if actions.iter().any(|action| action == "Audit") {
                     info!("{warning}");
+                    audited.push(json!({
+                        "message": message,
+                        "policy": policy,
+                        "binding": binding,
+                        "expressionIndex": index,
+                        "validationActions": actions,
+                    }));
                 }
                 if actions.iter().any(|action| action == "Warn") {
                     warnings.push(warning);
@@ -404,6 +436,13 @@ impl Registry {
             for error in broken {
                 first.get_or_insert_with(|| invocation.refuse(error, "Invalid"));
             }
+        }
+        if !audited.is_empty() {
+            // Too many would not fit.
+            audited.truncate(MAX_AUDITED);
+            let failures = Value::from(audited).to_string();
+            let key = "validation.policy.admission.k8s.io/validation_failure";
+            self.requester.notes.annotate(key, failures);
         }
         let Some(refusal) = first else {
             return Ok(());
@@ -672,19 +711,20 @@ impl Registry {
     }
 }
 
-/// Evaluate the validations of a policy. Returns a message and a reason for each that fails.
-fn find_failures(policy: &Policy, evaluation: &Evaluation) -> Vec<(String, &'static str)> {
+/// Evaluate the validations of a policy. Returns the number, a message, and a reason for each that
+/// fails.
+fn find_failures(policy: &Policy, evaluation: &Evaluation) -> Vec<(usize, String, &'static str)> {
     let mut failures = Vec::new();
-    for validation in &policy.validations {
+    for (index, validation) in policy.validations.iter().enumerate() {
         match evaluation.evaluate(&validation.program) {
             Ok(cel::Value::Bool(true)) => {}
             Err(_) if policy.can_fail => {}
             Err(Failure::Limit) if evaluation.is_exhausted() => {
-                return vec![(EXHAUSTED.to_owned(), "Invalid")];
+                return vec![(index, EXHAUSTED.to_owned(), "Invalid")];
             }
             Err(error) => {
                 let message = describe_failure(&validation.expression, &error);
-                failures.push((message, "Invalid"));
+                failures.push((index, message, "Invalid"));
             }
             Ok(_) => {
                 let program = validation.message_program.as_ref();
@@ -699,23 +739,11 @@ fn find_failures(policy: &Policy, evaluation: &Evaluation) -> Vec<(String, &'sta
                     .find(|message| !message.is_empty());
                 let message = message
                     .unwrap_or_else(|| format!("failed expression: {}", validation.expression));
-                failures.push((message, validation.reason));
+                failures.push((index, message, validation.reason));
             }
         }
     }
     failures
-}
-
-/// The annotations are for the audit log, but it matters whether they have a value.
-fn find_broken_annotations(policy: &Policy, evaluation: &Evaluation) -> Vec<String> {
-    if policy.can_fail {
-        return Vec::new();
-    }
-    let errors = policy.annotations.iter().filter_map(|(key, program)| {
-        let error = evaluation.evaluate(program).err()?;
-        Some(describe_failure(key, &error))
-    });
-    errors.collect()
 }
 
 fn evaluate_mutation(mutation: &Mutation, evaluation: &Evaluation) -> Result<Value, String> {
@@ -762,6 +790,7 @@ mod tests {
     use super::super::Requester;
     use super::super::{CLUSTER_ROLE_BINDINGS, CLUSTER_ROLES};
     use super::*;
+    use crate::audit::Notes;
     use crate::auth::Identity;
     use crate::datastore::Store;
 
@@ -780,6 +809,7 @@ mod tests {
         let requester = Requester {
             identity: Arc::new(Identity::new("jane".to_owned(), Vec::new())),
             authorizer: Arc::default(),
+            notes: Notes::default(),
         };
         let jane = registry.for_client("test", requester);
         let policy = json!({
@@ -844,5 +874,61 @@ mod tests {
         });
         create(&registry, &CLUSTER_ROLE_BINDINGS, grant).expect("role binding");
         create(&jane, &VALIDATING_POLICY_BINDINGS, binding("a")).expect("binding");
+    }
+
+    #[test]
+    fn policies_write_to_the_audit_log() {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let store = Store::open(&dir.path().join("konex.db")).expect("open datastore");
+        let registry = Registry::new(store).expect("create registry");
+        let notes = Notes::new();
+        let requester = Requester {
+            notes: notes.clone(),
+            ..Requester::internal("test")
+        };
+        let registry = registry.for_client("test", requester);
+        let create = |resource, spec: &Value| {
+            let scope = Scope {
+                resource,
+                namespace: None,
+            };
+            let document = json!({"metadata": {"name": "a"}, "spec": spec});
+            registry.create(&scope, document, FieldValidation::Strict)
+        };
+        let policy = json!({
+            "matchConstraints": {"resourceRules": [{
+                "operations": ["CREATE"],
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["namespaces"],
+            }]},
+            "validations": [
+                {"expression": "true"},
+                {"expression": "false", "message": "no more namespaces"},
+            ],
+            "auditAnnotations": [
+                {"key": "name", "valueExpression": "'is ' + object.metadata.name"},
+                {"key": "nothing", "valueExpression": "null"},
+            ],
+        });
+        create(&VALIDATING_POLICIES, &policy).expect("policy");
+        let binding = json!({"policyName": "a", "validationActions": ["Audit"]});
+        create(&VALIDATING_POLICY_BINDINGS, &binding).expect("binding");
+        notes.take();
+        create(&NAMESPACES, &json!({})).expect("namespace");
+        let (name, annotations) = notes.take();
+        assert_eq!(name, "a");
+        assert_eq!(annotations["a/name"], "is a");
+        assert!(!annotations.contains_key("a/nothing"));
+        let failure = &annotations["validation.policy.admission.k8s.io/validation_failure"];
+        let failure: Value = serde_json::from_str(failure).expect("JSON");
+        let expected = json!([{
+            "message": "no more namespaces",
+            "policy": "a",
+            "binding": "a",
+            "expressionIndex": 1,
+            "validationActions": ["Audit"],
+        }]);
+        assert_eq!(failure, expected);
     }
 }

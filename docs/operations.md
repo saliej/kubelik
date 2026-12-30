@@ -41,6 +41,17 @@ snapshot are lost:
 The log and `knx status` say which snapshot was used. The damaged files stay as
 `konex.db.replaced-NUMBER`, for the last three times.
 
+## Audit log
+
+With the setting `auditLog`, the server writes who sent which request to `audit/audit.log` in the data
+directory: `changes` for requests that change something or are not allowed, or `all`. Each line is an event in
+the format of Kubernetes. Contents of objects are never part of it. A full file becomes `audit.log.1`, and the
+last four of them stay.
+
+```sh
+jq -r 'select(.objectRef.resource == "secrets") | [.stageTimestamp, .user.username, .verb, .objectRef.name] | @tsv' audit.log
+```
+
 ## Keys of Secrets
 
 Secrets are encrypted in the database and in snapshots. The keys are in `pki/secrets.key` in the data directory.

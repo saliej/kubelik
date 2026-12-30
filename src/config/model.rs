@@ -91,6 +91,25 @@ impl FromStr for LogLevel {
     }
 }
 
+/// Which requests are in the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditLog {
+    Off,
+    /// Those that change something, and those that are not allowed
+    Changes,
+    /// Every request
+    All,
+}
+
+impl FromStr for AuditLog {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        parse_value_enum(value)
+    }
+}
+
 /// The form of log messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -129,6 +148,7 @@ pub struct EffectiveConfig {
     pub data_dir: PathBuf,
     pub log_level: LogLevel,
     pub log_format: LogFormat,
+    pub audit_log: AuditLog,
     pub api: ApiConfig,
     pub datastore: DatastoreConfig,
     pub addons: AddonsConfig,
@@ -239,6 +259,7 @@ pub struct ConfigOverrides {
     pub data_dir: Option<PathBuf>,
     pub log_level: Option<LogLevel>,
     pub log_format: Option<LogFormat>,
+    pub audit_log: Option<AuditLog>,
     pub api_bind_address: Option<IpAddr>,
     pub api_port: Option<u16>,
     pub snapshot_interval_minutes: Option<u32>,
@@ -269,6 +290,8 @@ pub(crate) struct ConfigFile {
     pub(crate) log_level: Option<LogLevel>,
     #[serde(deserialize_with = "some_name")]
     pub(crate) log_format: Option<LogFormat>,
+    #[serde(deserialize_with = "some_name")]
+    pub(crate) audit_log: Option<AuditLog>,
     #[serde(deserialize_with = "some_object")]
     pub(crate) api: Option<ApiPatch>,
     #[serde(deserialize_with = "some_object")]

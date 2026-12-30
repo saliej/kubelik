@@ -19,6 +19,7 @@ use super::{
     MUTATING_WEBHOOKS, NAMESPACES, Registry, Resource, Scope, VALIDATING_POLICIES,
     VALIDATING_POLICY_BINDINGS, VALIDATING_WEBHOOKS, patch, registration, set_identity,
 };
+use crate::audit::Notes;
 use crate::auth::Identity;
 use crate::auth::access::{self, Action, Authorizer};
 use crate::cel;
@@ -40,6 +41,8 @@ pub trait Caller: Send + Sync {
 pub(crate) struct Requester {
     pub identity: Arc<Identity>,
     pub authorizer: Arc<Authorizer>,
+    /// For the audit log.
+    pub notes: Notes,
 }
 
 impl Requester {
@@ -52,6 +55,7 @@ impl Requester {
         Self {
             identity: Arc::new(Identity::new(format!("system:{manager}"), groups)),
             authorizer: Arc::default(),
+            notes: Notes::default(),
         }
     }
 }

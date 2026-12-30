@@ -1,5 +1,6 @@
 //! The `knx server` process.
 
+mod audit;
 mod discovery;
 mod http;
 mod json;
@@ -46,6 +47,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use self::audit::{Audit, Peer};
 use crate::api::document::{format_time, name as name_of, text};
 use crate::api::{ApiError, NODES, Registry, is_dns_subdomain};
 use crate::auth::tokens::KeyError;
@@ -161,6 +163,8 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
     }
     let (path, key) = pki::token_key(&data_dir.join("pki"))?;
     let tokens = Issuer::from_pem(&key).map_err(|source| ServerError::TokenKey { path, source })?;
+    let audit = data_dir.join(crate::audit::DIRECTORY);
+    let audit = Audit::open(config.audit_log, data_dir).map_err(io_error(&audit))?;
     let authority = Authority {
         ca_certificate: pki.ca_certificate.as_str().into(),
         tokens: Arc::new(tokens),
@@ -252,6 +256,7 @@ pub fn run(resolved: &ResolvedConfig) -> Result<(), ServerError> {
             data_dir: data_dir.clone(),
             has_update_source: config.updates.source.is_some(),
             updates,
+            audit,
         };
         let failure = watch_for_failures(damage, trial, state.clone());
         let router = http::router(state);
@@ -319,6 +324,7 @@ pub fn reset(config: &EffectiveConfig, delete_volumes: bool) -> Result<Vec<PathB
         let name = name.to_string_lossy();
         let path = entry.path();
         if [
+            crate::audit::DIRECTORY,
             "pki",
             "pki.restore",
             "restore.partial",
@@ -378,6 +384,7 @@ pub fn residue(config: &EffectiveConfig) -> Result<Vec<String>, ServerError> {
             || name.starts_with("upgrade")
             || [
                 "admin.kubeconfig",
+                crate::audit::DIRECTORY,
                 "pki",
                 "pki.restore",
                 "restore.partial",
@@ -703,6 +710,7 @@ async fn serve_connection(
         Err(_) => return debug!(%peer, "TLS handshake timed out"),
     };
     let identity = Arc::new(tls::identity(stream.get_ref().1));
+    let router = router.layer(Extension(Peer(peer)));
     let service = TowerToHyperService::new(router.layer(Extension(identity)));
 
     let mut builder = auto::Builder::new(TokioExecutor::new());

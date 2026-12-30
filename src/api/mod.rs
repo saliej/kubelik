@@ -806,6 +806,7 @@ impl Registry {
             };
             match self.store.create(&scope.key(&name), stored) {
                 Ok(object) => {
+                    self.requester.notes.set_name(&name);
                     if resource.is(&CUSTOM_RESOURCE_DEFINITIONS) {
                         self.settle_definitions()?;
                     } else if is_configuration(resource) {

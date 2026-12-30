@@ -6,6 +6,7 @@
 mod addons;
 pub mod agent;
 pub mod api;
+mod audit;
 pub mod auth;
 mod backup;
 mod cel;
