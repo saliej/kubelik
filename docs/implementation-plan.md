@@ -49,7 +49,12 @@ The CLI is **`knx`**. Configuration is **JSON** (schema version 1), not YAML.
 - [Upgrades](operations.md#upgrades) with a trial and a rollback (ADR 0040).
 - `knx reset`, and scripts that install and uninstall Konex ([installation](installation.md)).
 
-**Not yet implemented:** custom resources, webhooks, encryption of secrets, and Pod Security.
+- Custom resources (ADR 0041) with rules in CEL (ADR 0042), webhooks for admission and conversion (ADR 0043),
+  admission policies (ADR 0044), and API groups of other servers (ADR 0049).
+- Encryption of Secrets (ADR 0045), Pod Security (ADR 0046), seccomp and AppArmor (ADR 0047), and an
+  [audit log](operations.md#audit-log) (ADR 0048).
+
+**Not yet implemented:** see the known gaps in the [conformance results](conformance.md).
 
 > **Scope note.** The first draft of this plan assumed Go and reuse of upstream Kubernetes libraries. The Rust-native decision (ADR 0001) makes the control-plane work substantially larger. v1 is therefore a deliberately scoped, conformance-tested single-node Kubernetes subset; compatibility gaps are documented rather than hidden.
 
@@ -308,13 +313,15 @@ uninstall verify reports zero residue. The VM test checks all of this.
 **Exit criteria:** N-1 → N and N → N-1 upgrade/rollback pass on VMs; interrupted upgrades recover;
 failed health checks trigger automatic rollback.
 
-### Phase 8 — Extensibility and compatibility
+### Phase 8 — Extensibility and compatibility (done)
 
 - CRDs; admission and conversion webhooks; secrets encryption at rest by default; Pod Security
   admission; seccomp/AppArmor pass-through; optional audit logging.
 - Smoke-test a real operator (for example cert-manager) and a set of Helm charts.
 - Rootless hardening across supported distributions; multi-node spike (agent join, token, API load
   balancing) — include only if it stays lightweight.
+- All of this is done (ADRs 0041 to 0049), except several nodes: version 0.1 has one node (ADR 0050). The VM test
+  covers Debian, Ubuntu, and Fedora.
 
 **Exit criteria:** An operator with CRDs runs; chart suite passes; conformance results with known
 gaps are published.
@@ -427,11 +434,9 @@ host-dependent discovery) are disallowed.
 ## 10. Open questions
 
 - v1 API feature subset beyond the Phase 1 subset in ADR 0004.
-- Multi-node support: v0.1 or a later minor?
 - Bundle a `kubectl` binary or rely on the user's upstream `kubectl`?
 - License (Apache-2.0 proposed; decide before first public release).
 - Support for armv7 and other architectures.
-- Default for audit logging (off by default proposed).
 - When to split the single Rust package into a Cargo workspace.
 
 ## 11. v1.0 definition of done

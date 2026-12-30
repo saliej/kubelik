@@ -5,17 +5,17 @@ failures are listed below.
 
 | Area | Date | Passed |
 | --- | --- | --- |
-| Workloads (`sig-apps`) | 2026-12-29 | 48 of 48 |
-| Nodes and Pods (`sig-node`) | 2026-12-29 | 92 of 101 |
-| Authentication (`sig-auth`) | 2026-12-29 | 9 of 27 |
-| Volumes and storage (`sig-storage`) | 2026-12-29 | 90 of 90 |
-| API (`sig-api-machinery`) | 2026-12-30 | 35 of 90 |
+| Workloads (`sig-apps`) | 2026-12-30 | 48 of 48 |
+| Nodes and Pods (`sig-node`) | 2026-12-30 | 92 of 101 |
+| Authentication (`sig-auth`) | 2026-12-30 | 9 of 27 |
+| Volumes and storage (`sig-storage`) | 2026-12-30 | 90 of 90 |
+| API (`sig-api-machinery`) | 2026-12-30 | 86 of 90 |
 | Command line (`sig-cli`) | 2026-12-30 | 17 of 17 |
-| Scheduling (`sig-scheduling`) | 2026-12-29 | 2 of 2 |
+| Scheduling (`sig-scheduling`) | 2026-12-30 | 2 of 2 |
 | Events (`sig-instrumentation`) | 2026-12-30 | 4 of 4 |
 | Architecture (`sig-architecture`) | 2026-12-30 | 0 of 1 |
-| Network (`sig-network`) | 2026-12-29 | 46 of 47 |
-| NetworkPolicy (`sig-network`, not part of conformance) | 2026-12-29 | 51 of 51 |
+| Network (`sig-network`) | 2026-12-30 | 46 of 47 |
+| NetworkPolicy (`sig-network`, not part of conformance) | 2026-12-30 | 51 of 51 |
 
 Tests that must run alone (`Serial`, `Disruptive`) are not included.
 
@@ -26,13 +26,12 @@ pods with same hostPort but different hostIP and protocol". It connects from the
 which does not exist in the namespace of a regular user. The VM test checks the same ports from the
 host in both modes.
 
-All other failures come from features that do not exist yet:
+All other failures come from features that do not exist:
 
-- Extending the API: CustomResourceDefinitions, webhooks, admission policies, aggregated API servers,
-  migration of stored versions, and priorities of requests (`flowcontrol.apiserver.k8s.io`). These are all
-  failures of `sig-api-machinery`, and most of them are planned for Phase 8.
-- API objects: certificate requests and trust bundles (`certificates.k8s.io`), and devices
-  (`resource.k8s.io`).
+- API groups: certificate requests, trust bundles, and certificates for Pods (`certificates.k8s.io`), which are all
+  failures of `sig-auth`; devices (`resource.k8s.io`); and the migration of stored versions
+  (`storagemigration.k8s.io`).
+- The old version `autoscaling/v1`. Three tests of discovery ask for it. Use `autoscaling/v2`, as `kubectl` does.
 - Pods: changing resources in place, images as volumes, and user namespaces. Pods with
   `hostUsers: false` do not start, because they would have more rights than expected.
 - Storage: CSI drivers, block volumes, and snapshots. The tests for them are not part of conformance.
