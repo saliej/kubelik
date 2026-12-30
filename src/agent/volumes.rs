@@ -359,7 +359,15 @@ fn collect(context: &Context, volume: &Value) -> Result<(Files, Option<String>),
                                 files.insert(path, File { contents, mode });
                             }
                         }
-                        Err(error) => missing = Some(error),
+                        Err(error) => {
+                            // Running containers keep the last certificate.
+                            for path in certificates::paths(source) {
+                                if let Ok(contents) = fs::read(directory.join(CURRENT).join(path)) {
+                                    files.insert(path.to_owned(), File { contents, mode });
+                                }
+                            }
+                            missing = Some(error);
+                        }
                     }
                     continue;
                 }

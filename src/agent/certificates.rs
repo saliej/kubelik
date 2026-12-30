@@ -91,6 +91,13 @@ pub(super) fn request(registry: &Registry, pod: &Value, directory: &Path, now: O
             debug!("cannot get the certificate {name}: {}", error.message);
             // Not answered yet, for example because the API is busy: the next sync tries again.
             if error.code < 500 && error.code != 429 {
+                let pending = &state["pending"];
+                remove(
+                    registry,
+                    pod,
+                    text(pending, &["request"]),
+                    text(pending, &["uid"]),
+                );
                 state["pending"] = Value::Null;
                 state["decision"] =
                     format!("cannot ask for a certificate: {}", error.message).into();
@@ -122,8 +129,7 @@ fn advance(
     .flatten()
     .max();
     if state["pending"].is_null() && next.is_none_or(|next| next <= now) {
-        let key =
-            generate(text(source, &["keyType"])).map_err(|error| ApiError::internal(&error))?;
+        let key = generate(text(source, &["keyType"])).map_err(local)?;
         state["pending"] = json!({"key": key.serialize_pem(), "request": request_name(pod)});
         // First the key and the name, so that a restart finds the request.
         write_state(path, state).map_err(|error| ApiError::internal(&error))?;
@@ -134,6 +140,19 @@ fn advance(
         state["pending"]["createdAt"] = format_time(now).into();
     }
     Ok(())
+}
+
+/// A problem of the agent itself, which repeating does not solve.
+fn local(error: rcgen::Error) -> ApiError {
+    ApiError::bad_request(format!("cannot make the key: {error}"))
+}
+
+/// The paths of the files of a source.
+pub(super) fn paths(source: &Value) -> impl Iterator<Item = &str> {
+    ["credentialBundlePath", "keyPath", "certificateChainPath"]
+        .into_iter()
+        .map(|field| text(source, &[field]))
+        .filter(|path| !path.is_empty())
 }
 
 /// A name for a new request, which the agent chooses itself.
@@ -233,7 +252,11 @@ fn follow(
         let refresh = parse_timestamp(text(status, &["beginRefreshAt"]));
         let refresh = refresh.map_or(now + MIN_REFRESH, |refresh| refresh.max(now + MIN_REFRESH));
         let expiry = parse_timestamp(text(status, &["notAfter"]));
-        let refresh = expiry.map_or(refresh, |expiry| refresh.min(expiry - MIN_REFRESH).max(now));
+        // A little later at least, so that short certificates do not lead to a request per sync.
+        let soonest = now + Duration::minutes(1);
+        let refresh = expiry.map_or(refresh, |expiry| {
+            refresh.min(expiry - MIN_REFRESH).max(soonest)
+        });
         state["current"] = json!({
             "key": key,
             "certificateChain": chain,
@@ -301,13 +324,10 @@ fn create(
     source: &Value,
     pending: &Value,
 ) -> Result<String, ApiError> {
-    let key = rcgen::KeyPair::from_pem(text(pending, &["key"]))
-        .map_err(|error| ApiError::internal(&error))?;
+    let key = rcgen::KeyPair::from_pem(text(pending, &["key"])).map_err(local)?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
-    let stub = params
-        .serialize_request(&key)
-        .map_err(|error| ApiError::internal(&error))?;
+    let stub = params.serialize_request(&key).map_err(local)?;
     let namespace = text(pod, &["metadata", "namespace"]).to_owned();
     let account_name = text(pod, &["spec", "serviceAccountName"]);
     let account = registry.get(
