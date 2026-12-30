@@ -63,6 +63,11 @@ enum Command {
     ///
     /// The server must not run. The present state stays in the data directory with another name.
     Restore { path: PathBuf },
+    /// Manage the certificates of the cluster
+    Cert {
+        #[command(subcommand)]
+        command: CertCommand,
+    },
     /// Delete all containers, images, and data of Konex on this machine
     Reset {
         /// Confirm the deletion, which cannot be undone
@@ -91,6 +96,21 @@ enum ConfigCommand {
     },
     /// Validate the effective configuration
     Validate,
+}
+
+#[derive(Debug, Subcommand)]
+enum CertCommand {
+    /// Issue new certificates now, which otherwise happens a month before they expire
+    ///
+    /// A running server does this within seconds, and writes a new kubeconfig.
+    Rotate {
+        /// Also replace the certificate authority and the key for tokens
+        ///
+        /// All earlier kubeconfigs and tokens stop working, for example because somebody could
+        /// have copied them. The server must not run.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Args, Default)]
@@ -268,6 +288,21 @@ fn execute(cli: Cli) -> Result<ExitCode, CliError> {
             for path in restored.previous {
                 let _ = writeln!(text, "the previous state is in {}", path.display());
             }
+            write_stdout(text.as_bytes())?;
+        }
+        Command::Cert {
+            command: CertCommand::Rotate { all },
+        } => {
+            let config = resolve(cli.overrides)?.effective;
+            let text = match server::rotate_certificates(&config, all)? {
+                Some(previous) => format!(
+                    "the next start of the server creates a new certificate authority; \
+                     the previous files are in {}\n",
+                    previous.display()
+                ),
+                None => "the server issues new certificates within seconds, or when it starts\n"
+                    .to_owned(),
+            };
             write_stdout(text.as_bytes())?;
         }
         Command::Reset {

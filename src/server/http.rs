@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tracing::debug;
 
-use super::{metrics, openapi, resources, status};
+use super::{Certificates, metrics, openapi, resources, status};
 use crate::agent::Access;
 use crate::api::{ApiError, RESOURCES, REVIEWS, Registry, Resource, Review, USAGE_GROUP};
 use crate::auth::access::{Action, Authorizer, Target, impersonate};
@@ -46,6 +46,7 @@ pub(super) struct AppState {
     /// `None` if add-ons cannot run here.
     pub(super) addons: Option<AddonsConfig>,
     pub(super) snapshots: Snapshots,
+    pub(super) certificates: watch::Receiver<Certificates>,
     /// The time of the snapshot that replaced a damaged datastore at the start.
     pub(super) recovered: Option<OffsetDateTime>,
 }

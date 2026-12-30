@@ -1,7 +1,7 @@
 //! Certificate authority and certificates of the cluster.
 //!
 //! [`ensure`] creates what is missing and reissues certificates that are about to expire or no
-//! longer match the configuration. It never replaces an existing certificate authority, because
+//! longer match the configuration. The server calls it regularly. It never replaces an existing certificate authority, because
 //! that would invalidate every kubeconfig and certificate issued so far.
 
 use std::collections::BTreeSet;
@@ -84,6 +84,10 @@ pub struct Pki {
     pub admin: Credentials,
     /// Client certificate of the agent on this node.
     pub node: Credentials,
+    /// When the certificate authority expires, which only the user can replace.
+    pub authority_expires: OffsetDateTime,
+    /// When the first of the other certificates expires.
+    pub expires: OffsetDateTime,
     /// Names of the certificates that this call created or reissued.
     pub issued: Vec<&'static str>,
 }
@@ -157,7 +161,15 @@ pub fn ensure(
         usage: ExtendedKeyUsagePurpose::ClientAuth,
     })?;
 
+    let ends = [&server, &admin, &node].map(|credentials| {
+        let certificate = &credentials.certificate;
+        with_certificate(certificate, |parsed| {
+            parsed.validity().not_after.to_datetime()
+        })
+    });
     Ok(Pki {
+        authority_expires: ca.not_after,
+        expires: ends.into_iter().flatten().min().unwrap_or(ca.not_after),
         ca_certificate: ca.certificate,
         server,
         admin,
@@ -205,6 +217,22 @@ pub(crate) fn check(directory: &Path, now: OffsetDateTime) -> Result<(), PkiErro
         ));
     }
     Ca::ensure(directory, now, &mut Vec::new()).map(drop)
+}
+
+/// Delete the certificates that [`ensure`] can issue again.
+pub(crate) fn remove_issued(directory: &Path) -> Result<(), PkiError> {
+    for name in ["apiserver", "admin", "node"] {
+        let (certificate, key) = paths(directory, name);
+        for path in [certificate, key] {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(io_error(&path)(error));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Ca {

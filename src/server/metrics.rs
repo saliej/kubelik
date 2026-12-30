@@ -118,6 +118,23 @@ fn render(state: &AppState) -> Result<String, ApiError> {
     let help = "The number of changes since the cluster was created.";
     let revision = store.revision() as f64;
     output.single("konex_datastore_revision", "counter", help, revision);
+    let metric = "konex_certificate_expiration_timestamp_seconds";
+    output.describe(
+        metric,
+        "gauge",
+        "When the certificates of the server expire.",
+    );
+    let (expires, authority_expires) = {
+        let certificates = state.certificates.borrow();
+        (certificates.expires, certificates.authority_expires)
+    };
+    for (name, time) in [("ca", authority_expires), ("issued", expires)] {
+        output.value(
+            metric,
+            &[("certificate", name)],
+            time.unix_timestamp() as f64,
+        );
+    }
     if let Some(last) = state.snapshots.list()?.first() {
         let help = "When the latest snapshot of the database was made.";
         let time = last.time.unix_timestamp() as f64;

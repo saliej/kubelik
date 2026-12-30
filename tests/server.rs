@@ -1439,9 +1439,10 @@ fn the_server_describes_its_state() {
     let status: Value = serde_json::from_slice(&output.stdout).expect("JSON");
     assert_eq!(status["state"], "ok", "{status}");
     assert_eq!(status["components"][1]["name"], "snapshots");
-    assert_eq!(status["components"][2]["name"], "controllers");
+    assert_eq!(status["components"][2]["name"], "certificates");
+    assert_eq!(status["components"][3]["name"], "controllers");
     // This build has no container runtime.
-    assert_eq!(status["components"][3]["state"], "disabled");
+    assert_eq!(status["components"][4]["state"], "disabled");
     assert_eq!(status["addons"][0]["state"], "disabled");
     let text = String::from_utf8(ask(&[]).stdout).expect("text");
     assert!(text.contains("\ndatastore     ok "), "{text}");
@@ -1680,4 +1681,50 @@ fn a_damaged_datastore_is_replaced_at_the_next_start() {
         status.contains("continued with the snapshot of 2026-01-01T00:00:00Z"),
         "{status}"
     );
+}
+
+#[test]
+fn certificates_can_be_replaced() {
+    let setup = Setup::new();
+    let server = setup.start();
+    let copy = setup.dir.path().join("copy");
+    fs::create_dir(&copy).expect("create directory");
+    for name in ["admin.crt", "admin.key"] {
+        fs::copy(server.pki.join(name), copy.join(name)).expect("copy");
+    }
+    let kubeconfig = setup.data_dir().join("admin.kubeconfig");
+    let read = || fs::read_to_string(&kubeconfig).expect("read kubeconfig");
+    let before = read();
+    let (code, _, error) = knx(&setup, &["cert", "rotate", "--all"]);
+    assert_eq!(code, Some(1));
+    assert!(error.contains("in use by another process"), "{error}");
+
+    // The server continues with new ones, and still accepts the others.
+    assert_eq!(knx(&setup, &["cert", "rotate"]).0, Some(0));
+    let start = Instant::now();
+    while read() == before && start.elapsed() < LIMIT {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(read(), before);
+    assert_eq!(server.get(Some("admin"), PODS).status, 200);
+    let new = [&server.pki, &copy].map(|directory| certificate(&directory.join("admin.crt")));
+    assert_ne!(new[0], new[1]);
+    let connection = server.connect(Some((&copy, "admin")));
+    drop(connection);
+
+    server.signal("TERM");
+    assert_eq!(server.wait().0, Some(0));
+    let authority = fs::read(setup.data_dir().join("pki/ca.crt")).expect("read");
+    let (code, output, error) = knx(&setup, &["cert", "rotate", "--all"]);
+    assert_eq!(code, Some(0), "{error}");
+    assert!(output.contains("pki.replaced-1"), "{output}");
+    let server = setup.start();
+    let new_authority = fs::read(setup.data_dir().join("pki/ca.crt")).expect("read");
+    assert_ne!(new_authority, authority);
+    assert_eq!(server.get(Some("admin"), PODS).status, 200);
+    let mut connection = server.connect(Some((&copy, "admin")));
+    let result = connection
+        .write_all(b"GET /api HTTP/1.0\r\n\r\n")
+        .and_then(|()| connection.read_to_string(&mut String::new()));
+    assert!(result.is_err(), "the earlier certificate is refused");
 }

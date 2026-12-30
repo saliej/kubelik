@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::State as Shared;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::http::{AppState, blocking};
 use crate::addons::{self, State};
@@ -15,6 +15,10 @@ use crate::{KUBERNETES_VERSION, VERSION};
 pub(crate) const PATH: &str = "/konex/v1/status";
 /// The name of the component that makes snapshots.
 pub(super) const SNAPSHOTS: &str = "snapshots";
+/// The name of the component that renews certificates.
+pub(super) const CERTIFICATES: &str = "certificates";
+/// The user should replace the certificate authority when less than this remains.
+const AUTHORITY_WARNING: Duration = Duration::days(60);
 
 /// A part of the server.
 pub(super) struct Component {
@@ -108,6 +112,7 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
     let mut components = vec![
         datastore,
         describe_snapshots(state)?,
+        describe_certificates(state, OffsetDateTime::now_utc()),
         reported("controllers"),
     ];
     if state.access.is_none() {
@@ -133,6 +138,31 @@ pub(super) fn components(state: &AppState) -> Result<Vec<Component>, ApiError> {
     }
     components.push(metrics);
     Ok(components)
+}
+
+fn describe_certificates(state: &AppState, now: OffsetDateTime) -> Component {
+    let (expires, authority_expires) = {
+        let certificates = state.certificates.borrow();
+        (certificates.expires, certificates.authority_expires)
+    };
+    let failure = state.telemetry.state(CERTIFICATES).and_then(Result::err);
+    let (state, message) = if let Some(failure) = failure {
+        let message = format!("valid until {}; {failure}", expires.date());
+        (State::Failed, message)
+    } else if authority_expires - now < AUTHORITY_WARNING {
+        let message = format!(
+            "the certificate authority expires on {}; replace it with knx cert rotate --all",
+            authority_expires.date()
+        );
+        (State::Failed, message)
+    } else {
+        (State::Ok, format!("valid until {}", expires.date()))
+    };
+    Component {
+        name: CERTIFICATES,
+        state,
+        message,
+    }
 }
 
 /// There are none in the first minutes, which is fine.

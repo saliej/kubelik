@@ -50,7 +50,7 @@ use crate::auth::tokens::KeyError;
 use crate::auth::{Authority, Issuer};
 use crate::config::{EffectiveConfig, LogFormat, LogLevel, Mode};
 use crate::datastore::{self, Recovery, Selector, Snapshots, Store, StoreError};
-use crate::pki::{self, PkiError};
+use crate::pki::{self, Pki, PkiError};
 use crate::telemetry::Telemetry;
 use crate::usage::Meter;
 use crate::{agent, controllers, files, kubeconfig};
@@ -70,6 +70,8 @@ const HALT_TIMEOUT: Duration = Duration::from_secs(75);
 const COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
 /// How often the server checks whether it is time for a snapshot.
 const SNAPSHOT_CHECK: Duration = Duration::from_secs(60);
+/// How often the server checks its certificates.
+const CERTIFICATE_CHECK: Duration = Duration::from_secs(10);
 
 /// Errors that prevent the server from starting.
 #[derive(Debug, Error)]
@@ -110,6 +112,8 @@ pub enum ServerError {
     Reset(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot set up TLS: {0}")]
     Tls(#[from] rustls::Error),
+    #[error("the certificate authority changed while the server runs; restart the server")]
+    AuthorityChanged,
     #[error("the datastore is damaged; the next start returns to the latest snapshot")]
     Damaged,
 }
@@ -133,12 +137,13 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         report_recovery(recovery);
     }
     let node_name = node_name(&store)?;
-    let pki = pki::ensure(
-        &data_dir.join("pki"),
-        &node_name,
-        config.api.bind_address,
-        OffsetDateTime::now_utc(),
-    )?;
+    let renewal = Renewal {
+        directory: data_dir.join("pki"),
+        node_name: node_name.clone(),
+        address: SocketAddr::new(config.api.bind_address, config.api.port),
+        kubeconfig: data_dir.join("admin.kubeconfig"),
+    };
+    let pki = renewal.ensure()?;
     if !pki.issued.is_empty() {
         info!("issued certificates: {}", pki.issued.join(", "));
     }
@@ -149,9 +154,8 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         tokens: Arc::new(tokens),
     };
     let registry = Arc::new(Registry::new(store.clone()).map_err(ServerError::Api)?);
-    let tls = TlsAcceptor::from(Arc::new(tls::server_config(&pki)?));
-
-    let address = SocketAddr::new(config.api.bind_address, config.api.port);
+    let (identity, current) = watch_channel::channel(Certificates::new(&pki)?);
+    let address = renewal.address;
     let runtime = tokio::runtime::Runtime::new().map_err(ServerError::Runtime)?;
     let result = runtime.block_on(async {
         let mut signals = Signals::new().map_err(ServerError::Runtime)?;
@@ -161,12 +165,10 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             .map_err(|source| ServerError::Listen { address, source })?;
 
         let url = kubeconfig::server_url(address.ip(), address.port());
-        let kubeconfig_path = data_dir.join("admin.kubeconfig");
-        kubeconfig::write(&kubeconfig_path, &kubeconfig::render(&url, &pki))
-            .map_err(io_error(&kubeconfig_path))?;
+        renewal.write_kubeconfig(&pki)?;
         info!(
             "serving the API at {url}; administrator kubeconfig: {}",
-            kubeconfig_path.display()
+            renewal.kubeconfig.display()
         );
         notify::send("READY=1");
 
@@ -178,6 +180,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             config.datastore.snapshot_retention as usize,
             telemetry.clone(),
         ));
+        let renewing = tokio::spawn(renew_regularly(renewal, pki, identity, telemetry.clone()));
         let stopping = watch_channel::Sender::new(false);
         let meter = Arc::new(Meter::default());
         let settings = agent_settings(config, node_name, meter.clone(), telemetry.clone());
@@ -225,11 +228,12 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
             telemetry,
             addons,
             snapshots,
+            certificates: current.clone(),
             recovered: recovery.map(|recovery| recovery.snapshot.time),
         });
         let is_damaged = serve(
             listeners,
-            tls,
+            current,
             router,
             &mut signals,
             damage,
@@ -239,6 +243,7 @@ pub fn run(config: &EffectiveConfig) -> Result<(), ServerError> {
         .await;
         cleaning.abort();
         saving.abort();
+        renewing.abort();
         controllers.abort();
         if let Some(agent) = agent
             && timeout(AGENT_TIMEOUT, agent).await.is_err()
@@ -377,11 +382,128 @@ impl Listeners {
     }
 }
 
+/// What the server shows to clients.
+#[derive(Clone)]
+struct Certificates {
+    tls: TlsAcceptor,
+    authority_expires: OffsetDateTime,
+    expires: OffsetDateTime,
+}
+
+impl Certificates {
+    fn new(pki: &Pki) -> Result<Self, rustls::Error> {
+        Ok(Self {
+            tls: TlsAcceptor::from(Arc::new(tls::server_config(pki)?)),
+            authority_expires: pki.authority_expires,
+            expires: pki.expires,
+        })
+    }
+}
+
+/// What is needed to issue certificates again.
+struct Renewal {
+    directory: PathBuf,
+    node_name: String,
+    address: SocketAddr,
+    kubeconfig: PathBuf,
+}
+
+impl Renewal {
+    fn ensure(&self) -> Result<Pki, PkiError> {
+        let now = OffsetDateTime::now_utc();
+        pki::ensure(&self.directory, &self.node_name, self.address.ip(), now)
+    }
+
+    fn write_kubeconfig(&self, pki: &Pki) -> Result<(), ServerError> {
+        let url = kubeconfig::server_url(self.address.ip(), self.address.port());
+        kubeconfig::write(&self.kubeconfig, &kubeconfig::render(&url, pki))
+            .map_err(io_error(&self.kubeconfig))?;
+        Ok(())
+    }
+
+    /// Issue certificates again if it is time. Returns the new ones.
+    fn renew(&self, current: &Pki) -> Result<Option<Pki>, ServerError> {
+        // Otherwise a new authority would appear if somebody deletes the files.
+        pki::check(&self.directory, OffsetDateTime::now_utc())?;
+        let pki = self.ensure()?;
+        if pki.ca_certificate != current.ca_certificate {
+            return Err(ServerError::AuthorityChanged);
+        }
+        let is_same = pki.server == current.server && pki.admin == current.admin;
+        if is_same {
+            return Ok(None);
+        }
+        self.write_kubeconfig(&pki)?;
+        Ok(Some(pki))
+    }
+}
+
+/// Replace certificates before they expire. Open connections continue.
+async fn renew_regularly(
+    renewal: Renewal,
+    mut current: Pki,
+    identity: watch_channel::Sender<Certificates>,
+    telemetry: Arc<Telemetry>,
+) {
+    let renewal = Arc::new(renewal);
+    loop {
+        sleep(CERTIFICATE_CHECK).await;
+        let (worker, known) = (renewal.clone(), current.clone());
+        let work = move || {
+            let Some(pki) = worker.renew(&known)? else {
+                return Ok(None);
+            };
+            let certificates = Certificates::new(&pki)?;
+            Ok::<_, ServerError>(Some((pki, certificates)))
+        };
+        let result = match tokio::task::spawn_blocking(work).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        let state = match result {
+            Ok(Some((pki, certificates))) => {
+                info!("renewed certificates: {}", pki.issued.join(", "));
+                current = pki;
+                identity.send_replace(certificates);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(message) => Err(message),
+        };
+        if let Err(message) = &state
+            && telemetry.state(status::CERTIFICATES) != Some(state.clone())
+        {
+            error!("cannot renew certificates: {message}");
+        }
+        telemetry.report(status::CERTIFICATES, state);
+    }
+}
+
+/// Make the server issue new certificates. With `all`, this also replaces the certificate authority
+/// and the key for tokens, so that no earlier credentials work any more. Returns where the previous
+/// files are.
+pub fn rotate_certificates(
+    config: &EffectiveConfig,
+    all: bool,
+) -> Result<Option<PathBuf>, ServerError> {
+    let data_dir = &config.data_dir;
+    let directory = data_dir.join("pki");
+    if !directory.join("ca.crt").exists() {
+        return Err(ServerError::NoData(data_dir.clone()));
+    }
+    if !all {
+        pki::remove_issued(&directory)?;
+        return Ok(None);
+    }
+    let _lock = datastore::lock(&data_dir.join("konex.db"))?;
+    Ok(Some(datastore::set_aside(&directory, &directory)?))
+}
+
 /// Accept connections until a signal arrives, then let open requests finish. Returns whether
 /// damage in the datastore was the reason to stop.
 async fn serve(
     mut listeners: Listeners,
-    tls: TlsAcceptor,
+    identity: watch_channel::Receiver<Certificates>,
     router: Router,
     signals: &mut Signals,
     mut damage: watch_channel::Receiver<bool>,
@@ -399,7 +521,7 @@ async fn serve(
             }
         }
     };
-    accept(&mut listeners, &tls, &router, &connections, end).await;
+    accept(&mut listeners, &identity, &router, &connections, end).await;
     if !is_damaged && is_system_stopping().await {
         info!("the system shuts down; stopping all pods");
         let (done, answer) = oneshot::channel();
@@ -414,7 +536,7 @@ async fn serve(
                 () = signals.next() => warn!("not waiting for pods"),
             }
         };
-        accept(&mut listeners, &tls, &router, &connections, end).await;
+        accept(&mut listeners, &identity, &router, &connections, end).await;
     }
     drop(listeners);
     info!("stopping");
@@ -453,7 +575,7 @@ async fn is_system_stopping() -> bool {
 /// Accept connections until `end` completes.
 async fn accept(
     listeners: &mut Listeners,
-    tls: &TlsAcceptor,
+    identity: &watch_channel::Receiver<Certificates>,
     router: &Router,
     connections: &GracefulShutdown,
     end: impl Future<Output = ()>,
@@ -464,8 +586,9 @@ async fn accept(
             () = &mut end => return,
             accepted = listeners.accept() => match accepted {
                 Ok((stream, peer)) => {
+                    let tls = identity.borrow().tls.clone();
                     let connection =
-                        serve_connection(stream, peer, tls.clone(), router.clone(), connections.watcher());
+                        serve_connection(stream, peer, tls, router.clone(), connections.watcher());
                     tokio::spawn(connection);
                 }
                 Err(error) => {
