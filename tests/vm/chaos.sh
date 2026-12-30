@@ -73,6 +73,8 @@ server_is_killed() {
     start_writer
     for _ in $(seq 10); do
         sleep "$((RANDOM % 4)).$((RANDOM % 10))"
+        # Otherwise, systemd gives up after five times.
+        systemctl reset-failed konex.service
         systemctl kill --kill-whom main --signal KILL konex.service
         for _ in $(seq 150); do
             admin get --raw /readyz >/dev/null 2>&1 && break
