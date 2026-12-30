@@ -209,12 +209,13 @@ impl Compiler<'_> {
                 Kind::Object => match others {
                     Some(others) => others.map(|value| {
                         let most = limits.properties.unwrap_or(characters / (value.least + 6));
-                        let key = Arc::new(Type::Text(characters));
+                        // Upstream does not count the length of keys.
+                        let key = Arc::new(Type::Text(0));
                         (Type::Map(key, Arc::new(value.kind), most), 2)
                     }),
                     None => {
                         if place.is_object {
-                            add_identity(&mut fields, characters);
+                            add_identity(&mut fields);
                         }
                         let name = "object".to_owned();
                         Some((Type::Object(Arc::new(Object { name, fields })), least))
@@ -378,19 +379,20 @@ impl Compiler<'_> {
 }
 
 /// Rules can always use these fields, even if the schema does not contain them.
-fn add_identity(fields: &mut BTreeMap<Arc<str>, Field>, characters: u64) {
-    let texts = |names: &[&str]| {
+fn add_identity(fields: &mut BTreeMap<Arc<str>, Field>) {
+    let texts = |names: &[&str], most: u64| {
         let fields = names.iter().map(|name| {
             let name = (*name).to_owned();
-            let kind = Type::Text(characters);
+            let kind = Type::Text(most);
             (name.clone().into(), Field { name, kind })
         });
         fields.collect::<BTreeMap<_, _>>()
     };
-    fields.extend(texts(&IDENTITY[..2]));
+    fields.extend(texts(&IDENTITY[..2], MAX_REQUEST - 2));
     let object = Object {
         name: "object".to_owned(),
-        fields: texts(&["name", "generateName"]),
+        // Four bytes for each character of the longest name.
+        fields: texts(&["name", "generateName"], 4 * 253),
     };
     let name = IDENTITY[2].to_owned();
     let kind = Type::Object(Arc::new(object));
@@ -678,6 +680,216 @@ impl Validator<'_> {
             format!("failed rule: {}", rule.text)
         } else {
             rule.message.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::structural;
+    use super::*;
+
+    /// The estimated cost of a rule for a schema.
+    fn cost(mut schema: Value, rule: &str) -> u64 {
+        schema[RULES] = json!([{"rule": rule}]);
+        let mut causes = Vec::new();
+        let mut parsed = structural::parse(&schema, "", &mut causes);
+        let place = Place {
+            path: String::new(),
+            count: Some(1),
+            uncorrelated: None,
+            is_object: false,
+        };
+        let mut compiler = Compiler {
+            causes: &mut causes,
+            total: 0,
+        };
+        compiler.visit(&mut parsed, &schema, &place);
+        parsed.rules.expect(rule).rules[0].program.cost
+    }
+
+    /// The schema of one of these types, with a limit for its length.
+    fn schema(kind: &str, limit: Option<u64>) -> Value {
+        let (outer, inner) = kind.split_once(' ').unwrap_or((kind, ""));
+        let mut result = match outer {
+            "array" => json!({"type": "array", "items": schema(inner, None)}),
+            "map" => json!({"type": "object", "additionalProperties": schema(inner, None)}),
+            "object" => json!({
+                "type": "object",
+                "required": ["required"],
+                "properties": {"required": {"type": "string"}, "optional": {"type": "string"}},
+            }),
+            // Both have the limit.
+            "texts" => {
+                json!({"type": "object", "additionalProperties": schema("string", limit)})
+            }
+            "text-list" => json!({"type": "array", "items": schema("string", limit)}),
+            "int-or-string" => json!({"x-kubernetes-int-or-string": true}),
+            "duration" | "date" | "date-time" | "byte" => {
+                json!({"type": "string", "format": outer})
+            }
+            "enum" => json!({"type": "string", "enum": ["A", "B", "C", "LongValue"]}),
+            other => json!({"type": other}),
+        };
+        let key = match outer {
+            "array" | "text-list" => "maxItems",
+            "map" | "texts" => "maxProperties",
+            _ => "maxLength",
+        };
+        if let Some(limit) = limit {
+            result[key] = limit.into();
+        }
+        result
+    }
+
+    #[test]
+    fn rules_cost_as_much_as_in_upstream() {
+        // From `TestCostEstimation` of upstream: without a limit, the limit, and with it. Upstream
+        // counts one more for a comparison of a number that `.name` selects from a map.
+        for (kind, rule, without, limit, with) in [
+            ("array number", "self.all(x, true)", 4_718_591, 10, 32),
+            ("array string", "self.all(x, true)", 3_145_727, 20, 62),
+            ("array boolean", "self.all(x, true)", 1_887_437, 5, 17),
+            (
+                "array array number",
+                "self.all(x, true)",
+                3_145_727,
+                100,
+                302,
+            ),
+            ("array object", "self.all(x, true)", 555_128, 50, 152),
+            ("map number", "self.all(x, true)", 1_348_169, 10, 32),
+            ("map number", "has(self.x)", 1, 100, 1),
+            ("map string", "self.all(x, true)", 1_179_647, 3, 11),
+            ("map boolean", "self.all(x, true)", 943_718, 100, 302),
+            ("string", "self.contains('test')", 314_574, 10, 5),
+            ("string", "self.startsWith('test')", 2, 15, 2),
+            ("string", "self.endsWith('test')", 2, 30, 2),
+            (
+                "string",
+                "size(self + 'hello') > size('hello')",
+                314_578,
+                4,
+                7,
+            ),
+            ("array number", "self[1] == 0.0", 2, 5000, 2),
+            ("array string", "self[1] == self[1]", 314_577, 8, 314_577),
+            ("string", "self.matches('x')", 314_574, 50, 22),
+            (
+                "string",
+                "''.matches('(((((((((())))))))))[0-9]')",
+                7,
+                10,
+                7,
+            ),
+            ("string", "self.matches('')", 1, 100, 1),
+            (
+                "texts",
+                "self.all(x, x.contains(self[x]))",
+                2_752_507,
+                10,
+                72,
+            ),
+            ("map number", "self['x'] == 0.0", 2, 0, 2),
+            ("string", "self == 'x'", 2, 0, 1),
+            ("byte", "self == b'x'", 2, 0, 1),
+            (
+                "array number",
+                "self.all(x, x == 0.0)",
+                6_291_454,
+                6_291_456,
+                25_165_826,
+            ),
+            (
+                "array map object",
+                "self.all(x, x['y'].required == 'z')",
+                7_340_027,
+                10,
+                72,
+            ),
+            (
+                "array int-or-string",
+                "self.all(x, true)",
+                4_718_591,
+                10,
+                32,
+            ),
+            ("array int-or-string", "self[0] == 5", 3, 10, 3),
+            ("array boolean", "self[0] == false", 2, 25, 2),
+            ("array object", "self[0] == null", 2, 422, 2),
+            ("array array number", "self[0][0] == -1.0", 3, 51, 3),
+            ("array map number", "self[0].x > 2.0", 4, 3000, 4),
+            ("array duration", "self.all(x, true)", 2_359_295, 5, 17),
+            ("array duration", "self[0].getHours() == 2", 4, 525, 4),
+            ("array date", "self.all(x, true)", 725_936, 15, 47),
+            ("array date", "self[2].getDayOfMonth() == 13", 4, 42, 4),
+            ("array date-time", "self.all(x, true)", 428_963, 25, 77),
+            ("map int-or-string", "self.all(x, true)", 1_348_169, 15, 47),
+            ("map object", "self.all(x, true)", 428_963, 20, 62),
+            ("map map number", "self.all(x, true)", 1_179_647, 10, 32),
+            ("map array number", "self.all(x, true)", 1_179_647, 25, 77),
+            ("map duration", "self.all(x, true)", 1_048_577, 5, 17),
+            ("map date", "self.all(x, true)", 524_288, 10, 32),
+            ("map date-time", "self.all(x, true)", 349_526, 25, 77),
+            ("string", "self.find('[0-9]+') == ''", 629_147, 10, 11),
+            (
+                "text-list",
+                "self.join(' ') == 'aa bb'",
+                329_853_068_905,
+                10,
+                43,
+            ),
+            (
+                "text-list",
+                "self.isSorted() == true",
+                329_854_432_052,
+                10,
+                52,
+            ),
+            ("string", "self.lowerAscii() == 'lower!'", 314_575, 10, 6),
+            ("map integer", "oldSelf.size() == self.size()", 5, 10, 5),
+            ("map date-time", "self['a'] == self['b']", 8, 7, 8),
+            ("map duration", "self['c'] == self['d']", 8, 42, 8),
+            ("enum", "self.contains('A')", 2, 1000, 401),
+            ("int-or-string", "isQuantity(self)", 314_574, 20, 9),
+        ] {
+            assert_eq!(cost(schema(kind, None), rule), without, "{kind}: {rule}");
+            assert_eq!(
+                cost(schema(kind, Some(limit)), rule),
+                with,
+                "{kind}: {rule}"
+            );
+        }
+        for rule in [
+            "self.all(x, self.all(y, true))",
+            "self.all(x, self.all(y, self.all(z, true)))",
+        ] {
+            assert!(cost(schema("array number", None), rule) > RULE_LIMIT);
+        }
+        assert_eq!(
+            cost(
+                schema("array number", Some(10)),
+                "self.all(x, self.all(y, true))"
+            ),
+            352
+        );
+    }
+
+    #[test]
+    fn fields_can_have_reserved_names() {
+        let object = json!({
+            "type": "object",
+            "properties": {"namespace": {"type": "string", "maxLength": 9}},
+        });
+        for rule in [
+            "has(self.namespace)",
+            "self.namespace == ''",
+            "self.__namespace__ == ''",
+            "self == oldSelf",
+        ] {
+            assert!(cost(object.clone(), rule) < 9, "{rule}");
         }
     }
 }

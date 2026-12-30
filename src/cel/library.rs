@@ -186,8 +186,8 @@ pub(super) fn result_size(name: &str, arguments: &[Type]) -> u64 {
             size(0).saturating_add(count.saturating_mul(size(2)))
         }
         "join" => {
-            let part = item(0).saturating_add(size(1));
-            size(0).saturating_mul(part)
+            let separators = size(0).saturating_sub(1).saturating_mul(size(1));
+            size(0).saturating_mul(item(0)).saturating_add(separators)
         }
         "flatten" => size(0).saturating_mul(item(0)),
         "lowerAscii" | "upperAscii" | "substring" | "trim" | "split" | "find" | "findAll"

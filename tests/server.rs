@@ -968,6 +968,10 @@ fn other_servers_can_add_groups() {
     assert_eq!(own["status"]["conditions"][0]["reason"], "Local");
     let configuration =
         "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
+    while get(configuration)["data"].is_null() {
+        assert!(started.elapsed() < LIMIT, "no configuration for servers");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let configuration = get(configuration)["data"].clone();
     assert_eq!(
         configuration["requestheader-allowed-names"],

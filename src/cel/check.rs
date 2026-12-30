@@ -6,7 +6,7 @@ use std::sync::Arc;
 use regex::Regex;
 
 use super::library::{self, Cost};
-use super::syntax::{Expr, Kind, Loop, LoopKind};
+use super::syntax::{Expr, Kind, Loop, LoopKind, RESERVED};
 use super::types::{Item, Type, UNKNOWN};
 use super::value::Value;
 use super::{Environment, LIST_COST, MAP_COST, OBJECT_COST, PATCH, Problem};
@@ -20,6 +20,9 @@ pub(super) struct Checker<'a> {
     /// Lists can have items of different types, because they are inside a call of `format`.
     pub is_mixed: bool,
 }
+
+/// How many characters a time or a duration has at most.
+const MAX_TIME: u64 = 32;
 
 type Checked = Result<(Type, u64), Problem>;
 
@@ -100,11 +103,13 @@ impl Checker<'_> {
                 optional,
             } => {
                 let (kind, cost) = self.check(object)?;
+                use_real_name(&kind, name);
                 let kind = field(&kind, name, *optional, at)?;
                 Ok((kind, cost.saturating_add(1)))
             }
             Kind::Has { object, name } => {
                 let (kind, cost) = self.check(object)?;
+                use_real_name(&kind, name);
                 field(&kind, name, false, at)?;
                 Ok((Type::Bool, cost))
             }
@@ -263,6 +268,7 @@ impl Checker<'_> {
         self.is_mixed |= &**name == "format";
         let is_member = target.is_some();
         let mut kinds = Vec::new();
+        let mut sizes = Vec::new();
         let mut total = 0_u64;
         for argument in target
             .as_deref_mut()
@@ -270,6 +276,7 @@ impl Checker<'_> {
             .chain(arguments.iter_mut())
         {
             let (kind, cost) = self.check(argument)?;
+            sizes.push(size_of(argument, &kind));
             kinds.push(kind);
             total = total.saturating_add(cost);
         }
@@ -286,7 +293,6 @@ impl Checker<'_> {
             let message = format!("found no matching overload for '{name}' applied to '{shown}'");
             problem(at, message)
         };
-        let sizes: Vec<_> = kinds.iter().map(sizes).collect();
         if library::comparison(name).is_some() {
             let [one, other] = &kinds[..] else {
                 return Err(mismatch(&kinds));
@@ -297,7 +303,12 @@ impl Checker<'_> {
             if !is_possible {
                 return Err(mismatch(&kinds));
             }
-            let cost = Cost::Shorter.amount(&sizes, 1);
+            let has_length =
+                |kind: &Type| matches!(kind, Type::Any(_) | Type::Text(_) | Type::Bytes(_));
+            let cost = match has_length(one) && has_length(other) {
+                true => Cost::Shorter.amount(&sizes, 1).max(u64::from(one.is_any())),
+                false => 1,
+            };
             return Ok((Type::Bool, total.saturating_add(cost)));
         }
         if let ("or" | "orValue", true, [Type::Optional(value), other]) =
@@ -330,7 +341,9 @@ impl Checker<'_> {
                 continue;
             }
             let mut kind = form.result.resolve(&letters);
-            if let Type::Text(_) | Type::Bytes(_) | Type::List(..) = &kind {
+            if let Type::Text(_) | Type::Bytes(_) | Type::List(..) = &kind
+                && &**name != "_[_]"
+            {
                 let size = library::result_size(name, &kinds);
                 // Concatenations of lists keep what is known about their items.
                 kind = kind.with_size(size);
@@ -340,7 +353,12 @@ impl Checker<'_> {
                     kind = Type::list(Type::Text(kinds[0].size()), *size);
                 }
             }
-            most = most.max(form.cost.amount(&sizes, kind.size()));
+            let form_cost = match &**name {
+                // Upstream expects half of the real cost.
+                "join" => Cost::Written(1),
+                _ => form.cost,
+            };
+            most = most.max(form_cost.amount(&sizes, kind.size()));
             found = Some(match found {
                 None => kind,
                 Some(other) => kind.union(&other).unwrap_or(Type::Any(UNKNOWN)),
@@ -459,6 +477,37 @@ impl Checker<'_> {
         let cost = range_cost.saturating_add(start).saturating_add(steps);
         Ok((result, cost))
     }
+}
+
+/// Expressions can also use words of the language as names of fields, as in `self.namespace`.
+fn use_real_name(kind: &Type, name: &mut Arc<str>) {
+    let object = match kind {
+        Type::Optional(inner) => inner,
+        other => other,
+    };
+    if let Type::Object(object) = object
+        && !object.fields.contains_key(name)
+        && RESERVED.contains(&&**name)
+    {
+        *name = format!("__{name}__").into();
+    }
+}
+
+/// The size of a value and of its items. Upstream does not count values from the schema that have no
+/// length.
+fn size_of(expression: &Expr, kind: &Type) -> (u64, u64) {
+    let is_in_schema = match &expression.kind {
+        Kind::Name(_) | Kind::Field { .. } => true,
+        Kind::Call { name, .. } => &**name == "_[_]",
+        _ => false,
+    };
+    let (size, item) = sizes(kind);
+    let size = match kind {
+        Type::Bool | Type::Int | Type::Uint | Type::Double | Type::Null if is_in_schema => 0,
+        Type::Timestamp | Type::Duration if is_in_schema => MAX_TIME,
+        _ => size,
+    };
+    (size, item)
 }
 
 /// The size of a value and of its items.

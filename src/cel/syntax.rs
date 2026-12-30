@@ -100,7 +100,7 @@ const SYMBOLS: [&str; 26] = [
     "(", ")", "[", "]", "{", "}", "=", "`",
 ];
 /// Names that cannot be used for variables.
-const RESERVED: [&str; 17] = [
+pub(super) const RESERVED: [&str; 17] = [
     "as",
     "break",
     "const",

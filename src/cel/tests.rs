@@ -308,10 +308,11 @@ fn costs_are_limited() {
         program.expect(source).cost
     };
     // These are the numbers of upstream.
-    assert_eq!(cost("self.number == 1"), 3);
-    assert_eq!(cost("self.numbers.all(x, x == 1)"), 2 + 1 + 1000 * 5);
+    assert_eq!(cost("self.number == 1"), 2);
+    assert_eq!(cost("self.numbers.all(x, x == 1)"), 2 + 1 + 1000 * 4);
     assert_eq!(cost("self.text.contains('ab')"), 2 + 10);
     assert_eq!(cost("self.text.matches('^a*$')"), 2 + 11);
+    assert!(cost("self == self") < 10);
     assert_eq!(cost("any.a.b.all(x, x == 1)"), u64::MAX);
 
     for source in [

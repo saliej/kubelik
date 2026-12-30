@@ -16,7 +16,7 @@ Upstream only uses a seccomp profile if the Pod or the configuration of the kube
   relative and cannot contain `..`, because everybody who can create Pods can choose it.
 - **Own AppArmor profiles** must be loaded in the kernel. Konex does not load them.
 - **Nothing is ignored.** If a profile is missing, or if the Pod explicitly asks for AppArmor on a machine without it,
-  the container does not start, and its status says why. Upstream refuses such Pods as well.
+  the container does not start, and its status or an event of the Pod says why. Upstream refuses such Pods as well.
 - `procMount: Unmasked` needs a user namespace as in upstream, which Konex does not support yet.
 
 ## Consequences

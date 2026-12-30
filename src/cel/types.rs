@@ -85,7 +85,10 @@ impl Type {
             | Self::List(_, size)
             | Self::Map(_, _, size) => *size,
             Self::Optional(inner) => inner.size(),
-            Self::Object(_) | Self::Created(_) => UNKNOWN,
+            // Upstream does not count comparisons of objects in advance, so that rules like
+            // `self == oldSelf` are possible. Their real costs are still limited.
+            Self::Object(_) => 0,
+            Self::Created(_) => UNKNOWN,
             _ => 1,
         }
     }
