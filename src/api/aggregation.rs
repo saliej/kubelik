@@ -197,6 +197,7 @@ pub(super) fn priority(group: &str) -> (i64, i64) {
         "node.k8s.io" => 16300,
         "discovery.k8s.io" => 16200,
         "flowcontrol.apiserver.k8s.io" => 16100,
+        super::devices::GROUP => 15900,
         super::migration::GROUP => 15800,
         USAGE_GROUP => 100,
         _ => return CUSTOM_PRIORITY,

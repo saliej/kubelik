@@ -35,6 +35,7 @@ PACKAGES = [
     "scheduling",
     "storage",
     "storagemigration",
+    "resource",
 ]
 SCALARS = {
     "string": "string",

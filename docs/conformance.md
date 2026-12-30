@@ -6,7 +6,7 @@ failures are listed below.
 | Area | Date | Passed |
 | --- | --- | --- |
 | Workloads (`sig-apps`) | 2026-12-30 | 48 of 48 |
-| Nodes and Pods (`sig-node`) | 2026-12-30 | 92 of 101 |
+| Nodes and Pods (`sig-node`) | 2026-12-30 | 97 of 101 |
 | Authentication (`sig-auth`) | 2026-12-30 | 9 of 27 |
 | Volumes and storage (`sig-storage`) | 2026-12-30 | 90 of 90 |
 | API (`sig-api-machinery`) | 2026-12-30 | 87 of 90 |
@@ -30,7 +30,9 @@ host in both modes.
 All other failures come from features that do not exist:
 
 - API groups: certificate requests, trust bundles, and certificates for Pods (`certificates.k8s.io`), which are all
-  failures of `sig-auth`; and devices (`resource.k8s.io`).
+  failures of `sig-auth`.
+- Devices (`resource.k8s.io`): the objects can be created, but kubelik has no drivers, so Pods that claim devices
+  stay pending.
 - The old version `autoscaling/v1`. Three tests of discovery ask for it. Use `autoscaling/v2`, as `kubectl` does.
 - Pods: changing resources in place, images as volumes, and user namespaces. Pods with
   `hostUsers: false` do not start, because they would have more rights than expected.

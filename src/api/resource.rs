@@ -25,6 +25,9 @@ use k8s_openapi::api::networking::v1::{
 use k8s_openapi::api::node::v1::RuntimeClass;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+use k8s_openapi::api::resource::v1::{
+    DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice,
+};
 use k8s_openapi::api::scheduling::v1::PriorityClass;
 use k8s_openapi::api::storage::v1::{
     CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment, VolumeAttributesClass,
@@ -39,8 +42,8 @@ use serde_json::{Value, json};
 use super::custom::{self, Custom};
 use super::error::Cause;
 use super::{
-    aggregation, autoscaling, batch, configuration, disruption, event, flow_control, helm, lease,
-    limits, migration, namespace, networking, node, pod, policies, priority, quota, rbac,
+    aggregation, autoscaling, batch, configuration, devices, disruption, event, flow_control, helm,
+    lease, limits, migration, namespace, networking, node, pod, policies, priority, quota, rbac,
     registration, runtime_class, service, storage, workload,
 };
 
@@ -742,6 +745,73 @@ pub static VOLUME_ATTRIBUTES_CLASSES: Resource = Resource {
     ..BASE
 };
 
+pub static DEVICE_CLASSES: Resource = Resource {
+    group: devices::GROUP,
+    kind: "DeviceClass",
+    plural: "deviceclasses",
+    singular: "deviceclass",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<DeviceClass>,
+    set_defaults: devices::set_class_defaults,
+    validate: devices::validate_class,
+    has_generation: true,
+    ..BASE
+};
+
+pub static RESOURCE_CLAIMS: Resource = Resource {
+    group: devices::GROUP,
+    kind: "ResourceClaim",
+    plural: "resourceclaims",
+    singular: "resourceclaim",
+    decode: decode::<ResourceClaim>,
+    set_defaults: devices::set_claim_defaults,
+    validate: devices::validate_claim,
+    validate_update: devices::validate_claim_update,
+    ..BASE
+};
+
+pub static RESOURCE_CLAIM_TEMPLATES: Resource = Resource {
+    group: devices::GROUP,
+    kind: "ResourceClaimTemplate",
+    plural: "resourceclaimtemplates",
+    singular: "resourceclaimtemplate",
+    has_status: false,
+    decode: decode::<ResourceClaimTemplate>,
+    set_defaults: devices::set_template_defaults,
+    validate: devices::validate_template,
+    validate_update: devices::validate_template_update,
+    ..BASE
+};
+
+pub static RESOURCE_SLICES: Resource = Resource {
+    group: devices::GROUP,
+    kind: "ResourceSlice",
+    plural: "resourceslices",
+    singular: "resourceslice",
+    namespaced: false,
+    has_status: false,
+    decode: decode::<ResourceSlice>,
+    validate: devices::validate_slice,
+    validate_update: devices::validate_slice_update,
+    selectable_fields: &["spec.nodeName", "spec.driver", "spec.pool.name"],
+    has_generation: true,
+    ..BASE
+};
+
+pub static DEVICE_TAINT_RULES: Resource = Resource {
+    group: devices::GROUP,
+    kind: "DeviceTaintRule",
+    plural: "devicetaintrules",
+    singular: "devicetaintrule",
+    namespaced: false,
+    decode: decode::<DeviceTaintRule>,
+    prepare: devices::prepare_taint_rule,
+    validate: devices::validate_taint_rule,
+    has_generation: true,
+    ..BASE
+};
+
 pub static STORAGE_VERSION_MIGRATIONS: Resource = Resource {
     group: migration::GROUP,
     kind: "StorageVersionMigration",
@@ -885,7 +955,7 @@ pub static PRIORITY_LEVELS: Resource = Resource {
 };
 
 /// All types, sorted by group.
-pub static RESOURCES: [&Resource; 55] = [
+pub static RESOURCES: [&Resource; 60] = [
     &CONFIG_MAPS,
     &ENDPOINTS,
     &EVENTS,
@@ -941,6 +1011,11 @@ pub static RESOURCES: [&Resource; 55] = [
     &VOLUME_ATTACHMENTS,
     &VOLUME_ATTRIBUTES_CLASSES,
     &STORAGE_VERSION_MIGRATIONS,
+    &DEVICE_CLASSES,
+    &RESOURCE_CLAIMS,
+    &RESOURCE_CLAIM_TEMPLATES,
+    &RESOURCE_SLICES,
+    &DEVICE_TAINT_RULES,
 ];
 
 /// A question to the server. It is answered immediately and not stored.

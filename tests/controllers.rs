@@ -756,6 +756,11 @@ fn the_scheduler_explains_why_pods_wait() {
         (&cordon, json!({}), Some("were unschedulable")),
         (&taint, json!({}), Some("untolerated taint(s) {gpu: a}")),
         (&taint, tolerate, None),
+        (
+            &plain,
+            json!({"resourceClaims": [{"name": "gpu", "resourceClaimName": "gpu"}]}),
+            Some("cannot allocate devices"),
+        ),
     ] {
         let cluster = Cluster::empty();
         cluster.add_node("node-1", node.clone());

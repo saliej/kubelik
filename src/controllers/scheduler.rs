@@ -87,6 +87,17 @@ pub(super) fn schedule(pass: &mut Pass) -> Result<(), ApiError> {
     // They need their place until they are gone, but nobody has to make room for them any more.
     let mut victims_before = HashSet::new();
     for pod in waiting {
+        // Only drivers can allocate devices, and kubelik has none.
+        if crate::api::devices::claims_devices(pod) {
+            let total = nodes.len();
+            let message = format!(
+                "0/{total} nodes are available: {total} cannot allocate devices, because kubelik \
+                 has no drivers for resource claims."
+            );
+            let result = explain(pass, pod, &message);
+            pass.check(pod, result);
+            continue;
+        }
         let claims = match &storage {
             Some(storage) => Claims::of(pod, storage, &pods, &assigned),
             None => Ok(Claims::default()),

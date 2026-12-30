@@ -468,6 +468,53 @@ rbac.Role 1:metadata:omitempty:one:meta.ObjectMeta 2:rules:always:list:rbac.Poli
 rbac.RoleBinding 1:metadata:omitempty:one:meta.ObjectMeta 2:subjects:omitempty:list:rbac.Subject 3:roleRef:always:one:rbac.RoleRef:atomic
 rbac.RoleRef 1:apiGroup:always:one:string 2:kind:always:one:string 3:name:always:one:string
 rbac.Subject 1:kind:always:one:string 2:apiGroup:omitempty:one:string 3:name:always:one:string 4:namespace:omitempty:one:string
+resource.AllocatedDeviceStatus 1:driver:always:one:string 2:pool:always:one:string 3:device:always:one:string 7:shareID:pointer:one:string 4:conditions:always:list:meta.Condition:by=type 5:data:pointer:one:raw 6:networkData:pointer:one:resource.NetworkDeviceData
+resource.AllocationResult 1:devices:omitempty:one:resource.DeviceAllocationResult 3:nodeSelector:pointer:one:core.NodeSelector:atomic 5:allocationTimestamp:pointer:one:time
+resource.CELDeviceSelector 1:expression:always:one:string
+resource.CapacityRequestPolicy 1:default:pointer:one:quantity 3:validValues:omitempty:list:quantity 4:validRange:pointer:one:resource.CapacityRequestPolicyRange
+resource.CapacityRequestPolicyRange 1:min:pointer:one:quantity 2:max:pointer:one:quantity 3:step:pointer:one:quantity
+resource.CapacityRequirements 1:requests:omitempty:map:quantity
+resource.Counter 1:value:always:one:quantity
+resource.CounterSet 1:name:always:one:string 2:counters:omitempty:map:resource.Counter
+resource.Device 1:name:always:one:string 2:attributes:omitempty:map:resource.DeviceAttribute 3:capacity:omitempty:map:resource.DeviceCapacity 4:consumesCounters:omitempty:list:resource.DeviceCounterConsumption 5:nodeName:pointer:one:string 6:nodeSelector:pointer:one:core.NodeSelector:atomic 7:allNodes:pointer:one:bool 8:taints:omitempty:list:resource.DeviceTaint 9:bindsToNode:pointer:one:bool 10:bindingConditions:omitempty:list:string 11:bindingFailureConditions:omitempty:list:string 12:allowMultipleAllocations:pointer:one:bool 14:nodeAllocatableResources:omitempty:map:resource.NodeAllocatableResource
+resource.DeviceAllocationConfiguration 1:source:always:one:string 2:requests:omitempty:list:string 3::inline:one:resource.DeviceConfiguration
+resource.DeviceAllocationResult 1:results:omitempty:list:resource.DeviceRequestAllocationResult 2:config:omitempty:list:resource.DeviceAllocationConfiguration
+resource.DeviceAttribute 2:int:pointer:one:int 3:bool:pointer:one:bool 4:string:pointer:one:string 5:version:pointer:one:string 6:ints:omitempty:list:int 7:bools:omitempty:list:bool 8:strings:omitempty:list:string 9:versions:omitempty:list:string
+resource.DeviceCapacity 1:value:always:one:quantity 2:requestPolicy:pointer:one:resource.CapacityRequestPolicy
+resource.DeviceClaim 1:requests:always:list:resource.DeviceRequest 2:constraints:omitempty:list:resource.DeviceConstraint 3:config:omitempty:list:resource.DeviceClaimConfiguration
+resource.DeviceClaimConfiguration 1:requests:omitempty:list:string 2::inline:one:resource.DeviceConfiguration
+resource.DeviceClass 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:resource.DeviceClassSpec
+resource.DeviceClassConfiguration 1::inline:one:resource.DeviceConfiguration
+resource.DeviceClassSpec 1:selectors:omitempty:list:resource.DeviceSelector 2:config:omitempty:list:resource.DeviceClassConfiguration 4:extendedResourceName:pointer:one:string
+resource.DeviceConfiguration 1:opaque:pointer:one:resource.OpaqueDeviceConfiguration
+resource.DeviceConstraint 1:requests:omitempty:list:string 2:matchAttribute:pointer:one:string 3:distinctAttribute:pointer:one:string
+resource.DeviceCounterConsumption 1:counterSet:always:one:string 2:counters:omitempty:map:resource.Counter 3:compatibilityGroups:omitempty:list:string
+resource.DeviceDerivedAttribute 1:name:always:one:string 2:expression:always:one:string
+resource.DeviceRequest 1:name:always:one:string 2:exactly:pointer:one:resource.ExactDeviceRequest 3:firstAvailable:omitempty:list:resource.DeviceSubRequest
+resource.DeviceRequestAllocationResult 1:request:always:one:string 2:driver:always:one:string 3:pool:always:one:string 4:device:always:one:string 5:adminAccess:pointer:one:bool 6:tolerations:omitempty:list:resource.DeviceToleration 7:bindingConditions:omitempty:list:string 8:bindingFailureConditions:omitempty:list:string 9:shareID:pointer:one:string 10:consumedCapacity:omitempty:map:quantity 11:skipNodeOperations:omitempty:list:string:set
+resource.DeviceSelector 1:cel:pointer:one:resource.CELDeviceSelector
+resource.DeviceSubRequest 1:name:always:one:string 2:deviceClassName:always:one:string 3:selectors:omitempty:list:resource.DeviceSelector 4:allocationMode:omitempty:one:string 5:count:omitempty:one:int 6:tolerations:omitempty:list:resource.DeviceToleration 7:capacity:pointer:one:resource.CapacityRequirements 8:derivedAttributes:omitempty:list:resource.DeviceDerivedAttribute
+resource.DeviceTaint 1:key:always:one:string 2:value:omitempty:one:string 3:effect:always:one:string 4:timeAdded:pointer:one:time
+resource.DeviceTaintRule 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:resource.DeviceTaintRuleSpec 3:status:omitempty:one:resource.DeviceTaintRuleStatus
+resource.DeviceTaintRuleSpec 1:deviceSelector:pointer:one:resource.DeviceTaintSelector 2:taint:omitempty:one:resource.DeviceTaint
+resource.DeviceTaintRuleStatus 1:conditions:omitempty:list:meta.Condition:by=type
+resource.DeviceTaintSelector 2:driver:pointer:one:string 3:pool:pointer:one:string 4:device:pointer:one:string
+resource.DeviceToleration 1:key:omitempty:one:string 2:operator:omitempty:one:string 3:value:omitempty:one:string 4:effect:omitempty:one:string 5:tolerationSeconds:pointer:one:int
+resource.ExactDeviceRequest 1:deviceClassName:always:one:string 2:selectors:omitempty:list:resource.DeviceSelector 3:allocationMode:omitempty:one:string 4:count:omitempty:one:int 5:adminAccess:pointer:one:bool 6:tolerations:omitempty:list:resource.DeviceToleration 7:capacity:pointer:one:resource.CapacityRequirements 8:derivedAttributes:omitempty:list:resource.DeviceDerivedAttribute
+resource.NetworkDeviceData 1:interfaceName:omitempty:one:string 2:ips:omitempty:list:string 3:hardwareAddress:omitempty:one:string
+resource.NodeAllocatableMapping 1:capacityKey:pointer:one:string 2:capacityMultiplier:pointer:one:quantity 3:deviceMultiplier:pointer:one:quantity
+resource.NodeAllocatableOverhead 1:perPod:pointer:one:quantity 2:perContainer:pointer:one:quantity
+resource.NodeAllocatableResource 3:mapping:pointer:one:resource.NodeAllocatableMapping 4:overhead:pointer:one:resource.NodeAllocatableOverhead
+resource.OpaqueDeviceConfiguration 1:driver:always:one:string 2:parameters:always:one:raw
+resource.ResourceClaim 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:resource.ResourceClaimSpec 3:status:omitempty:one:resource.ResourceClaimStatus
+resource.ResourceClaimConsumerReference 1:apiGroup:omitempty:one:string 3:resource:always:one:string 4:name:always:one:string 5:uid:always:one:string
+resource.ResourceClaimSpec 1:devices:always:one:resource.DeviceClaim
+resource.ResourceClaimStatus 1:allocation:pointer:one:resource.AllocationResult 2:reservedFor:omitempty:list:resource.ResourceClaimConsumerReference:by=uid 4:devices:omitempty:list:resource.AllocatedDeviceStatus:by=driver,device,pool,shareID
+resource.ResourceClaimTemplate 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:resource.ResourceClaimTemplateSpec
+resource.ResourceClaimTemplateSpec 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:resource.ResourceClaimSpec
+resource.ResourcePool 1:name:always:one:string 2:generation:always:one:int 3:resourceSliceCount:always:one:int
+resource.ResourceSlice 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:resource.ResourceSliceSpec
+resource.ResourceSliceSpec 1:driver:always:one:string 2:pool:always:one:resource.ResourcePool 3:nodeName:pointer:one:string 4:nodeSelector:pointer:one:core.NodeSelector:atomic 5:allNodes:pointer:one:bool 6:devices:omitempty:list:resource.Device 7:perDeviceNodeSelection:pointer:one:bool 8:sharedCounters:omitempty:list:resource.CounterSet 9:partitionTypeAttribute:pointer:one:string 10:skipNodeOperations:omitempty:list:string:set
 scheduling.PriorityClass 1:metadata:omitempty:one:meta.ObjectMeta 2:value:always:one:int 3:globalDefault:omitempty:one:bool 4:description:omitempty:one:string 5:preemptionPolicy:pointer:one:string
 storage.CSIDriver 1:metadata:omitempty:one:meta.ObjectMeta 2:spec:always:one:storage.CSIDriverSpec
 storage.CSIDriverSpec 1:attachRequired:pointer:one:bool 2:podInfoOnMount:pointer:one:bool 3:volumeLifecycleModes:omitempty:list:string:set 4:storageCapacity:pointer:one:bool 5:fsGroupPolicy:pointer:one:string 6:tokenRequests:omitempty:list:storage.TokenRequest 7:requiresRepublish:pointer:one:bool 8:seLinuxMount:pointer:one:bool 9:nodeAllocatableUpdatePeriodSeconds:pointer:one:int 10:serviceAccountTokenInSecrets:pointer:one:bool 11:preventPodSchedulingIfMissing:pointer:one:bool

@@ -434,6 +434,7 @@ fn discovery_lists_the_resources() {
             "node.k8s.io",
             "discovery.k8s.io",
             "flowcontrol.apiserver.k8s.io",
+            "resource.k8s.io",
             "storagemigration.k8s.io",
             "helm.kubelik.dev",
             "metrics.k8s.io",
