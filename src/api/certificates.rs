@@ -357,10 +357,20 @@ fn sorted_conditions(request: &Value) -> Vec<&Value> {
 pub(super) fn validate_bundle(bundle: &Value, causes: &mut Vec<Cause>) {
     let name = text(bundle, &["metadata", "name"]);
     let signer = text(bundle, &["spec", "signerName"]);
+    let subdomain = |rest: &str, causes: &mut Vec<Cause>| {
+        if !super::validation::is_dns_subdomain(rest) {
+            let detail = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric \
+                          characters, '-' or '.', and must start and end with an alphanumeric \
+                          character";
+            causes.push(Cause::invalid("metadata.name", &name.into(), detail));
+        }
+    };
     if signer.is_empty() {
         if name.contains(':') {
             let detail = "ClusterTrustBundle without signer name must not have \":\" in its name";
             causes.push(Cause::invalid("metadata.name", &name.into(), detail));
+        } else if !name.is_empty() {
+            subdomain(name, causes);
         }
     } else if !is_signer_name(signer) {
         let detail =
@@ -368,16 +378,15 @@ pub(super) fn validate_bundle(bundle: &Value, causes: &mut Vec<Cause>) {
         causes.push(Cause::invalid("spec.signerName", &signer.into(), detail));
     } else {
         let prefix = format!("{}:", signer.replace('/', ":"));
-        if !name.starts_with(&prefix) {
-            let detail = format!(
-                "ClusterTrustBundle for signerName {signer} must be named with prefix {prefix}"
-            );
-            causes.push(Cause::invalid("metadata.name", &name.into(), &detail));
+        match name.strip_prefix(&prefix) {
+            Some(rest) => subdomain(rest, causes),
+            None => {
+                let detail = format!(
+                    "ClusterTrustBundle for signerName {signer} must be named with prefix {prefix}"
+                );
+                causes.push(Cause::invalid("metadata.name", &name.into(), &detail));
+            }
         }
-    }
-    if !name.is_empty() && !is_path_segment(name) {
-        let detail = "may not be '.' or '..', and may not contain '/' or '%'";
-        causes.push(Cause::invalid("metadata.name", &name.into(), detail));
     }
     let anchors = text(bundle, &["spec", "trustBundle"]);
     if anchors.is_empty() {
@@ -391,6 +400,24 @@ pub(super) fn validate_bundle(bundle: &Value, causes: &mut Vec<Cause>) {
     }
 }
 
+/// The object without what the garbage collector and the server change, which writers of trust
+/// anchors may change without the right to attest, as in upstream.
+fn without_gc_fields(bundle: &Value) -> Value {
+    let mut bundle = bundle.clone();
+    if let Some(metadata) = bundle["metadata"].as_object_mut() {
+        for key in [
+            "ownerReferences",
+            "finalizers",
+            "resourceVersion",
+            "managedFields",
+            "generation",
+        ] {
+            metadata.remove(key);
+        }
+    }
+    bundle
+}
+
 pub(super) fn validate_bundle_update(new: &Value, old: &Value, causes: &mut Vec<Cause>) {
     let signer = &new["spec"]["signerName"];
     if signer.as_str().unwrap_or_default() != text(old, &["spec", "signerName"]) {
@@ -402,10 +429,6 @@ pub(super) fn validate_bundle_update(new: &Value, old: &Value, causes: &mut Vec<
     }
 }
 
-fn is_path_segment(name: &str) -> bool {
-    name != "." && name != ".." && !name.contains(['/', '%'])
-}
-
 /// Certificates of authorities in PEM, each once and without headers.
 fn check_anchors(anchors: &str) -> Result<(), String> {
     let mut in_block = false;
@@ -415,10 +438,10 @@ fn check_anchors(anchors: &str) -> Result<(), String> {
         } else if line.starts_with("-----END ") {
             in_block = false;
         } else if in_block && line.contains(':') {
-            return Err("entry 0 has PEM block headers".to_owned());
+            return Err("PEM blocks must not have headers".to_owned());
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = Vec::new();
     for (index, pem) in x509_parser::pem::Pem::iter_from_buffer(anchors.as_bytes()).enumerate() {
         let pem = pem.map_err(|error| format!("entry {index}: cannot read PEM: {error}"))?;
         if pem.label != "CERTIFICATE" {
@@ -430,9 +453,12 @@ fn check_anchors(anchors: &str) -> Result<(), String> {
         if !certificate.is_ca() {
             return Err(format!("entry {index} does not have the CA bit set"));
         }
-        if !seen.insert(pem.contents.clone()) {
-            return Err(format!("duplicate trust anchor (indices {index})"));
+        if let Some(first) = seen.iter().position(|seen: &Vec<u8>| *seen == pem.contents) {
+            return Err(format!(
+                "duplicate trust anchor (indices [{first} {index}])"
+            ));
         }
+        seen.push(pem.contents.clone());
     }
     if seen.is_empty() {
         return Err("at least one trust anchor must be provided".to_owned());
@@ -446,7 +472,7 @@ pub(crate) fn has_condition(request: &Value, kind: &str) -> bool {
         .any(|condition| condition["type"] == kind && condition["status"] == "True")
 }
 
-fn is_signer_name(name: &str) -> bool {
+pub(super) fn is_signer_name(name: &str) -> bool {
     let Some((domain, path)) = name.split_once('/') else {
         return false;
     };
@@ -594,19 +620,17 @@ impl Registry {
     }
 
     /// Publishing trust anchors for a signer needs the right to attest for it, as the admission
-    /// plugin of upstream requires. Writes that keep the signer and the anchors need nothing.
+    /// plugin of upstream requires. Writes that change only what the garbage collector uses need
+    /// nothing.
     pub(super) fn check_attest(&self, new: &Value, old: Option<&Value>) -> Result<(), ApiError> {
         let signer = text(new, &["spec", "signerName"]);
-        let is_same = old.is_some_and(|old| old["spec"] == new["spec"]);
+        let is_same = old.is_some_and(|old| without_gc_fields(old) == without_gc_fields(new));
         if signer.is_empty() || is_same || self.may_use_signer("attest", signer)? {
             return Ok(());
         }
-        let user = &self.requester.identity.user;
         let detail = format!("user not permitted to attest for signerName {signer:?}");
-        let mut error =
-            ApiError::forbidden(&CLUSTER_TRUST_BUNDLES, super::document::name(new), &detail);
-        error.message = format!("{} ({user})", error.message);
-        Err(error)
+        let name = super::document::name(new);
+        Err(ApiError::forbidden(&CLUSTER_TRUST_BUNDLES, name, &detail))
     }
 
     /// Nobody gets a client certificate for the group that may do everything, as in upstream.
@@ -874,5 +898,49 @@ mod tests {
         assert_eq!(check("a", "", leaf), ["spec.trustBundle"]);
         let headers = one.replacen("\n", "\nProc-Type: 4,ENCRYPTED\n", 1);
         assert_eq!(check("a", "", headers), ["spec.trustBundle"]);
+    }
+
+    #[test]
+    fn publishing_anchors_of_a_signer_needs_the_right_to_attest() {
+        let cluster = Cluster::new();
+        let jane = cluster.as_user("jane");
+        let scope = super::super::Scope {
+            resource: &CLUSTER_TRUST_BUNDLES,
+            namespace: None,
+        };
+        let strict = super::super::FieldValidation::Strict;
+        let bundle = json!({"metadata": {"name": "kubernetes.io:x:a"},
+            "spec": {"signerName": "kubernetes.io/x", "trustBundle": authority("a")}});
+        let error = jane
+            .create(&scope, bundle.clone(), strict)
+            .expect_err("attest");
+        assert_eq!(error.code, 403);
+        // Invalid objects are refused before access is checked, as in upstream.
+        let mut invalid = bundle.clone();
+        invalid["spec"]["trustBundle"] = "nothing".into();
+        let error = jane.create(&scope, invalid, strict).expect_err("invalid");
+        assert_eq!(error.code, 422);
+        cluster
+            .registry
+            .create(&scope, bundle, strict)
+            .expect("create");
+        let merge = super::super::PatchType::Merge;
+        let relabel = json!({"metadata": {"labels": {"live": "true"}}});
+        let name = "kubernetes.io:x:a";
+        let error = jane
+            .patch(&scope, name, Part::Main, merge, &relabel, strict)
+            .expect_err("labels");
+        assert_eq!(error.code, 403);
+        let finalizer = json!({"metadata": {"finalizers": ["example.com/keep"]}});
+        jane.patch(&scope, name, Part::Main, merge, &finalizer, strict)
+            .expect("finalizers");
+        cluster.grant("jane", "attest");
+        jane.patch(&scope, name, Part::Main, merge, &relabel, strict)
+            .expect("labels with attest");
+        let signer = json!({"spec": {"signerName": "kubernetes.io/y"}});
+        let error = jane
+            .patch(&scope, name, Part::Main, merge, &signer, strict)
+            .expect_err("immutable");
+        assert_eq!(error.code, 422);
     }
 }

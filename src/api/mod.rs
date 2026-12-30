@@ -829,9 +829,6 @@ impl Registry {
                 certificates::set_requester(&mut document, &self.requester.identity);
                 self.check_subject(&document)?;
             }
-            if resource.is(&CLUSTER_TRUST_BUNDLES) {
-                self.check_attest(&document, None)?;
-            }
             self.describe_policy(resource, Part::Main, &mut document);
             let mut causes = self.allocate(resource, &mut document, None)?;
             self.check_param_access(resource, &document, None, &mut causes)?;
@@ -851,6 +848,9 @@ impl Registry {
                 // The message should be the same in every attempt of a controller.
                 let shown = if generated { &prefix } else { &name };
                 return Err(ApiError::invalid(resource, shown, causes));
+            }
+            if resource.is(&CLUSTER_TRUST_BUNDLES) {
+                self.check_attest(&document, None)?;
             }
             self.check_namespace(scope, if generated { &prefix } else { &name })?;
             guard(&document, None)?;

@@ -474,6 +474,14 @@ fn replace(
     for (path, file) in files {
         let mut parent = target.clone();
         let mut parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+        // The API checks the paths, and this makes sure that no file lands outside the volume.
+        if path.starts_with('/')
+            || parts.is_empty()
+            || parts.iter().any(|part| *part == "." || *part == "..")
+        {
+            let message = format!("the path {path:?} is not inside the volume");
+            return Err(io::Error::other(message));
+        }
         let name = parts.pop().unwrap_or_default();
         for part in parts {
             parent.push(part);
@@ -787,6 +795,24 @@ mod tests {
         assert_eq!(names, expected);
         let mode = fs::metadata(directory.join("a")).expect("metadata");
         assert_eq!(mode.permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn files_stay_inside_the_volume() {
+        let directory = tempfile::tempdir().expect("directory");
+        let volume = directory.path().join("volume");
+        let contents = b"x".to_vec();
+        for path in ["../outside", "a/../../outside", "/outside", "."] {
+            let files = Files::from([(
+                path.to_owned(),
+                File {
+                    contents: contents.clone(),
+                    mode: 0o644,
+                },
+            )]);
+            assert!(replace(&volume, &files, |_| Ok(())).is_err(), "{path}");
+        }
+        assert!(!directory.path().join("outside").exists());
     }
 
     #[test]

@@ -42,7 +42,8 @@ use tracing::{error, info, warn};
 
 use crate::api::document::{self, at, text};
 use crate::api::{
-    ApiError, CONFIG_MAPS, Filter, PERSISTENT_VOLUME_CLAIMS, PODS, Registry, SECRETS, Scope,
+    ApiError, CLUSTER_TRUST_BUNDLES, CONFIG_MAPS, Filter, PERSISTENT_VOLUME_CLAIMS, PODS, Registry,
+    SECRETS, Scope,
 };
 use crate::auth::Issuer;
 use crate::controllers::changed_since;
@@ -493,7 +494,12 @@ async fn manage(
                 let check = move || {
                     let (pods, position) = changed_since(&registry, &[&PODS], after)?;
                     // Changes after the first check can be seen twice, which does no harm.
-                    let resources = [&CONFIG_MAPS, &SECRETS, &PERSISTENT_VOLUME_CLAIMS];
+                    let resources = [
+                        &CONFIG_MAPS,
+                        &SECRETS,
+                        &PERSISTENT_VOLUME_CLAIMS,
+                        &CLUSTER_TRUST_BUNDLES,
+                    ];
                     let (configuration, _) = changed_since(&registry, &resources, after)?;
                     Ok::<_, StoreError>((pods, configuration, position))
                 };

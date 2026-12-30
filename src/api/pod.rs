@@ -579,6 +579,11 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
             let field = format!("{field}.sources[{index}].{kind}");
             validate_file_source(&source[kind], &field, name, causes);
         }
+        let bundle = &source["clusterTrustBundle"];
+        if !bundle.is_null() {
+            let field = format!("{field}.sources[{index}].clusterTrustBundle");
+            validate_bundle_source(bundle, &field, causes);
+        }
         let token = &source["serviceAccountToken"];
         if token.is_null() {
             continue;
@@ -587,6 +592,51 @@ fn validate_volume(volume: &Value, field: &str, causes: &mut Vec<Cause>) {
         validate_path(token, &field, causes);
         validate_lifetime(token, &field, causes);
     }
+}
+
+/// Trust anchors come from one bundle by name, or from the bundles of a signer that a selector
+/// picks, as upstream checks it.
+fn validate_bundle_source(source: &Value, field: &str, causes: &mut Vec<Cause>) {
+    let name = text(source, &["name"]);
+    let signer = text(source, &["signerName"]);
+    match (name.is_empty(), signer.is_empty()) {
+        (false, false) | (true, true) => {
+            let detail = "exactly one of name and signerName must be set";
+            causes.push(Cause::required(field.to_owned(), detail));
+        }
+        (false, true) => {
+            if !source["labelSelector"].is_null() {
+                let detail = "labelSelector can only be set together with signerName";
+                causes.push(Cause::forbidden(format!("{field}.labelSelector"), detail));
+            }
+            if name == "." || name == ".." || name.contains(['/', '%']) {
+                let detail = "may not be '.' or '..', and may not contain '/' or '%'";
+                causes.push(Cause::invalid(
+                    format!("{field}.name"),
+                    &source["name"],
+                    detail,
+                ));
+            }
+        }
+        (true, false) => {
+            if !super::certificates::is_signer_name(signer) {
+                let detail = "must be a fully qualified domain and path of the form \
+                              'example.com/signer-name'";
+                let path = format!("{field}.signerName");
+                causes.push(Cause::invalid(path, &source["signerName"], detail));
+            }
+            let selector = &source["labelSelector"];
+            if !selector.is_null() && !selector.is_object() {
+                let detail = "must be a label selector";
+                causes.push(Cause::invalid(
+                    format!("{field}.labelSelector"),
+                    selector,
+                    detail,
+                ));
+            }
+        }
+    }
+    validate_path(source, field, causes);
 }
 
 /// Check how long a token should be valid.
@@ -1073,5 +1123,33 @@ mod tests {
                 "spec.containers[0].resources.claims[1].name"
             ]
         );
+    }
+
+    #[test]
+    fn trust_bundles_stay_inside_their_volume() {
+        let check = |source: Value| {
+            let volume =
+                json!({"name": "ca", "projected": {"sources": [{"clusterTrustBundle": source}]}});
+            let mut causes = Vec::new();
+            validate_volume(&volume, "spec.volumes[0]", &mut causes);
+            causes
+                .into_iter()
+                .map(|cause| cause.field)
+                .collect::<Vec<_>>()
+        };
+        let field = "spec.volumes[0].projected.sources[0].clusterTrustBundle";
+        assert!(check(json!({"name": "a", "path": "ca.pem"})).is_empty());
+        let signer = json!({"signerName": "example.com/x", "labelSelector": {}, "path": "ca.pem"});
+        assert!(check(signer).is_empty());
+        let escape = json!({"signerName": "example.com/x", "path": "../../etc/shadow"});
+        assert_eq!(check(escape), [format!("{field}.path")]);
+        assert_eq!(
+            check(json!({"path": "ca.pem", "labelSelector": {}})),
+            [field]
+        );
+        let both = json!({"name": "a", "signerName": "example.com/x", "path": "ca.pem"});
+        assert_eq!(check(both), [field]);
+        let selector = json!({"name": "a", "labelSelector": {}, "path": "ca.pem"});
+        assert_eq!(check(selector), [format!("{field}.labelSelector")]);
     }
 }
